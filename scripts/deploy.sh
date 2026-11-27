@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Deploys the migration's contracts on Ethereum: a TimelockController whose only proposer, executor and canceller is
+# the Safe, the L1Escrow implementation and its UUPS proxy (owned by the timelock, the Safe its guardian, who can pause
+# the claims without the delay), and ZilToken, which mints the whole supply to the proxy. No root is set: claims open when the Safe schedules the first root through the timelock and
+# executes it after the delay (scripts/governance.sh).
+#
+# The implementation, the proxy and the token are created from one deployer in that nonce order, so their addresses
+# are known before any of them exists: the implementation needs the token's address, the token the proxy's.
+#
+# Environment:
+#   RPC            Ethereum JSON-RPC endpoint
+#   DEPLOYER_KEY   private key of the deployer (pays the gas; has no role afterwards)
+#   SAFE           the Safe: the timelock's proposer, executor and canceller
+#   MIN_DELAY      the timelock's minimum delay in seconds [3600]
+#   ZK_DOMAIN      the `domain` a ZKP-app proof must carry [32769, the Zilliqa 2 chain ID]
+#   CLAIM_WINDOW   how far ahead an EIP-712 claim's deadline may lie, in seconds [604800, 7 days]; at least the
+#                  claim app's 6-day claim lifetime (EscrowConfig.claimLifetime in app/lib/config.dart), or its claims would revert
+#   OUT            where to write the addresses [deployment.json]
+# Prints the addresses and writes them to OUT as JSON.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+CONTRACTS=$(cd "$HERE/../contracts" && pwd)
+: "${RPC:?RPC is required}" "${DEPLOYER_KEY:?DEPLOYER_KEY is required}" "${SAFE:?SAFE is required}"
+MIN_DELAY=${MIN_DELAY:-3600}
+ZK_DOMAIN=${ZK_DOMAIN:-32769}
+CLAIM_WINDOW=${CLAIM_WINDOW:-604800}
+OUT=${OUT:-deployment.json}
+fail() { echo "CHECK FAILED: $*" >&2; exit 1; }
+lower() { tr 'A-F' 'a-f'; }
+[ "$CLAIM_WINDOW" -ge 518400 ] || fail "CLAIM_WINDOW $CLAIM_WINDOW is shorter than the claim app's 6-day claim lifetime"
+
+
+DEPLOYER=$(cast wallet address --private-key "$DEPLOYER_KEY")
+[ "$(cast code --rpc-url "$RPC" "$SAFE")" != 0x ] || echo "warning: $SAFE has no code (not a Safe)" >&2
+
+create() {   # <contract path:name> [constructor args...] -> address
+  local what=$1; shift
+  local args=()
+  [ $# -gt 0 ] && args=(--constructor-args "$@")
+  (cd "$CONTRACTS" && forge create --broadcast --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" --json "$what" "${args[@]}") \
+    | jq -r .deployedTo
+}
+
+TIMELOCK=$(create lib/openzeppelin-contracts/contracts/governance/TimelockController.sol:TimelockController \
+  "$MIN_DELAY" "[$SAFE]" "[$SAFE]" 0x0000000000000000000000000000000000000000)
+
+NONCE=$(cast nonce --rpc-url "$RPC" "$DEPLOYER")
+at() { cast compute-address "$DEPLOYER" --nonce "$1" | awk '{print $NF}'; }
+IMPL_AT=$(at "$NONCE"); PROXY_AT=$(at $((NONCE + 1))); TOKEN_AT=$(at $((NONCE + 2)))
+
+IMPL=$(create src/L1Escrow_v1.sol:L1Escrow "$TOKEN_AT" "$ZK_DOMAIN" "$CLAIM_WINDOW")
+PROXY=$(create lib/openzeppelin-contracts/contracts/proxy/ERC1967/ERC1967Proxy.sol:ERC1967Proxy \
+  "$IMPL" "$(cast calldata 'initialize(address,address)' "$TIMELOCK" "$SAFE")")
+TOKEN=$(create src/ZilToken.sol:ZilToken "$PROXY")
+[ "$(echo "$IMPL $PROXY $TOKEN" | lower)" = "$(echo "$IMPL_AT $PROXY_AT $TOKEN_AT" | lower)" ] \
+  || fail "addresses $IMPL $PROXY $TOKEN, expected $IMPL_AT $PROXY_AT $TOKEN_AT (another transaction from the deployer?)"
+
+# checks: who owns and administers what, and that nothing can be claimed yet
+call() { cast call --rpc-url "$RPC" "$@" | cut -d' ' -f1; }
+[ "$(call "$PROXY" 'owner()(address)' | lower)" = "$(echo "$TIMELOCK" | lower)" ] || fail "escrow owner"
+[ "$(call "$PROXY" 'guardian()(address)' | lower)" = "$(echo "$SAFE" | lower)" ] || fail "escrow guardian"
+[ "$(call "$PROXY" 'paused()(bool)')" = false ] || fail "escrow paused"
+[ "$(call "$PROXY" 'TOKEN()(address)' | lower)" = "$(echo "$TOKEN" | lower)" ] || fail "escrow token"
+[ "$(call "$PROXY" 'DOMAIN()(uint256)')" = "$ZK_DOMAIN" ] || fail "ZK domain"
+[ "$(call "$PROXY" 'CLAIM_WINDOW()(uint64)')" = "$CLAIM_WINDOW" ] || fail "claim window"
+[ "$(call "$PROXY" 'root()(bytes32)')" = 0x0000000000000000000000000000000000000000000000000000000000000000 ] || fail "root is set"
+[ "$(call "$TOKEN" 'balanceOf(address)(uint256)' "$PROXY")" = "$(call "$TOKEN" 'totalSupply()(uint256)')" ] || fail "escrow holds the supply"
+[ "$(call "$TIMELOCK" 'getMinDelay()(uint256)')" = "$MIN_DELAY" ] || fail "timelock delay"
+role() { cast keccak "$1"; }
+has() { call "$TIMELOCK" 'hasRole(bytes32,address)(bool)' "$1" "$2"; }
+for r in PROPOSER_ROLE EXECUTOR_ROLE CANCELLER_ROLE; do
+  [ "$(has "$(role $r)" "$SAFE")" = true ] || fail "Safe lacks $r"
+done
+ADMIN=0x0000000000000000000000000000000000000000000000000000000000000000
+[ "$(has $ADMIN "$DEPLOYER")" = false ] || fail "deployer administers the timelock"
+[ "$(has $ADMIN "$TIMELOCK")" = true ] || fail "timelock does not administer itself"
+IMPL_SLOT=0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
+[ "$(cast parse-bytes32-address "$(cast storage --rpc-url "$RPC" "$PROXY" $IMPL_SLOT)" | lower)" = "$(echo "$IMPL" | lower)" ] || fail implementation
+cast send -q --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$IMPL" 'initialize(address,address)' "$DEPLOYER" "$DEPLOYER" 2>/dev/null \
+  && fail "implementation can be initialized"
+
+jq -n --arg timelock "$TIMELOCK" --arg escrow "$PROXY" --arg impl "$IMPL" --arg token "$TOKEN" --arg safe "$SAFE" \
+  --argjson minDelay "$MIN_DELAY" --argjson domain "$ZK_DOMAIN" --argjson window "$CLAIM_WINDOW" \
+  --argjson chainId "$(cast chain-id --rpc-url "$RPC")" \
+  '{chainId: $chainId, escrow: $escrow, implementation: $impl, token: $token, timelock: $timelock, safe: $safe,
+    minDelay: $minDelay, zkDomain: $domain, claimWindow: $window}' | tee "$OUT"

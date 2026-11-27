@@ -1,0 +1,201 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:claim_app/models/ethereum_claim_calldata.dart';
+import 'package:claim_app/models/merkle_proof.dart';
+import 'package:claim_app/services/ethereum_entitlement_service.dart';
+
+// Expected calldata from cast (Foundry), an independent ABI encoder.
+const _signature = '0x111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111b';
+const _signed = '0xc9b5c5ca00000000000000000000000000000000000000000000000000000000000d1ec7000000000000000000000000000000000000000000000000000000006553f10000000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000003e800000000000000000000000000000000000000000000000000000000000001200000000000000000000000000000000000000000000000000000000000000041111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111b00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000201010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202';
+const _signedWithoutLeaf = '0xc9b5c5ca00000000000000000000000000000000000000000000000000000000000d1ec7000000000000000000000000000000000000000000000000000000006553f10000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001200000000000000000000000000000000000000000000000000000000000000041111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111b000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000';
+const _direct = '0x2f52ebb700000000000000000000000000000000000000000000000000000000000003e80000000000000000000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000000000000000000000201010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202';
+// the ZKP app's proof of the contract tests (contracts/test/L1Escrow.t.sol), and the same proof with a leaf appended
+const _zkpAppCalldata = '0xcf1c94611e8b379dcd92526ee5767559eb18f482301b6a452181580444666c4f203cae582751a05cd8a7b18e32de7f7966e87e22bd05f8d10ad3a57205a3516a6141aaea183bec4c43763668c7b0534ab3e41a2b05f0bc2edf34bcdb267b76f41ee254050c03797d6dbb4b2a62c985010e0509d7b13032d956092cc5ec068e2a682ad4f112028efa8be2e1537a79ea1de92e1abdb0e44a0c61804b4a296f2e4852eba046086bea21af1019b8952ba49f3d7fdef859266a91fab11d750b72c6e8e79252671d22394c2d7511eb60ff7f58f73665278d971f093fa847ee09a5a4af5a01e4ab131e567bc398131d10f912f1fd12561ea8ed8dd14854ebbba58b05119e8800d20000000000000000000000004d69cbf7cda2e4e47513afe79a19f4dd3949fa1300000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b0700000000000000000000000000000000000000000000000000000000000080010000000000000000000000000000000000000000000000000000000000000001';
+const _zk = '0xdbe45fa31e8b379dcd92526ee5767559eb18f482301b6a452181580444666c4f203cae582751a05cd8a7b18e32de7f7966e87e22bd05f8d10ad3a57205a3516a6141aaea183bec4c43763668c7b0534ab3e41a2b05f0bc2edf34bcdb267b76f41ee254050c03797d6dbb4b2a62c985010e0509d7b13032d956092cc5ec068e2a682ad4f112028efa8be2e1537a79ea1de92e1abdb0e44a0c61804b4a296f2e4852eba046086bea21af1019b8952ba49f3d7fdef859266a91fab11d750b72c6e8e79252671d22394c2d7511eb60ff7f58f73665278d971f093fa847ee09a5a4af5a01e4ab131e567bc398131d10f912f1fd12561ea8ed8dd14854ebbba58b05119e8800d20000000000000000000000004d69cbf7cda2e4e47513afe79a19f4dd3949fa1300000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b070000000000000000000000000000000000000000000000000000000000008001000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000003e800000000000000000000000000000000000000000000000000000000000001c0000000000000000000000000000000000000000000000000000000000000000201010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202';
+
+LeafProof _leaf() => LeafProof(
+  amount: BigInt.from(1000),
+  proof: [Uint8List(32)..fillRange(0, 32, 1), Uint8List(32)..fillRange(0, 32, 2)],
+);
+
+/// The fixture snapshot/src/merkle.rs writes and contracts/test/L1Escrow.t.sol verifies on-chain.
+Map<String, dynamic> _fixture() =>
+    jsonDecode(File('../contracts/test/fixtures/merkle.json').readAsStringSync()) as Map<String, dynamic>;
+
+/// The published files of the fixture's list, as `zil-snapshot merkle` writes them.
+({Map<String, String> shards, String top}) _publish(Map<String, dynamic> fixture) {
+  final rows = <int, List<(Uint8List, BigInt)>>{};
+  for (final e in fixture['entries'] as List) {
+    final key = MerkleProof.fromHex(e['key'] as String);
+    rows.putIfAbsent(MerkleProof.shardOf(key), () => []).add((key, BigInt.parse(e['amount'] as String)));
+  }
+  final shards = <String, String>{};
+  final roots = <Uint8List>[];
+  for (var shard = 0; shard < MerkleProof.shards; shard++) {
+    final sorted = [...?rows[shard]]..sort((a, b) => MerkleProof.toHex(a.$1).compareTo(MerkleProof.toHex(b.$1)));
+    shards[MerkleProof.shardName(shard)] = sorted.map((r) => '${MerkleProof.toHex(r.$1)},${r.$2}\n').join();
+    roots.add(MerkleProof.rootOf([for (final (k, a) in sorted) MerkleProof.leaf(k, a)]));
+  }
+  return (shards: shards, top: roots.map((r) => '${MerkleProof.toHex(r)}\n').join());
+}
+
+void main() {
+  group('Merkle proofs', () {
+    test('match the proofs zil-snapshot computed for the fixture', () {
+      final fixture = _fixture();
+      final published = _publish(fixture);
+      final top = MerkleProof.parseTop(published.top);
+      expect(MerkleProof.toHex(MerkleProof.rootOf(top)), fixture['root']);
+      for (final e in fixture['entries'] as List) {
+        final account = e['account'] as String;
+        if (account.length != 42) continue; // a raw key, not an address
+        expect(MerkleProof.toHex(MerkleProof.accountKey(account)), e['key'], reason: 'key of $account');
+      }
+    });
+
+    test('a shard file and the top file give each account its proof', () {
+      final fixture = _fixture();
+      final published = _publish(fixture);
+      final top = MerkleProof.parseTop(published.top);
+      for (final e in fixture['entries'] as List) {
+        final key = MerkleProof.fromHex(e['key'] as String);
+        final leaf = MerkleProof.prove(
+          key: key,
+          shardCsv: published.shards[MerkleProof.shardName(MerkleProof.shardOf(key))]!,
+          shardRoots: top,
+        )!;
+        expect(leaf.amount, BigInt.parse(e['amount'] as String));
+        expect(leaf.proofHex, (e['proof'] as List).cast<String>());
+        expect(MerkleProof.verify(leaf.proof, MerkleProof.fromHex(fixture['root'] as String), MerkleProof.leaf(key, leaf.amount)), isTrue);
+      }
+    });
+
+    test('a key that is not in the list has no proof, and a tampered shard is refused', () {
+      final published = _publish(_fixture());
+      final top = MerkleProof.parseTop(published.top);
+      final stranger = MerkleProof.accountKey('0x000000000000000000000000000000000000cafe');
+      final shard = MerkleProof.shardName(MerkleProof.shardOf(stranger));
+      expect(MerkleProof.prove(key: stranger, shardCsv: published.shards[shard]!, shardRoots: top), isNull);
+
+      final key = MerkleProof.fromHex((_fixture()['entries'] as List)[0]['key'] as String);
+      final own = MerkleProof.shardName(MerkleProof.shardOf(key));
+      final tampered = published.shards[own]!.replaceFirst(RegExp(r',(\d+)'), ',1');
+      expect(() => MerkleProof.prove(key: key, shardCsv: tampered, shardRoots: top), throwsStateError);
+    });
+  });
+
+  group('Ethereum claim calldata', () {
+    test('EIP-712 claim with and without a leaf', () {
+      final signed = EthereumClaimCalldata.encodeSigned(
+        account: '0x00000000000000000000000000000000000D1EC7',
+        deadline: 1700000000,
+        signature: _signature,
+        leaf: _leaf(),
+      );
+      expect(signed, _signed);
+      final overridden = EthereumClaimCalldata.encodeSigned(
+        account: '0x00000000000000000000000000000000000D1EC7',
+        deadline: 1700000000,
+        signature: _signature,
+        leaf: null,
+      );
+      expect(overridden, _signedWithoutLeaf);
+    });
+
+    test('direct claim', () {
+      expect(EthereumClaimCalldata.encodeDirect(leaf: _leaf()), _direct);
+    });
+
+    test('ZK claim from the ZKP app calldata', () {
+      expect(EthereumClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf()), _zk);
+      expect(() => EthereumClaimCalldata.encodeZk(zkpAppCalldata: '0x1234', leaf: _leaf()), throwsFormatException);
+    });
+  });
+
+  group('EthereumEntitlementService', () {
+    final fixture = _fixture();
+    final published = _publish(fixture);
+    final entry = (fixture['entries'] as List)[2] as Map<String, dynamic>;
+    final account = entry['account'] as String;
+    // the escrow's overrideOf(bytes32), called with the key the Rust fixture derived from the account
+    final overrideCall = '0x23aa34a4${(entry['key'] as String).substring(2)}';
+
+    http.Client client({required String root, String overrideWord = '', String Function()? top, bool paused = false}) =>
+        MockClient((request) async {
+      if (request.method == 'GET') {
+        final path = request.url.path;
+        if (path == '/list/top.txt') return http.Response(top?.call() ?? published.top, 200);
+        final match = RegExp(r'^/list/shards/([0-9a-f]{3})\.csv$').firstMatch(path);
+        if (match != null) return http.Response(published.shards[match.group(1)]!, 200);
+        return http.Response('not found', 404);
+      }
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      final data = ((body['params'] as List)[0] as Map)['data'] as String;
+      final result = switch (data) {
+        '0xebf0c717' => root,
+        _ when data == overrideCall && overrideWord.isNotEmpty => '0x$overrideWord',
+        '0x5c975abb' when paused => '0x${'1'.padLeft(64, '0')}',
+        _ => '0x${'0' * 128}',
+      };
+      return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': body['id'], 'result': result}), 200);
+    });
+
+    EthereumEntitlementService service(http.Client c) => EthereumEntitlementService(
+      rpcUrl: 'http://rpc.test',
+      escrowAddress: '0x5555555555555555555555555555555555555555',
+      listUrl: 'http://files.test/list',
+      client: c,
+    );
+
+    test('reads the leaf from the published files and checks them against the escrow root', () async {
+      final result = await service(client(root: fixture['root'] as String)).fetch(account: account);
+      expect(result.overridden, isFalse);
+      expect(result.paused, isFalse);
+      expect(result.claimable, BigInt.parse(entry['amount'] as String));
+      expect(result.leaf!.proofHex, (entry['proof'] as List).cast<String>());
+    });
+
+    test('reads whether the escrow is paused', () async {
+      final result = await service(client(root: fixture['root'] as String, paused: true)).fetch(account: account);
+      expect(result.paused, isTrue);
+      expect(result.claimable, BigInt.parse(entry['amount'] as String));
+    });
+
+    test('an override replaces the leaf\'s amount; the claim still carries the leaf for the relayer', () async {
+      final word = '${BigInt.from(7).toRadixString(16).padLeft(64, '0')}${'1'.padLeft(64, '0')}';
+      final result = await service(client(root: fixture['root'] as String, overrideWord: word)).fetch(account: account);
+      expect(result.overridden, isTrue);
+      expect(result.claimable, BigInt.from(7));
+      expect(result.leaf!.proofHex, (entry['proof'] as List).cast<String>());
+    });
+
+    test('an account that has claimed: override 0, nothing to claim', () async {
+      final word = '${'0' * 64}${'1'.padLeft(64, '0')}';
+      final result = await service(client(root: fixture['root'] as String, overrideWord: word)).fetch(account: account);
+      expect(result.overridden, isTrue);
+      expect(result.claimable, BigInt.zero);
+    });
+
+    test('a stale top file is not kept: the next fetch reads it again', () async {
+      var stale = true;
+      // well-formed, but one shard root differs: a top file of another list
+      final lines = published.top.split('\n');
+      final staleTop = ['0x${'cd' * 32}', ...lines.skip(1)].join('\n');
+      final reader = service(client(root: fixture['root'] as String, top: () => stale ? staleTop : published.top));
+      await expectLater(reader.fetch(account: account), throwsStateError);
+      stale = false;
+      expect((await reader.fetch(account: account)).claimable, BigInt.parse(entry['amount'] as String));
+    });
+
+    test('refuses files that do not lead to the escrow root, and an escrow without a root', () async {
+      final otherRoot = '0x${'ab' * 32}';
+      expect(service(client(root: otherRoot)).fetch(account: account), throwsStateError);
+      expect(service(client(root: '0x${'0' * 64}')).fetch(account: account), throwsStateError);
+    });
+  });
+}

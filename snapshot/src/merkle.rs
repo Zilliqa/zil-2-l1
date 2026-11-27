@@ -1,0 +1,644 @@
+//! The Merkle tree of L1Escrow (contracts/src/L1Escrow_v1.sol), built in two levels so that a holder can compute
+//! their proof from two small static files instead of the whole list:
+//!
+//! - **Leaf:** keccak256(keccak256(abi.encode(key, amount))), OpenZeppelin's standard double hash.
+//! - **Shards:** 4,096, one per 3-hex-digit prefix of the key (its first 12 bits). A shard's leaves are ordered by key;
+//!   its root is a tree over them with sorted-pair hashing, an odd node at the end of a level moving up unchanged. An
+//!   empty shard's root is zero.
+//! - **Top:** the root is a tree over the 4,096 shard roots in prefix order (12 levels, sorted-pair hashing).
+//!
+//! A proof is the path inside the shard followed by the 12 hashes above it, so OpenZeppelin's `MerkleProof` verifies
+//! it as one path. Files of the `merkle` stage: `shards/<prefix>.csv` (the shard's rows of the list, in key order),
+//! `top.txt` (the 4,096 shard roots, one per line) and `root.json`.
+//!
+//! The holders' tools: `fetch` downloads those published files; `verify` recomputes the root from them offline and
+//! compares it with `top.txt`, `root.json` and, optionally, the escrow's; `proof` gives an account's proof from them
+//! (or from the list itself).
+
+use crate::{abi, list, rpc::Rpc};
+use alloy::dyn_abi::DynSolValue;
+use alloy::primitives::{keccak256, Address, B256, U256};
+use anyhow::{bail, ensure, Context, Result};
+use futures::{StreamExt, TryStreamExt};
+use std::{io::Write, path::Path, time::Duration};
+
+pub const SHARDS: usize = 4096;
+
+pub fn shard_of(key: &B256) -> usize {
+    ((key[0] as usize) << 4) | (key[1] >> 4) as usize
+}
+
+pub fn leaf(key: &B256, amount: &U256) -> B256 {
+    let mut enc = [0u8; 64];
+    enc[..32].copy_from_slice(key.as_slice());
+    enc[32..].copy_from_slice(&amount.to_be_bytes::<32>());
+    keccak256(keccak256(enc))
+}
+
+fn pair(a: &B256, b: &B256) -> B256 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let mut enc = [0u8; 64];
+    enc[..32].copy_from_slice(lo.as_slice());
+    enc[32..].copy_from_slice(hi.as_slice());
+    keccak256(enc)
+}
+
+fn up(level: &[B256]) -> Vec<B256> {
+    level.chunks(2).map(|c| if c.len() == 2 { pair(&c[0], &c[1]) } else { c[0] }).collect()
+}
+
+/// The root of a tree over `leaves`; zero for none.
+pub fn root_of(leaves: &[B256]) -> B256 {
+    if leaves.is_empty() {
+        return B256::ZERO;
+    }
+    let mut level = leaves.to_vec();
+    while level.len() > 1 {
+        level = up(&level);
+    }
+    level[0]
+}
+
+/// The sibling path of `leaves[index]`.
+pub fn path_of(leaves: &[B256], mut index: usize) -> Vec<B256> {
+    let mut path = Vec::new();
+    let mut level = leaves.to_vec();
+    while level.len() > 1 {
+        if let Some(sibling) = level.get(index ^ 1) {
+            path.push(*sibling);
+        }
+        level = up(&level);
+        index /= 2;
+    }
+    path
+}
+
+/// OpenZeppelin's `MerkleProof.verify`: hashes the leaf up the path with sorted pairs.
+pub fn verify(proof: &[B256], root: &B256, leaf: &B256) -> bool {
+    proof.iter().fold(*leaf, |h, p| pair(&h, p)) == *root
+}
+
+pub struct Tree {
+    /// per shard: (key, amount) ordered by key
+    pub shards: Vec<Vec<(B256, U256)>>,
+    pub shard_roots: Vec<B256>,
+    pub root: B256,
+    pub total: U256,
+    pub entries: usize,
+}
+
+impl Tree {
+    /// Refuses an empty list and zero amounts: L1Escrow treats a zero leaf amount as "not in the list".
+    pub fn build(entries: &[list::Entry]) -> Result<Tree> {
+        ensure!(!entries.is_empty(), "empty migration list");
+        let mut shards = vec![Vec::new(); SHARDS];
+        for e in entries {
+            ensure!(!e.amount.is_zero(), "zero amount for key {}", e.key);
+            shards[shard_of(&e.key)].push((e.key, e.amount));
+        }
+        for s in &mut shards {
+            s.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let shard_roots: Vec<B256> = shards.iter().map(|s| root_of(&shard_leaves(s))).collect();
+        Ok(Tree { root: root_of(&shard_roots), total: list::total(entries)?, entries: entries.len(), shards, shard_roots })
+    }
+
+    /// The amount and proof of a key, or None if the list does not hold it.
+    pub fn proof(&self, key: &B256) -> Option<(U256, Vec<B256>)> {
+        let shard = shard_of(key);
+        Some((self.shards[shard].iter().find(|(k, _)| k == key)?.1, self.proof_in(shard, key)?))
+    }
+
+    fn proof_in(&self, shard: usize, key: &B256) -> Option<Vec<B256>> {
+        let rows = &self.shards[shard];
+        let index = rows.iter().position(|(k, _)| k == key)?;
+        let mut proof = path_of(&shard_leaves(rows), index);
+        proof.extend(path_of(&self.shard_roots, shard));
+        Some(proof)
+    }
+}
+
+fn shard_leaves(rows: &[(B256, U256)]) -> Vec<B256> {
+    rows.iter().map(|(k, a)| leaf(k, a)).collect()
+}
+
+fn root_json(tree: &Tree, list_sha256: Option<&str>) -> serde_json::Value {
+    let mut out = serde_json::json!({
+        "root": tree.root.to_string(),
+        "total": tree.total.to_string(),
+        "entries": tree.entries,
+        "shards": SHARDS,
+    });
+    if let Some(sha) = list_sha256 {
+        out["listSha256"] = sha.into();
+    }
+    out
+}
+
+/// The tree of a list's published files (`DIR/shards/<prefix>.csv`, as `merkle` writes them), built the way the
+/// claim page builds a shard: from the file's rows in file order. Every one of the 4,096 files must exist (an empty
+/// shard is an empty file) and hold only 32-byte keys of its own prefix, in strictly ascending order, with non-zero
+/// amounts.
+pub fn read_shards(dir: &Path) -> Result<Tree> {
+    let mut entries = Vec::new();
+    for i in 0..SHARDS {
+        let path = dir.join("shards").join(format!("{i:03x}.csv"));
+        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let key = line.split(',').next().unwrap_or_default().trim();
+            ensure!(key.len() == 66, "{}: {key} is not a 32-byte key", path.display());
+        }
+        let rows = list::parse(&text).with_context(|| path.display().to_string())?;
+        for (n, e) in rows.iter().enumerate() {
+            ensure!(shard_of(&e.key) == i, "{}: key {} belongs to shard {:03x}", path.display(), e.key, shard_of(&e.key));
+            ensure!(n == 0 || rows[n - 1].key < e.key, "{}: key {} is out of order", path.display(), e.key);
+        }
+        entries.extend(rows);
+    }
+    Tree::build(&entries)
+}
+
+/// The `verify` tool, offline: recomputes the root from a list's published files and compares the shard roots with
+/// `top.txt` (what the claim page proves against) and the root, total and entries with `root.json`, where those
+/// files are present; with an Ethereum RPC and the escrow's address, also the root with the escrow's. Prints the
+/// result and fails on any difference.
+pub async fn verify_cmd(dir: &Path, escrow: Option<(&str, &str)>) -> Result<()> {
+    let tree = read_shards(dir)?;
+    let mut out = root_json(&tree, None);
+    let mut differs = Vec::new();
+    let top_path = dir.join("top.txt");
+    if top_path.exists() {
+        let text = std::fs::read_to_string(&top_path)?;
+        let top: Vec<B256> = text.lines().map(|l| l.trim().parse::<B256>()).collect::<Result<_, _>>().context("top.txt")?;
+        ensure!(top.len() == SHARDS, "top.txt has {} shard roots, expected {SHARDS}", top.len());
+        let bad: Vec<String> = (0..SHARDS).filter(|&i| top[i] != tree.shard_roots[i]).map(|i| format!("{i:03x}")).collect();
+        out["topMatches"] = bad.is_empty().into();
+        if !bad.is_empty() {
+            out["topMismatchedShards"] = bad.into();
+            differs.push("top.txt");
+        }
+    } else {
+        eprintln!("no top.txt in {}: not compared", dir.display());
+    }
+    let root_path = dir.join("root.json");
+    if root_path.exists() {
+        let published: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&root_path)?).context("root.json")?;
+        let matches = ["root", "total", "entries"].iter().all(|k| published.get(*k) == out.get(*k));
+        out["rootJsonMatches"] = matches.into();
+        if !matches {
+            differs.push("root.json");
+        }
+    } else {
+        eprintln!("no root.json in {}: not compared", dir.display());
+    }
+    if let Some((url, escrow)) = escrow {
+        let onchain = escrow_root(&Rpc::new(url, 0, 1)?, escrow).await?;
+        out["escrowRoot"] = onchain.to_string().into();
+        out["rootMatches"] = (onchain == tree.root).into();
+        if onchain != tree.root {
+            differs.push("the escrow's root");
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    ensure!(differs.is_empty(), "the root recomputed from the shards differs from {}", differs.join(", "));
+    Ok(())
+}
+
+/// The `fetch` tool: downloads a list's published files from `url` (where `merkle`'s output was uploaded) into
+/// `dir`: the 4,096 shards and `top.txt`, and `root.json` if it is published. The only step that needs the network;
+/// `verify` and `proof` then read the files offline.
+pub async fn fetch_cmd(url: &str, dir: &Path) -> Result<()> {
+    let base = url.trim_end_matches('/');
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build()?;
+    std::fs::create_dir_all(dir.join("shards"))?;
+    let mut files: Vec<String> = (0..SHARDS).map(|i| format!("shards/{i:03x}.csv")).collect();
+    files.push("top.txt".into());
+    let client = &client;
+    futures::stream::iter(files)
+        .map(|file| async move {
+            let body = download(client, &format!("{base}/{file}")).await?.with_context(|| format!("{base}/{file}: not found"))?;
+            write_atomically(&dir.join(&file), &body)
+        })
+        .buffer_unordered(32)
+        .try_collect::<Vec<()>>()
+        .await?;
+    match download(client, &format!("{base}/root.json")).await? {
+        Some(body) => write_atomically(&dir.join("root.json"), &body)?,
+        None => eprintln!("{base}/root.json is not published"),
+    }
+    eprintln!("{SHARDS} shards and top.txt -> {}; check them offline: zil-snapshot verify {}", dir.display(), dir.display());
+    Ok(())
+}
+
+/// A file's body, or None if the server has no such file (404); retries timeouts, 429 and server errors.
+async fn download(client: &reqwest::Client, url: &str) -> Result<Option<Vec<u8>>> {
+    let mut attempt = 0u32;
+    loop {
+        let retry = match client.get(url).send().await {
+            Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => return Ok(None),
+            Ok(r) if r.status().is_success() => match r.bytes().await {
+                Ok(body) => return Ok(Some(body.to_vec())),
+                Err(e) => format!("{url}: {e}"),
+            },
+            Ok(r) if r.status().is_server_error() || r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                format!("{url}: HTTP {}", r.status())
+            }
+            Ok(r) => bail!("{url}: HTTP {}", r.status()),
+            Err(e) => format!("{url}: {e}"),
+        };
+        attempt += 1;
+        ensure!(attempt < 5, "{retry} (after {attempt} attempts)");
+        tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+    }
+}
+
+fn write_atomically(path: &Path, body: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// The `merkle` stage: shards, top file and root of a migration list. Prints the root and the total.
+pub fn merkle_cmd(csv: &Path, dir: &Path) -> Result<()> {
+    let list_sha256 = crate::sha256_file(csv)?;
+    let tree = Tree::build(&list::read(csv)?)?;
+    let shards = dir.join("shards");
+    std::fs::create_dir_all(&shards)?;
+    for (i, rows) in tree.shards.iter().enumerate() {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(shards.join(format!("{i:03x}.csv")))?);
+        for (k, a) in rows {
+            writeln!(f, "{k},{a}")?;
+        }
+        f.flush()?;
+    }
+    let mut top = std::io::BufWriter::new(std::fs::File::create(dir.join("top.txt"))?);
+    for r in &tree.shard_roots {
+        writeln!(top, "{r}")?;
+    }
+    top.flush()?;
+    std::fs::write(dir.join("root.json"), serde_json::to_string_pretty(&root_json(&tree, Some(&list_sha256)))? + "\n")?;
+    println!("root {} total {} entries {}", tree.root, tree.total, tree.entries);
+    eprintln!("{SHARDS} shards, top.txt, root.json -> {}", dir.display());
+    Ok(())
+}
+
+/// The calldata the ZKP app produces, `claim(uint256[2] pA, uint256[2][2] pB, uint256[2] pC,
+/// uint256[4] pubSignals)`: its 12 words in order; pubSignals are [oldAddress, newAddress, domain, isHardened].
+pub fn parse_zkp_calldata(calldata: &str) -> Result<[U256; 12]> {
+    let bytes = abi::unhex(calldata.trim())?;
+    let sig = "claim(uint256[2],uint256[2][2],uint256[2],uint256[4])";
+    ensure!(bytes.len() == 4 + 12 * 32, "the ZKP app's calldata is {} bytes, expected {}", bytes.len(), 4 + 12 * 32);
+    ensure!(bytes[..4] == abi::sel(sig), "the ZKP app's calldata does not call {sig}");
+    Ok(std::array::from_fn(|i| U256::from_be_slice(&bytes[4 + 32 * i..4 + 32 * (i + 1)])))
+}
+
+fn word_address(word: &U256, what: &str) -> Result<Address> {
+    let bytes = word.to_be_bytes::<32>();
+    ensure!(bytes[..12].iter().all(|b| *b == 0), "the ZKP app's {what} is not an address");
+    Ok(Address::from_slice(&bytes[12..]))
+}
+
+/// L1Escrow's ZK claim: the ZKP app's arguments followed by the legacy account's leaf amount and Merkle proof,
+/// `claim(uint256[2],uint256[2][2],uint256[2],uint256[4],uint256,bytes32[])`.
+pub fn zk_claim_calldata(words: &[U256; 12], amount: U256, proof: &[B256]) -> String {
+    let uints = |ws: &[U256]| DynSolValue::FixedArray(ws.iter().map(|w| DynSolValue::Uint(*w, 256)).collect());
+    abi::calldata(
+        "claim(uint256[2],uint256[2][2],uint256[2],uint256[4],uint256,bytes32[])",
+        &[
+            uints(&words[0..2]),
+            DynSolValue::FixedArray(vec![uints(&words[2..4]), uints(&words[4..6])]),
+            uints(&words[6..8]),
+            uints(&words[8..12]),
+            DynSolValue::Uint(amount, 256),
+            DynSolValue::Array(proof.iter().map(|p| DynSolValue::FixedBytes(*p, 32)).collect()),
+        ],
+    )
+}
+
+/// The `proof` tool: rebuilds the whole tree from the list (a CSV file) or from its published files (a directory, as
+/// `fetch` writes it) and prints an account's entitlement, its proof and the calldata of a direct claim. With the
+/// ZKP app's calldata of a legacy account (`zkp_calldata`), whose account it must be, it prints the calldata of the
+/// escrow's ZK claim instead, which pays the destination in the proof and anyone can submit. With an Ethereum RPC and
+/// the escrow's address it also compares the root (and the proof's domain) with the escrow's and reports the key's
+/// override, which replaces the leaf once the account has claimed or was corrected.
+pub async fn proof_cmd(
+    account: &str,
+    list_path: &Path,
+    expect_sha256: Option<&str>,
+    zkp_calldata: Option<&str>,
+    escrow: Option<(&str, &str)>,
+) -> Result<()> {
+    let key = list::key_of(account)?;
+    let zkp = zkp_calldata.map(parse_zkp_calldata).transpose()?;
+    if let Some(words) = &zkp {
+        let legacy = word_address(&words[8], "oldAddress")?;
+        ensure!(keccak256(legacy) == key, "the ZKP app's calldata is for {legacy}, not {account}");
+    }
+    let (tree, list_sha256) = if list_path.is_dir() {
+        ensure!(expect_sha256.is_none(), "--expect-sha256 checks a list file, not a directory of shards");
+        (read_shards(list_path)?, None)
+    } else {
+        let list_sha256 = crate::sha256_file(list_path)?;
+        if let Some(expected) = expect_sha256 {
+            ensure!(list_sha256 == expected.trim().trim_start_matches("0x").to_lowercase(), "{}: SHA-256 {list_sha256}, expected {expected}", list_path.display());
+        }
+        (Tree::build(&list::read(list_path)?)?, Some(list_sha256))
+    };
+    let mut out = root_json(&tree, list_sha256.as_deref());
+    out["key"] = key.to_string().into();
+    match tree.proof(&key) {
+        Some((amount, proof)) => {
+            ensure!(verify(&proof, &tree.root, &leaf(&key, &amount)), "internal error: the proof does not verify");
+            out["amount"] = amount.to_string().into();
+            match &zkp {
+                Some(words) => out["zkClaimCalldata"] = zk_claim_calldata(words, amount, &proof).into(),
+                None => {
+                    out["directClaimCalldata"] = abi::calldata(
+                        "claim(uint256,bytes32[])",
+                        &[DynSolValue::Uint(amount, 256), DynSolValue::Array(proof.iter().map(|p| DynSolValue::FixedBytes(*p, 32)).collect())],
+                    )
+                    .into()
+                }
+            }
+            out["proof"] = proof.iter().map(|p| p.to_string()).collect::<Vec<_>>().into();
+        }
+        None => out["amount"] = "0".into(),
+    }
+    if let Some(words) = &zkp {
+        out["destination"] = word_address(&words[9], "newAddress")?.to_string().into();
+        out["zkDomain"] = words[10].to_string().into();
+    }
+    if let Some((url, escrow)) = escrow {
+        // the shared client: request timeout and retries on transient errors, as the compile stages use
+        let rpc = &Rpc::new(url, 0, 1)?;
+        let onchain = escrow_root(rpc, escrow).await?;
+        out["escrowRoot"] = onchain.to_string().into();
+        out["rootMatches"] = (onchain == tree.root).into();
+        let r = abi::unhex(&eth_call(rpc, escrow, &abi::calldata("overrideOf(bytes32)", &[DynSolValue::FixedBytes(key, 32)])).await?)?;
+        ensure!(r.len() == 64, "overrideOf returned {} bytes", r.len());
+        let set = r[63] != 0;
+        out["override"] = if set { U256::from_be_slice(&r[..32]).to_string().into() } else { serde_json::Value::Null };
+        if let Some(words) = &zkp {
+            let domain = abi::unhex(&eth_call(rpc, escrow, &abi::calldata("DOMAIN()", &[])).await?)?;
+            ensure!(domain.len() == 32, "DOMAIN() returned {} bytes", domain.len());
+            out["zkDomainMatches"] = (U256::from_be_slice(&domain) == words[10]).into();
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    if out.get("rootMatches") == Some(&false.into()) {
+        bail!("the escrow's root differs from the list's");
+    }
+    if out.get("zkDomainMatches") == Some(&false.into()) {
+        bail!("the ZK proof's domain is not the escrow's DOMAIN: the claim would revert");
+    }
+    Ok(())
+}
+
+async fn escrow_root(rpc: &Rpc, escrow: &str) -> Result<B256> {
+    let root = abi::unhex(&eth_call(rpc, escrow, &abi::calldata("root()", &[])).await?)?;
+    ensure!(root.len() == 32, "{escrow} returned {} bytes for root(): is it the escrow?", root.len());
+    Ok(B256::from_slice(&root))
+}
+
+async fn eth_call(rpc: &Rpc, to: &str, data: &str) -> Result<String> {
+    let res = rpc.call("eth_call", serde_json::json!([{"to": to, "data": data}, "latest"])).await.with_context(|| format!("eth_call {to}"))?;
+    res.as_str().map(str::to_string).with_context(|| format!("eth_call {to}: no result in {res}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn entries(rows: &[(&str, u64)]) -> Vec<list::Entry> {
+        rows.iter().map(|(a, n)| list::Entry { key: list::key_of(a).unwrap(), amount: U256::from(*n) }).collect()
+    }
+
+    #[test]
+    fn every_proof_verifies_and_shards_split_by_prefix() {
+        // keys sharing a prefix land in one shard (several leaves, an odd count), the others alone
+        let rows: Vec<(String, u64)> = (0..7u64)
+            .map(|i| (format!("0xabc{i:061x}"), 10 + i))
+            .chain((1..=40u64).map(|i| (format!("0x{:040x}", i * 7919), i)))
+            .collect();
+        let rows: Vec<(&str, u64)> = rows.iter().map(|(a, n)| (a.as_str(), *n)).collect();
+        let list = entries(&rows);
+        let tree = Tree::build(&list).unwrap();
+        assert_eq!(tree.shards[0xabc].len(), 7);
+        for e in &list {
+            let (amount, proof) = tree.proof(&e.key).unwrap();
+            assert_eq!(amount, e.amount);
+            assert!(verify(&proof, &tree.root, &leaf(&e.key, &amount)));
+            assert!(!verify(&proof, &tree.root, &leaf(&e.key, &(amount + U256::from(1)))));
+        }
+        assert!(tree.proof(&B256::from_str(&format!("0x{:064x}", 1)).unwrap()).is_none());
+        assert_eq!(tree.total, U256::from((10..17).sum::<u64>() + (1..=40).sum::<u64>()));
+    }
+
+    #[test]
+    fn a_shard_file_and_the_top_file_give_the_proof() {
+        let list = entries(&[("0x00000000000000000000000000000000000000aa", 5), ("0x00000000000000000000000000000000000000bb", 6)]);
+        let tree = Tree::build(&list).unwrap();
+        let key = list[1].key;
+        let shard = shard_of(&key);
+        // what a claim page does: the shard's rows (already in key order) and the 4,096 shard roots
+        let rows = &tree.shards[shard];
+        let index = rows.iter().position(|(k, _)| *k == key).unwrap();
+        let mut proof = path_of(&shard_leaves(rows), index);
+        proof.extend(path_of(&tree.shard_roots, shard));
+        assert_eq!(proof.len() - path_of(&shard_leaves(rows), index).len(), 12);
+        assert!(verify(&proof, &tree.root, &leaf(&key, &U256::from(6))));
+        assert_eq!(Some((U256::from(6), proof)), tree.proof(&key));
+    }
+
+    #[test]
+    fn refuses_zero_amounts_and_empty_lists() {
+        assert!(Tree::build(&[]).is_err());
+        assert!(Tree::build(&entries(&[("0x00000000000000000000000000000000000000aa", 0)])).is_err());
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("zil-snapshot-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A list with keys sharing a shard, written by `merkle` into a fresh directory; returns the directory and tree.
+    fn published(name: &str) -> (std::path::PathBuf, Tree) {
+        let dir = tmp(name);
+        let rows: String = (0..5u64)
+            .map(|i| format!("0xabc{i:061x},{}\n", 100 + i))
+            .chain((1..=30u64).map(|i| format!("0x{:040x},{i}\n", i * 7919)))
+            .collect();
+        std::fs::write(dir.join("list.csv"), rows).unwrap();
+        merkle_cmd(&dir.join("list.csv"), &dir.join("out")).unwrap();
+        let tree = Tree::build(&list::read(&dir.join("list.csv")).unwrap()).unwrap();
+        (dir.join("out"), tree)
+    }
+
+    #[tokio::test]
+    async fn the_published_files_give_back_the_lists_root() {
+        let (dir, tree) = published("roundtrip");
+        let read = read_shards(&dir).unwrap();
+        assert_eq!((read.root, read.total, read.entries), (tree.root, tree.total, tree.entries));
+        assert_eq!(read.shard_roots, tree.shard_roots);
+        verify_cmd(&dir, None).await.unwrap();
+        // the proof from the published files is the proof from the list
+        let key = list::key_of(&format!("0xabc{:061x}", 3)).unwrap();
+        assert_eq!(read.proof(&key), tree.proof(&key));
+    }
+
+    #[tokio::test]
+    async fn verify_refuses_files_that_do_not_give_the_published_root() {
+        let shard = |dir: &Path| dir.join("shards/abc.csv");
+        // an amount changed in a shard: its root differs from top.txt and the root from root.json
+        let (dir, _) = published("tampered");
+        let text = std::fs::read_to_string(shard(&dir)).unwrap().replacen(",100", ",101", 1);
+        std::fs::write(shard(&dir), text).unwrap();
+        let err = verify_cmd(&dir, None).await.unwrap_err().to_string();
+        assert!(err.contains("top.txt") && err.contains("root.json"), "{err}");
+        // a row in another prefix's shard, rows out of order, an address instead of a key, a missing shard
+        let (dir, _) = published("misplaced");
+        let row = std::fs::read_to_string(shard(&dir)).unwrap().lines().next().unwrap().to_string();
+        std::fs::write(dir.join("shards/000.csv"), format!("{row}\n")).unwrap();
+        assert!(read_shards(&dir).err().unwrap().to_string().contains("belongs to shard abc"));
+        let (dir, _) = published("unordered");
+        let mut rows: Vec<String> = std::fs::read_to_string(shard(&dir)).unwrap().lines().map(str::to_string).collect();
+        rows.swap(0, 1);
+        std::fs::write(shard(&dir), rows.join("\n")).unwrap();
+        assert!(read_shards(&dir).err().unwrap().to_string().contains("out of order"));
+        let (dir, _) = published("address");
+        std::fs::write(shard(&dir), "0x00000000000000000000000000000000000000aa,5\n").unwrap();
+        assert!(read_shards(&dir).err().unwrap().to_string().contains("not a 32-byte key"));
+        let (dir, _) = published("missing");
+        std::fs::remove_file(shard(&dir)).unwrap();
+        assert!(read_shards(&dir).is_err());
+    }
+
+    // the ZKP app's proof of the contract tests (SOURCE's seed phrase holder sends to DESTINATION, domain 32769), and
+    // L1Escrow's ZK claim of it with leaf amount 1000 and proof [0x01.., 0x02..], encoded by Foundry's cast (the same
+    // constants as app/test/ethereum_escrow_test.dart)
+    const ZKP_APP_CALLDATA: &str = "0xcf1c94611e8b379dcd92526ee5767559eb18f482301b6a452181580444666c4f203cae582751a05cd8a7b18e32de7f7966e87e22bd05f8d10ad3a57205a3516a6141aaea183bec4c43763668c7b0534ab3e41a2b05f0bc2edf34bcdb267b76f41ee254050c03797d6dbb4b2a62c985010e0509d7b13032d956092cc5ec068e2a682ad4f112028efa8be2e1537a79ea1de92e1abdb0e44a0c61804b4a296f2e4852eba046086bea21af1019b8952ba49f3d7fdef859266a91fab11d750b72c6e8e79252671d22394c2d7511eb60ff7f58f73665278d971f093fa847ee09a5a4af5a01e4ab131e567bc398131d10f912f1fd12561ea8ed8dd14854ebbba58b05119e8800d20000000000000000000000004d69cbf7cda2e4e47513afe79a19f4dd3949fa1300000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b0700000000000000000000000000000000000000000000000000000000000080010000000000000000000000000000000000000000000000000000000000000001";
+    const ZK_CLAIM: &str = "0xdbe45fa31e8b379dcd92526ee5767559eb18f482301b6a452181580444666c4f203cae582751a05cd8a7b18e32de7f7966e87e22bd05f8d10ad3a57205a3516a6141aaea183bec4c43763668c7b0534ab3e41a2b05f0bc2edf34bcdb267b76f41ee254050c03797d6dbb4b2a62c985010e0509d7b13032d956092cc5ec068e2a682ad4f112028efa8be2e1537a79ea1de92e1abdb0e44a0c61804b4a296f2e4852eba046086bea21af1019b8952ba49f3d7fdef859266a91fab11d750b72c6e8e79252671d22394c2d7511eb60ff7f58f73665278d971f093fa847ee09a5a4af5a01e4ab131e567bc398131d10f912f1fd12561ea8ed8dd14854ebbba58b05119e8800d20000000000000000000000004d69cbf7cda2e4e47513afe79a19f4dd3949fa1300000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b070000000000000000000000000000000000000000000000000000000000008001000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000003e800000000000000000000000000000000000000000000000000000000000001c0000000000000000000000000000000000000000000000000000000000000000201010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202";
+
+    #[test]
+    fn the_zk_claim_is_the_zkp_apps_arguments_with_the_leaf() {
+        let words = parse_zkp_calldata(ZKP_APP_CALLDATA).unwrap();
+        assert_eq!(word_address(&words[8], "oldAddress").unwrap().to_string(), "0x4D69CbF7cdA2e4e47513Afe79A19F4dD3949Fa13");
+        assert_eq!(word_address(&words[9], "newAddress").unwrap().to_string(), "0x38467F10a56226E8147bD5C8977CeFC61A027B07");
+        assert_eq!(words[10], U256::from(32769));
+        let proof = [B256::repeat_byte(1), B256::repeat_byte(2)];
+        assert_eq!(zk_claim_calldata(&words, U256::from(1000), &proof), ZK_CLAIM);
+        assert!(parse_zkp_calldata(&ZKP_APP_CALLDATA[..ZKP_APP_CALLDATA.len() - 2]).is_err(), "truncated");
+        assert!(parse_zkp_calldata(&ZKP_APP_CALLDATA.replacen("cf1c9461", "cf1c9462", 1)).is_err(), "another function");
+    }
+
+    #[tokio::test]
+    async fn the_zk_claim_needs_the_legacy_accounts_own_calldata() {
+        let (dir, _) = published("zkp");
+        let list = dir.parent().unwrap().join("list.csv");
+        std::fs::write(&list, "0x4D69CbF7cdA2e4e47513Afe79A19F4dD3949Fa13,5\n0x00000000000000000000000000000000000000aa,6\n").unwrap();
+        proof_cmd("0x4D69CbF7cdA2e4e47513Afe79A19F4dD3949Fa13", &list, None, Some(ZKP_APP_CALLDATA), None).await.unwrap();
+        let err = proof_cmd("0x00000000000000000000000000000000000000aa", &list, None, Some(ZKP_APP_CALLDATA), None).await.unwrap_err();
+        assert!(err.to_string().contains("is for 0x4D69"), "{err}");
+    }
+
+    /// Serves `root` over HTTP/1.1 (one request per connection; 404 for a missing file) on a local port.
+    async fn serve(root: std::path::PathBuf) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/list", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let root = root.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request.split_whitespace().nth(1).unwrap().trim_start_matches("/list/").to_string();
+                    let response = match std::fs::read(root.join(&path)) {
+                        Ok(body) => [format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len()).into_bytes(), body].concat(),
+                        Err(_) => b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec(),
+                    };
+                    socket.write_all(&response).await.unwrap();
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn fetch_downloads_the_published_files_for_an_offline_verify() {
+        let (published, tree) = published("served");
+        let url = serve(published.clone()).await;
+        let dir = tmp("fetched");
+        fetch_cmd(&url, &dir).await.unwrap();
+        for file in ["top.txt", "root.json", "shards/000.csv", "shards/abc.csv", "shards/fff.csv"] {
+            assert_eq!(std::fs::read(dir.join(file)).unwrap(), std::fs::read(published.join(file)).unwrap(), "{file}");
+        }
+        assert_eq!(read_shards(&dir).unwrap().root, tree.root);
+        verify_cmd(&dir, None).await.unwrap();
+        // root.json is optional; a missing shard is not
+        std::fs::remove_file(published.join("root.json")).unwrap();
+        fetch_cmd(&url, &tmp("no-root-json")).await.unwrap();
+        std::fs::remove_file(published.join("shards/abc.csv")).unwrap();
+        assert!(fetch_cmd(&url, &tmp("no-shard")).await.unwrap_err().to_string().contains("abc.csv: not found"));
+    }
+
+    /// The fixture contracts/test/L1Escrow.t.sol verifies on-chain: the same list must give the same root and proofs.
+    #[test]
+    fn matches_the_solidity_fixture() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/test/fixtures/merkle.json");
+        let fixture: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let list: Vec<list::Entry> = fixture["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| list::Entry { key: list::key_of(e["account"].as_str().unwrap()).unwrap(), amount: U256::from_str(e["amount"].as_str().unwrap()).unwrap() })
+            .collect();
+        let tree = Tree::build(&list).unwrap();
+        assert_eq!(tree.root.to_string(), fixture["root"].as_str().unwrap(), "regenerate with: cargo test -- --ignored write_solidity_fixture");
+        for (e, f) in list.iter().zip(fixture["entries"].as_array().unwrap()) {
+            let proof: Vec<String> = tree.proof(&e.key).unwrap().1.iter().map(|p| p.to_string()).collect();
+            let expected: Vec<String> = f["proof"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+            assert_eq!(proof, expected);
+        }
+    }
+
+    /// Writes the fixture: `cargo test -- --ignored write_solidity_fixture`.
+    #[test]
+    #[ignore]
+    fn write_solidity_fixture() {
+        // addresses the Solidity test can act as (each alone in its shard), and raw keys that share the shard 0xabc
+        let accounts = [
+            "0xe05fcC23807536bEe418f142D19fa0d21BB0cfF7", // vm.addr(0xA11CE), the signing account
+            "0x4D69CbF7cdA2e4e47513Afe79A19F4dD3949Fa13", // the ZKP-app fixture's legacy account
+            "0x00000000000000000000000000000000000D1EC7",
+            "0x00000000000000000000000000000000000007E4",
+            "0x0000000000000000000000000000000000001A57",
+        ];
+        let mut rows: Vec<(String, String)> =
+            accounts.iter().enumerate().map(|(i, a)| (a.to_string(), format!("{}000000000000000000000", i + 1))).collect();
+        rows.extend((0..5u64).map(|i| (format!("0xabc{i:061x}"), format!("{}", 1_000_000 + i))));
+        let list: Vec<list::Entry> =
+            rows.iter().map(|(a, n)| list::Entry { key: list::key_of(a).unwrap(), amount: U256::from_str(n).unwrap() }).collect();
+        let tree = Tree::build(&list).unwrap();
+        let entries: Vec<serde_json::Value> = rows
+            .iter()
+            .zip(&list)
+            .map(|((a, n), e)| {
+                serde_json::json!({
+                    "account": a, "key": e.key.to_string(), "amount": n,
+                    "proof": tree.proof(&e.key).unwrap().1.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let fixture = serde_json::json!({"root": tree.root.to_string(), "total": tree.total.to_string(), "entries": entries});
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/test/fixtures/merkle.json");
+        std::fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_string_pretty(&fixture).unwrap() + "\n").unwrap();
+    }
+}

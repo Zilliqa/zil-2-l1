@@ -1,0 +1,664 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {L1Escrow} from "../src/L1Escrow_v1.sol";
+import {ZilToken} from "../src/ZilToken.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
+
+interface Vm {
+    function addr(uint256 privateKey) external returns (address);
+    function chainId(uint256 newChainId) external;
+    function expectRevert(bytes4 revertData) external;
+    function expectRevert(bytes calldata revertData) external;
+    function getNonce(address account) external view returns (uint64);
+    function prank(address sender) external;
+    function sign(
+        uint256 privateKey,
+        bytes32 digest
+    ) external returns (uint8 v, bytes32 r, bytes32 s);
+    function warp(uint256 timestamp) external;
+    function projectRoot() external view returns (string memory);
+    function readFile(string calldata path) external view returns (string memory);
+    function parseJsonBytes32(string calldata json, string calldata key) external pure returns (bytes32);
+    function parseJsonBytes32Array(string calldata json, string calldata key) external pure returns (bytes32[] memory);
+    function parseJsonString(string calldata json, string calldata key) external pure returns (string memory);
+    function parseJsonAddress(string calldata json, string calldata key) external pure returns (address);
+    function parseUint(string calldata value) external pure returns (uint256);
+    function toString(uint256 value) external pure returns (string memory);
+}
+
+/// @dev Builds a Merkle tree with OpenZeppelin's sorted-pair hashing; an odd node at the end of a level moves up
+///      unchanged. Any tree with that hashing verifies with MerkleProof, so this need not be the list's exact layout.
+library TestTree {
+    function root(bytes32[] memory leaves) internal pure returns (bytes32) {
+        bytes32[] memory level = leaves;
+        while (level.length > 1) level = _up(level);
+        return level[0];
+    }
+
+    function proof(
+        bytes32[] memory leaves,
+        uint256 index
+    ) internal pure returns (bytes32[] memory path) {
+        bytes32[] memory buf = new bytes32[](64);
+        uint256 n;
+        bytes32[] memory level = leaves;
+        while (level.length > 1) {
+            uint256 sibling = index ^ 1;
+            if (sibling < level.length) buf[n++] = level[sibling];
+            level = _up(level);
+            index /= 2;
+        }
+        path = new bytes32[](n);
+        for (uint256 i; i < n; ++i) path[i] = buf[i];
+    }
+
+    function _up(bytes32[] memory level) private pure returns (bytes32[] memory up) {
+        up = new bytes32[]((level.length + 1) / 2);
+        for (uint256 i; i < up.length; ++i) {
+            if (2 * i + 1 < level.length) {
+                (bytes32 a, bytes32 b) = (level[2 * i], level[2 * i + 1]);
+                up[i] = a < b ? keccak256(abi.encode(a, b)) : keccak256(abi.encode(b, a));
+            } else {
+                up[i] = level[2 * i];
+            }
+        }
+    }
+}
+
+contract L1EscrowTest {
+    Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 private constant ACCOUNT_PRIVATE_KEY = 0xA11CE;
+    address private constant OWNER = address(0x0B0B);
+    address private constant GUARDIAN = address(0x5AFE);
+    address private constant RELAYER = address(0xBEEF);
+    address private constant STRANGER = address(0xCAFE);
+    // the ZKP-app fixture: a proof that SOURCE's seed phrase holder sends to DESTINATION, domain 32769
+    address private constant SOURCE = 0x4D69CbF7cdA2e4e47513Afe79A19F4dD3949Fa13;
+    address private constant DESTINATION = 0x38467F10a56226E8147bD5C8977CeFC61A027B07;
+    uint256 private constant ZK_DOMAIN = 0x8001;
+    uint64 private constant WINDOW = 7 days;
+
+    uint256 private constant A_ACCOUNT = 1_000 ether; // the signing account, index 0
+    uint256 private constant A_SOURCE = 2_000 ether; // the ZK fixture's account, index 1
+    uint256 private constant A_DIRECT = 3_000 ether; // a direct claimer, index 2
+    uint256 private constant A_OTHER = 4_000 ether; // index 3
+    uint256 private constant A_LAST = 5_000 ether; // index 4: an odd leaf
+    uint256 private constant TOTAL = A_ACCOUNT + A_SOURCE + A_DIRECT + A_OTHER + A_LAST;
+
+    ZilToken private token;
+    L1Escrow private escrow;
+    address private account;
+    address private direct = address(0xD1EC7);
+    address private other = address(0x07E4);
+    address private last = address(0x1A57);
+    bytes32[] private leaves;
+
+    function setUp() public {
+        account = vm.addr(ACCOUNT_PRIVATE_KEY);
+        escrow = _deploy(ZK_DOMAIN);
+        token = ZilToken(address(escrow.TOKEN()));
+
+        leaves.push(escrow.leaf(_key(account), A_ACCOUNT));
+        leaves.push(escrow.leaf(_key(SOURCE), A_SOURCE));
+        leaves.push(escrow.leaf(_key(direct), A_DIRECT));
+        leaves.push(escrow.leaf(_key(other), A_OTHER));
+        leaves.push(escrow.leaf(_key(last), A_LAST));
+    }
+
+    /// Deploys like the deployment script: implementation, proxy, then the token minting to the proxy, with the
+    /// token's address predicted from the deployer's nonce.
+    function _deploy(uint256 domain) private returns (L1Escrow) {
+        uint64 nonce = vm.getNonce(address(this));
+        address predictedToken = _create(address(this), nonce + 2);
+        L1Escrow implementation = new L1Escrow(IERC20(predictedToken), domain, WINDOW);
+        ERC1967Proxy proxy = new ERC1967Proxy(
+            address(implementation),
+            abi.encodeCall(L1Escrow.initialize, (OWNER, GUARDIAN))
+        );
+        ZilToken t = new ZilToken(address(proxy));
+        require(address(t) == predictedToken, "token address prediction");
+        return L1Escrow(address(proxy));
+    }
+
+    function _setRoot() private {
+        vm.prank(OWNER);
+        escrow.setRoot(TestTree.root(leaves), TOTAL);
+    }
+
+    // --- token and deployment ---
+
+    function test_tokenMintsTheFixedSupplyToTheEscrow() public view {
+        require(token.totalSupply() == 21_000_000_000 ether, "supply");
+        require(token.balanceOf(address(escrow)) == token.totalSupply(), "escrow holds the supply");
+        require(keccak256(bytes(token.name())) == keccak256("Zilliqa"), "name");
+        require(keccak256(bytes(token.symbol())) == keccak256("ZIL"), "symbol");
+        require(token.decimals() == 18, "decimals");
+    }
+
+    function test_storageLocationIsTheErc7201Namespace() public view {
+        bytes32 expected = keccak256(abi.encode(uint256(keccak256("zilliqa.l1escrow.storage")) - 1)) &
+            ~bytes32(uint256(0xff));
+        require(escrow.STORAGE_LOCATION() == expected, "storage location");
+    }
+
+    function test_settingsAndTypedDataDomain() public view {
+        require(escrow.DOMAIN() == ZK_DOMAIN, "ZK domain");
+        require(escrow.CLAIM_WINDOW() == WINDOW, "claim window");
+        (, string memory name, string memory version, uint256 chainId, address verifying, , ) = escrow.eip712Domain();
+        require(keccak256(bytes(name)) == keccak256("L1Escrow"), "EIP-712 name");
+        require(keccak256(bytes(version)) == keccak256("1"), "EIP-712 version");
+        require(chainId == block.chainid, "EIP-712 chain");
+        require(verifying == address(escrow), "EIP-712 verifying contract");
+    }
+
+    function test_initializeCannotBeCalledTwiceNorOnTheImplementation() public {
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        escrow.initialize(STRANGER, STRANGER);
+
+        L1Escrow implementation = new L1Escrow(IERC20(address(token)), ZK_DOMAIN, WINDOW);
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        implementation.initialize(STRANGER, STRANGER);
+    }
+
+    function test_upgradeRequiresOwner() public {
+        L1Escrow next = new L1Escrow(IERC20(address(token)), ZK_DOMAIN, WINDOW);
+        vm.prank(STRANGER);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
+        escrow.upgradeToAndCall(address(next), "");
+
+        vm.prank(OWNER);
+        escrow.upgradeToAndCall(address(next), "");
+    }
+
+    function test_ownershipMovesInTwoSteps() public {
+        vm.prank(STRANGER);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
+        escrow.transferOwnership(STRANGER);
+
+        vm.prank(OWNER);
+        escrow.transferOwnership(STRANGER);
+        require(escrow.owner() == OWNER, "owner changed before acceptance");
+        require(escrow.pendingOwner() == STRANGER, "pending owner");
+
+        vm.prank(GUARDIAN);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, GUARDIAN));
+        escrow.acceptOwnership();
+
+        vm.prank(STRANGER);
+        escrow.acceptOwnership();
+        require(escrow.owner() == STRANGER, "new owner");
+        require(escrow.pendingOwner() == address(0), "pending cleared");
+        vm.prank(OWNER);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, OWNER));
+        escrow.sweepUnallocated(OWNER, 1);
+    }
+
+    // --- root ---
+
+    function test_setRootOnceByOwnerAndBackedByBalance() public {
+        bytes32 r = TestTree.root(leaves);
+
+        vm.prank(STRANGER);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
+        escrow.setRoot(r, TOTAL);
+
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.InvalidRoot.selector);
+        escrow.setRoot(bytes32(0), TOTAL);
+
+        uint256 supply = token.totalSupply();
+        vm.prank(OWNER);
+        vm.expectRevert(abi.encodeWithSelector(L1Escrow.ExceedsCap.selector, supply));
+        escrow.setRoot(r, supply + 1);
+
+        vm.prank(OWNER);
+        escrow.setRoot(r, TOTAL);
+        require(escrow.root() == r, "root");
+        require(escrow.outstanding() == TOTAL, "outstanding");
+        require(escrow.unallocated() == supply - TOTAL, "unallocated");
+
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.RootAlreadySet.selector);
+        escrow.setRoot(r, TOTAL);
+    }
+
+    function test_nothingCanBeClaimedOrCorrectedBeforeTheRoot() public {
+        bytes32[] memory proof = TestTree.proof(leaves, 2);
+        vm.prank(direct);
+        vm.expectRevert(L1Escrow.RootNotSet.selector);
+        escrow.claim(A_DIRECT, proof);
+
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.RootNotSet.selector);
+        escrow.setEntitlement(_key(direct), 0, 1 ether, 0, new bytes32[](0));
+    }
+
+    // --- claims ---
+
+    function test_claimDirectPaysCallerOnce() public {
+        _setRoot();
+        bytes32[] memory proof = TestTree.proof(leaves, 2);
+        require(escrow.claimable(_key(direct), A_DIRECT, proof) == A_DIRECT, "claimable before");
+
+        vm.prank(direct);
+        escrow.claim(A_DIRECT, proof);
+
+        require(token.balanceOf(direct) == A_DIRECT, "caller was not paid");
+        require(escrow.outstanding() == TOTAL - A_DIRECT, "outstanding");
+        (uint256 amount, bool set) = escrow.overrideOf(_key(direct));
+        require(set && amount == 0, "claim recorded as a zero override");
+        require(escrow.claimable(_key(direct), A_DIRECT, proof) == 0, "claimable after");
+
+        vm.prank(direct);
+        vm.expectRevert(L1Escrow.NothingToClaim.selector);
+        escrow.claim(A_DIRECT, proof);
+    }
+
+    function test_claimOfTheOddLastLeaf() public {
+        _setRoot();
+        vm.prank(last);
+        escrow.claim(A_LAST, TestTree.proof(leaves, 4));
+        require(token.balanceOf(last) == A_LAST, "odd leaf paid");
+    }
+
+    function test_claimRejectsWrongAmountProofOrAccount() public {
+        _setRoot();
+        bytes32[] memory proof = TestTree.proof(leaves, 2);
+
+        vm.prank(direct);
+        vm.expectRevert(L1Escrow.InvalidMerkleProof.selector);
+        escrow.claim(A_DIRECT + 1, proof);
+
+        vm.prank(direct);
+        vm.expectRevert(L1Escrow.InvalidMerkleProof.selector);
+        escrow.claim(A_DIRECT, TestTree.proof(leaves, 3));
+
+        vm.prank(STRANGER);
+        vm.expectRevert(L1Escrow.InvalidMerkleProof.selector);
+        escrow.claim(A_DIRECT, proof);
+
+        require(escrow.claimable(_key(direct), A_DIRECT + 1, proof) == 0, "claimable of a wrong leaf");
+    }
+
+    function test_claimWithSignaturePaysTheSigningAccount() public {
+        _setRoot();
+        uint64 deadline = uint64(block.timestamp + WINDOW);
+        bytes memory signature = _signClaim(account, deadline);
+
+        vm.prank(RELAYER);
+        escrow.claim(account, deadline, signature, A_ACCOUNT, TestTree.proof(leaves, 0));
+
+        require(token.balanceOf(account) == A_ACCOUNT, "account was not paid");
+        require(token.balanceOf(RELAYER) == 0, "relayer was paid");
+    }
+
+    function test_claimWithSignatureSurvivesAQueueWithinTheWindowOnly() public {
+        _setRoot();
+        bytes32[] memory proof = TestTree.proof(leaves, 0);
+
+        uint64 tooLate = uint64(block.timestamp + WINDOW + 1);
+        bytes memory overlong = _signClaim(account, tooLate);
+        vm.expectRevert(L1Escrow.InvalidDeadline.selector);
+        escrow.claim(account, tooLate, overlong, A_ACCOUNT, proof);
+
+        uint64 deadline = uint64(block.timestamp + WINDOW);
+        bytes memory signature = _signClaim(account, deadline);
+        vm.warp(block.timestamp + WINDOW + 1);
+        vm.expectRevert(L1Escrow.SignatureExpired.selector);
+        escrow.claim(account, deadline, signature, A_ACCOUNT, proof);
+
+        vm.warp(deadline);
+        escrow.claim(account, deadline, signature, A_ACCOUNT, proof);
+        require(token.balanceOf(account) == A_ACCOUNT, "paid at the deadline");
+    }
+
+    function test_claimWithSignatureRejectsAnotherSignerAndChain() public {
+        _setRoot();
+        bytes32[] memory proof = TestTree.proof(leaves, 0);
+        uint64 deadline = uint64(block.timestamp + 1 hours);
+        bytes memory signature = _signClaim(account, deadline);
+
+        vm.expectRevert(L1Escrow.InvalidSignature.selector);
+        escrow.claim(direct, deadline, signature, A_DIRECT, TestTree.proof(leaves, 2));
+
+        vm.chainId(block.chainid + 1);
+        vm.expectRevert(L1Escrow.InvalidSignature.selector);
+        escrow.claim(account, deadline, signature, A_ACCOUNT, proof);
+    }
+
+    function test_claimWithZkProofPaysTheDestination() public {
+        _setRoot();
+        _claimZk(escrow, A_SOURCE, TestTree.proof(leaves, 1));
+
+        require(token.balanceOf(DESTINATION) == A_SOURCE, "destination was not paid");
+        require(escrow.outstanding() == TOTAL - A_SOURCE, "outstanding");
+
+        vm.expectRevert(L1Escrow.NothingToClaim.selector);
+        _claimZk(escrow, A_SOURCE, TestTree.proof(leaves, 1));
+    }
+
+    function test_claimWithZkProofRequiresTheEscrowsDomain() public {
+        L1Escrow otherDomain = _deploy(1);
+        vm.prank(OWNER);
+        otherDomain.setRoot(TestTree.root(leaves), TOTAL);
+
+        vm.expectRevert(abi.encodeWithSelector(L1Escrow.InvalidDomain.selector, ZK_DOMAIN));
+        _claimZk(otherDomain, A_SOURCE, TestTree.proof(leaves, 1));
+    }
+
+    function test_claimWithZkProofRejectsATamperedSourceDestinationOrHardenedFlag() public {
+        _setRoot();
+        bytes32[] memory proof = TestTree.proof(leaves, 1);
+        // public signals 0, 1 and 3: the legacy account, the destination and isHardened, all bound by the proof
+        uint256[3] memory tampered = [uint256(0), 1, 3];
+        for (uint256 i; i < tampered.length; ++i) {
+            (
+                uint256[2] memory pA,
+                uint256[2][2] memory pB,
+                uint256[2] memory pC,
+                uint256[4] memory pubSignals
+            ) = abi.decode(_zkFixture(), (uint256[2], uint256[2][2], uint256[2], uint256[4]));
+            pubSignals[tampered[i]] ^= 1;
+            vm.expectRevert(abi.encodeWithSignature("Error(string)", "Zk-proof failed"));
+            escrow.claim(pA, pB, pC, pubSignals, A_SOURCE, proof);
+        }
+    }
+
+    function test_claimWithSignatureRejectsATamperedDeadlineAndAReplay() public {
+        _setRoot();
+        bytes32[] memory proof = TestTree.proof(leaves, 0);
+        uint64 deadline = uint64(block.timestamp + WINDOW);
+        bytes memory signature = _signClaim(account, deadline);
+
+        vm.expectRevert(L1Escrow.InvalidSignature.selector);
+        escrow.claim(account, deadline - 1, signature, A_ACCOUNT, proof);
+
+        escrow.claim(account, deadline, signature, A_ACCOUNT, proof);
+        vm.expectRevert(L1Escrow.NothingToClaim.selector);
+        escrow.claim(account, deadline, signature, A_ACCOUNT, proof);
+    }
+
+    // --- corrections ---
+
+    function test_correctionLowersAnUnclaimedLeafAndTheClaimNeedsNoProof() public {
+        _setRoot();
+        bytes32[] memory proof = TestTree.proof(leaves, 2);
+        uint256 lowered = A_DIRECT - 500 ether;
+
+        vm.prank(OWNER);
+        escrow.setEntitlement(_key(direct), A_DIRECT, lowered, A_DIRECT, proof);
+        require(escrow.outstanding() == TOTAL - 500 ether, "outstanding lowered");
+        require(escrow.claimable(_key(direct), A_DIRECT, proof) == lowered, "override replaces the leaf");
+
+        vm.prank(direct);
+        escrow.claim(0, new bytes32[](0));
+        require(token.balanceOf(direct) == lowered, "paid the corrected amount");
+        require(escrow.outstanding() == TOTAL - A_DIRECT, "outstanding after claim");
+    }
+
+    function test_correctionRaisesAClaimedAccount() public {
+        _setRoot();
+        vm.prank(direct);
+        escrow.claim(A_DIRECT, TestTree.proof(leaves, 2));
+
+        vm.prank(OWNER);
+        escrow.setEntitlement(_key(direct), 0, 100 ether, 0, new bytes32[](0));
+        require(escrow.outstanding() == TOTAL - A_DIRECT + 100 ether, "outstanding raised");
+
+        vm.prank(direct);
+        escrow.claim(0, new bytes32[](0));
+        require(token.balanceOf(direct) == A_DIRECT + 100 ether, "paid the raise");
+    }
+
+    function test_correctionAddsAKeyNotInTheList() public {
+        _setRoot();
+        vm.prank(OWNER);
+        escrow.setEntitlement(_key(STRANGER), 0, 7 ether, 0, new bytes32[](0));
+
+        vm.prank(STRANGER);
+        escrow.claim(0, new bytes32[](0));
+        require(token.balanceOf(STRANGER) == 7 ether, "new key paid");
+    }
+
+    function test_correctionOfAnOverriddenKeyUsesTheOverride() public {
+        _setRoot();
+        bytes32 key = _key(direct);
+        bytes32[] memory proof = TestTree.proof(leaves, 2);
+        vm.prank(OWNER);
+        escrow.setEntitlement(key, A_DIRECT, 10 ether, A_DIRECT, proof);
+
+        vm.prank(OWNER);
+        vm.expectRevert(abi.encodeWithSelector(L1Escrow.BalanceChanged.selector, 10 ether));
+        escrow.setEntitlement(key, A_DIRECT, 20 ether, A_DIRECT, proof);
+
+        vm.prank(OWNER);
+        escrow.setEntitlement(key, 10 ether, 20 ether, 0, new bytes32[](0));
+        require(escrow.claimable(key, 0, new bytes32[](0)) == 20 ether, "second correction");
+    }
+
+    function test_correctionRevertsWhenAClaimLandsFirst() public {
+        _setRoot();
+        bytes32[] memory proof = TestTree.proof(leaves, 2);
+        vm.prank(direct);
+        escrow.claim(A_DIRECT, proof);
+
+        vm.prank(OWNER);
+        vm.expectRevert(abi.encodeWithSelector(L1Escrow.BalanceChanged.selector, 0));
+        escrow.setEntitlement(_key(direct), A_DIRECT, A_DIRECT + 1 ether, A_DIRECT, proof);
+    }
+
+    function test_correctionRejectsABadProofStrangersAndOversizedAmounts() public {
+        _setRoot();
+        bytes32[] memory proof = TestTree.proof(leaves, 2);
+
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.InvalidMerkleProof.selector);
+        escrow.setEntitlement(_key(direct), A_DIRECT + 1, 0, A_DIRECT + 1, proof);
+
+        vm.prank(STRANGER);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
+        escrow.setEntitlement(_key(direct), A_DIRECT, 0, A_DIRECT, proof);
+
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.AmountTooLarge.selector);
+        escrow.setEntitlement(_key(direct), A_DIRECT, uint256(type(uint128).max) + 1, A_DIRECT, proof);
+    }
+
+    function test_correctionIncreaseMustFitInUnallocated() public {
+        _setRoot();
+        uint256 free = escrow.unallocated();
+
+        vm.prank(OWNER);
+        vm.expectRevert(abi.encodeWithSelector(L1Escrow.ExceedsCap.selector, free));
+        escrow.setEntitlement(_key(STRANGER), 0, free + 1, 0, new bytes32[](0));
+
+        vm.prank(OWNER);
+        escrow.setEntitlement(_key(STRANGER), 0, free, 0, new bytes32[](0));
+        require(escrow.unallocated() == 0, "all allocated");
+    }
+
+    // --- pause ---
+
+    function test_guardianIsSetAtInitializationAndReplacedByTheOwner() public {
+        require(escrow.guardian() == GUARDIAN, "guardian");
+        require(!escrow.paused(), "paused at start");
+
+        uint64 nonce = vm.getNonce(address(this));
+        L1Escrow implementation = new L1Escrow(IERC20(_create(address(this), nonce + 2)), ZK_DOMAIN, WINDOW);
+        vm.expectRevert(L1Escrow.ZeroAddress.selector);
+        new ERC1967Proxy(address(implementation), abi.encodeCall(L1Escrow.initialize, (OWNER, address(0))));
+
+        vm.prank(STRANGER);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
+        escrow.setGuardian(STRANGER);
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.ZeroAddress.selector);
+        escrow.setGuardian(address(0));
+
+        vm.prank(OWNER);
+        escrow.setGuardian(STRANGER);
+        require(escrow.guardian() == STRANGER, "replaced");
+        vm.prank(GUARDIAN);
+        vm.expectRevert(L1Escrow.NotGuardian.selector);
+        escrow.pause();
+        vm.prank(STRANGER);
+        escrow.pause();
+        require(escrow.paused(), "the new guardian pauses");
+    }
+
+    function test_onlyTheGuardianPausesAndItStopsEveryClaimPath() public {
+        _setRoot();
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.NotGuardian.selector);
+        escrow.pause();
+        vm.prank(STRANGER);
+        vm.expectRevert(L1Escrow.NotGuardian.selector);
+        escrow.pause();
+
+        vm.prank(GUARDIAN);
+        escrow.pause();
+
+        vm.prank(direct);
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        escrow.claim(A_DIRECT, TestTree.proof(leaves, 2));
+
+        uint64 deadline = uint64(block.timestamp + WINDOW);
+        bytes memory signature = _signClaim(account, deadline);
+        bytes32[] memory proof = TestTree.proof(leaves, 0);
+        vm.prank(RELAYER);
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        escrow.claim(account, deadline, signature, A_ACCOUNT, proof);
+
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        _claimZk(escrow, A_SOURCE, TestTree.proof(leaves, 1));
+
+        require(escrow.outstanding() == TOTAL, "nothing paid");
+    }
+
+    function test_onlyTheOwnerUnpauses() public {
+        _setRoot();
+        vm.prank(GUARDIAN);
+        escrow.pause();
+
+        vm.prank(GUARDIAN);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, GUARDIAN));
+        escrow.unpause();
+
+        vm.prank(OWNER);
+        escrow.unpause();
+        vm.prank(direct);
+        escrow.claim(A_DIRECT, TestTree.proof(leaves, 2));
+        require(token.balanceOf(direct) == A_DIRECT, "claims resume");
+    }
+
+    function test_governanceIsNotPaused() public {
+        vm.prank(GUARDIAN);
+        escrow.pause();
+
+        _setRoot();
+        vm.prank(OWNER);
+        escrow.setEntitlement(_key(direct), A_DIRECT, 1 ether, A_DIRECT, TestTree.proof(leaves, 2));
+        vm.prank(OWNER);
+        escrow.sweepUnallocated(STRANGER, 1 ether);
+        L1Escrow next = new L1Escrow(IERC20(address(token)), ZK_DOMAIN, WINDOW);
+        vm.prank(OWNER);
+        escrow.upgradeToAndCall(address(next), "");
+
+        require(escrow.paused(), "still paused after the upgrade");
+        require(escrow.guardian() == GUARDIAN, "guardian kept");
+        require(escrow.claimable(_key(direct), 0, new bytes32[](0)) == 1 ether, "corrected");
+    }
+
+    // --- unallocated ---
+
+    function test_sweepUnallocatedNeverTouchesWhatIsOwed() public {
+        _setRoot();
+        uint256 free = escrow.unallocated();
+
+        vm.prank(STRANGER);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
+        escrow.sweepUnallocated(STRANGER, 1);
+
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.ZeroAddress.selector);
+        escrow.sweepUnallocated(address(0), 1);
+
+        vm.prank(OWNER);
+        vm.expectRevert(abi.encodeWithSelector(L1Escrow.ExceedsCap.selector, free));
+        escrow.sweepUnallocated(OWNER, free + 1);
+
+        vm.prank(OWNER);
+        escrow.sweepUnallocated(OWNER, free);
+        require(token.balanceOf(OWNER) == free, "swept");
+        require(token.balanceOf(address(escrow)) == TOTAL, "what is owed stays");
+
+        vm.prank(direct);
+        escrow.claim(A_DIRECT, TestTree.proof(leaves, 2));
+        require(token.balanceOf(direct) == A_DIRECT, "claims still paid");
+    }
+
+    // --- the tree zil-snapshot builds ---
+
+    /// snapshot/src/merkle.rs writes test/fixtures/merkle.json and checks it in its own tests: the escrow must accept
+    /// the proofs of the two-level sharded tree, including the 12 hashes above the shard and zero (empty) shard roots.
+    function test_acceptsTheProofsOfTheSnapshotTool() public {
+        string memory json = vm.readFile(string.concat(vm.projectRoot(), "/test/fixtures/merkle.json"));
+        L1Escrow e = _deploy(ZK_DOMAIN);
+        vm.prank(OWNER);
+        e.setRoot(vm.parseJsonBytes32(json, ".root"), vm.parseUint(vm.parseJsonString(json, ".total")));
+
+        for (uint256 i; i < 10; ++i) {
+            string memory at = string.concat(".entries[", vm.toString(i), "]");
+            bytes32 key = vm.parseJsonBytes32(json, string.concat(at, ".key"));
+            uint256 amount = vm.parseUint(vm.parseJsonString(json, string.concat(at, ".amount")));
+            bytes32[] memory proof = vm.parseJsonBytes32Array(json, string.concat(at, ".proof"));
+            require(e.claimable(key, amount, proof) == amount, "fixture proof rejected");
+            require(e.claimable(key, amount + 1, proof) == 0, "fixture proof accepted for a wrong amount");
+        }
+
+        // a claim with a fixture proof: the third entry is an address the test can act as
+        address claimer = vm.parseJsonAddress(json, ".entries[2].account");
+        uint256 claimed = vm.parseUint(vm.parseJsonString(json, ".entries[2].amount"));
+        vm.prank(claimer);
+        e.claim(claimed, vm.parseJsonBytes32Array(json, ".entries[2].proof"));
+        require(IERC20(address(e.TOKEN())).balanceOf(claimer) == claimed, "fixture claim paid");
+    }
+
+    // --- helpers ---
+
+    function _claimZk(L1Escrow target, uint256 leafAmount, bytes32[] memory proof) private {
+        (
+            uint256[2] memory pA,
+            uint256[2][2] memory pB,
+            uint256[2] memory pC,
+            uint256[4] memory pubSignals
+        ) = abi.decode(_zkFixture(), (uint256[2], uint256[2][2], uint256[2], uint256[4]));
+        target.claim(pA, pB, pC, pubSignals, leafAmount, proof);
+    }
+
+    function _signClaim(address signer, uint64 deadline) private returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(ACCOUNT_PRIVATE_KEY, escrow.claimDigest(signer, deadline));
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _key(address a) private pure returns (bytes32) {
+        return keccak256(abi.encodePacked(a));
+    }
+
+    function _create(address deployer, uint256 nonce) private pure returns (address) {
+        require(nonce < 0x80 && nonce > 0, "nonce out of the test's range");
+        return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xd6), bytes1(0x94), deployer, uint8(nonce))))));
+    }
+
+    /// A proof of the ZKP app (SOURCE -> DESTINATION, domain 32769), its claim calldata without the selector.
+    function _zkFixture() private pure returns (bytes memory) {
+        return
+            hex"1e8b379dcd92526ee5767559eb18f482301b6a452181580444666c4f203cae582751a05cd8a7b18e32de7f7966e87e22bd05f8d10ad3a57205a3516a6141aaea183bec4c43763668c7b0534ab3e41a2b05f0bc2edf34bcdb267b76f41ee254050c03797d6dbb4b2a62c985010e0509d7b13032d956092cc5ec068e2a682ad4f112028efa8be2e1537a79ea1de92e1abdb0e44a0c61804b4a296f2e4852eba046086bea21af1019b8952ba49f3d7fdef859266a91fab11d750b72c6e8e79252671d22394c2d7511eb60ff7f58f73665278d971f093fa847ee09a5a4af5a01e4ab131e567bc398131d10f912f1fd12561ea8ed8dd14854ebbba58b05119e8800d20000000000000000000000004d69cbf7cda2e4e47513afe79a19f4dd3949fa1300000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b0700000000000000000000000000000000000000000000000000000000000080010000000000000000000000000000000000000000000000000000000000000001";
+    }
+}

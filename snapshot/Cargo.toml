@@ -1,0 +1,30 @@
+[package]
+name = "zil-snapshot"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Compiles the ZQ2 -> Ethereum migration list (one (account, amountWei) row per account) and L1Escrow's Merkle tree"
+
+[[bin]]
+name = "zil-snapshot"
+path = "src/main.rs"
+
+[dependencies]
+alloy = { version = "1.8", default-features = false, features = ["std", "dyn-abi", "rpc-types-eth"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"
+futures = "0.3"
+num-bigint = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+rand = "0.8"
+glob = "0.3"
+zip = { version = "2", default-features = false }
+zstd = "0.13"
+sha2 = "0.10"
+
+[profile.release]
+debug = false

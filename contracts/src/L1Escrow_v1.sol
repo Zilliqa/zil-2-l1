@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: GPL-3.0
+pragma solidity ^0.8.28;
+
+import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
+import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {EIP712Upgradeable} from "@openzeppelin/contracts-upgradeable/utils/cryptography/EIP712Upgradeable.sol";
+import {Groth16Verifier} from "./verifier.sol";
+
+/// @notice Ethereum escrow of the migrated ZIL, an ERC-20 (ZilToken). The migration list is committed by a Merkle root
+///         that this implementation sets once (`setRoot` reverts with RootAlreadySet), though an upgrade could
+///         change that. A leaf is `(keccak256(account), amount)`; a claim proves its leaf and is
+///         released by a ZKP-app proof (pays the proof's destination), an EIP-712 signature (pays the account), or the
+///         account itself (`claim`). Nothing is deducted from a payout: whoever submits a claim pays its gas.
+///
+///         An amount means "still unclaimed". A key's override replaces its leaf: governance writes
+///         one to correct an entitlement (`setEntitlement`), and a claim writes one with amount 0, so the same
+///         mapping records both corrections and claims. A key with an override needs no Merkle proof.
+///
+///         The escrow tracks one total, `outstanding`: the sum of all entitlements not yet claimed. Everything else it
+///         holds is unallocated (`balance - outstanding`); the owner can release it (`sweepUnallocated`), but neither
+///         that nor a correction can take the escrow below what is still owed.
+///
+///         In an emergency the guardian pauses the claims at once (`pause`); only the owner, through the timelock's
+///         delay, unpauses them. Governance (the root, corrections, sweeps, upgrades) is not paused.
+/// @dev UUPS proxy (ERC-1967), owned by a TimelockController whose proposer, executor and canceller is a Safe; the Safe
+///      is also the guardian. The token is an
+///      immutable of the implementation. Leaves use OpenZeppelin's standard double hash,
+///      keccak256(bytes.concat(keccak256(abi.encode(key, amount)))), and proofs its sorted-pair hashing. DOMAIN and
+///      CLAIM_WINDOW are immutables, part of the implementation's code, not of the proxy's storage.
+contract L1Escrow is
+    Initializable,
+    UUPSUpgradeable,
+    Ownable2StepUpgradeable,
+    PausableUpgradeable,
+    EIP712Upgradeable,
+    Groth16Verifier
+{
+    using SafeERC20 for IERC20;
+
+    uint64 public constant VERSION = 1;
+
+    /// @notice The migrated ZIL.
+    IERC20 public immutable TOKEN;
+
+    /// @notice The `domain` public input a ZKP-app proof must carry.
+    uint256 public immutable DOMAIN;
+
+    /// @notice How far in the future an EIP-712 claim's deadline may lie.
+    uint64 public immutable CLAIM_WINDOW;
+
+    bytes32 public constant CLAIM_TYPEHASH =
+        keccak256("Claim(address account,uint64 deadline)");
+
+    /// @notice A key's state once it no longer follows its leaf: a corrected amount, or 0 after a claim.
+    struct Override {
+        uint128 amount; // unclaimed
+        bool set; // replaces the leaf (corrected or claimed)
+    }
+
+    /// @custom:storage-location erc7201:zilliqa.l1escrow.storage
+    struct L1EscrowStorage {
+        bytes32 root;
+        uint256 outstanding;
+        mapping(bytes32 accountKey => Override) overrides;
+        address guardian;
+    }
+
+    // keccak256(abi.encode(uint256(keccak256("zilliqa.l1escrow.storage")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 public constant STORAGE_LOCATION =
+        0xe229f40135f6004b88a83155c22cca143141c08068ce9dabbfb49dd25e7ce800;
+
+    // Three different ways to claim, recorded with different events
+    event ClaimEvent(
+        address indexed sender,
+        address indexed from,
+        address indexed to,
+        uint256 amount
+    );
+    event ClaimEvent(
+        address indexed sender,
+        address indexed from,
+        uint256 amount
+    );
+    event ClaimEvent(address indexed sender, uint256 amount);
+    event RootSet(address sender, bytes32 root, uint256 total);
+    event SweepEvent(
+        address indexed sender,
+        address indexed to,
+        uint256 amount
+    );
+    event GuardianSet(address previous, address guardian);
+    event EntitlementConfigured(
+        address sender,
+        uint256 current,
+        uint256 amount,
+        bytes32 indexed accountKey
+    );
+
+    error InvalidDomain(uint256 domain);
+    error ZeroAddress();
+    error InvalidZkProof();
+    error SignatureExpired();
+    error InvalidSignature();
+    error InvalidDeadline();
+    error NothingToClaim();
+    error RootNotSet();
+    error RootAlreadySet();
+    error InvalidRoot();
+    error InvalidMerkleProof();
+    error AmountTooLarge();
+    error ExceedsCap(uint256 unallocated);
+    error BalanceChanged(uint256 current);
+    error NotGuardian();
+
+    /// @param token The migrated ZIL (ZilToken), whose whole supply is minted to the proxy.
+    /// @param domain The `domain` a ZKP-app proof must carry.
+    /// @param claimWindow How far in the future an EIP-712 claim's deadline may lie, in seconds (e.g. 7 days), so a
+    ///        signed claim outlives the relayer's queue while gas is above its ceiling.
+    /// @custom:oz-upgrades-unsafe-allow constructor state-variable-immutable
+    constructor(
+        IERC20 token,
+        uint256 domain,
+        uint64 claimWindow
+    ) {
+        require(address(token) != address(0), ZeroAddress());
+        TOKEN = token;
+        DOMAIN = domain;
+        CLAIM_WINDOW = claimWindow;
+        _disableInitializers();
+    }
+
+    /// @param guardian_ The account that can pause the claims without the timelock's delay (the Safe).
+    function initialize(address owner_, address guardian_) external initializer {
+        __Ownable_init(owner_);
+        __Ownable2Step_init();
+        __Pausable_init();
+        __EIP712_init("L1Escrow", "1");
+        _setGuardian(guardian_);
+    }
+
+    function _s() private pure returns (L1EscrowStorage storage $) {
+        assembly {
+            $.slot := STORAGE_LOCATION
+        }
+    }
+
+    /// @dev Only the owner can upgrade the implementation.
+    function _authorizeUpgrade(address) internal override onlyOwner {}
+
+    // --- views ---
+
+    /// @notice The account that can pause the claims.
+    function guardian() external view returns (address) {
+        return _s().guardian;
+    }
+
+    /// @notice The Merkle root of the migration list; 0 until it is set.
+    function root() external view returns (bytes32) {
+        return _s().root;
+    }
+
+    /// @notice Sum of all entitlements not yet claimed: what the escrow still owes.
+    function outstanding() external view returns (uint256) {
+        return _s().outstanding;
+    }
+
+    /// @notice ZIL the escrow holds beyond what it still owes.
+    function unallocated() public view returns (uint256) {
+        uint256 owed = _s().outstanding;
+        uint256 balance = TOKEN.balanceOf(address(this));
+        return balance > owed ? balance - owed : 0;
+    }
+
+    /// @notice A key's override: its unclaimed amount, and whether it replaces the leaf.
+    function overrideOf(
+        bytes32 accountKey
+    ) external view returns (uint256 amount, bool set) {
+        Override storage o = _s().overrides[accountKey];
+        return (o.amount, o.set);
+    }
+
+    /// @notice What a key can claim now: its override's amount if it has one, otherwise `leafAmount` if the proof
+    ///         shows that leaf, otherwise 0.
+    function claimable(
+        bytes32 accountKey,
+        uint256 leafAmount,
+        bytes32[] calldata proof
+    ) external view returns (uint256) {
+        Override storage o = _s().overrides[accountKey];
+        if (o.set) return o.amount;
+        return _isLeaf(accountKey, leafAmount, proof) ? leafAmount : 0;
+    }
+
+    /// @notice The EIP-712 digest an account signs to claim.
+    function claimDigest(
+        address account,
+        uint64 deadline
+    ) public view returns (bytes32) {
+        return
+            _hashTypedDataV4(
+                keccak256(abi.encode(CLAIM_TYPEHASH, account, deadline))
+            );
+    }
+
+    /// @notice The leaf of a key and amount, as the migration list's Merkle tree hashes it.
+    function leaf(
+        bytes32 accountKey,
+        uint256 amount
+    ) public pure returns (bytes32) {
+        return
+            keccak256(bytes.concat(keccak256(abi.encode(accountKey, amount))));
+    }
+
+    // --- governance ---
+
+    /// @notice Stops all claims at once, without the timelock's delay. Only the guardian.
+    function pause() external {
+        require(msg.sender == _s().guardian, NotGuardian());
+        _pause();
+    }
+
+    /// @notice Resumes the claims. Only the owner, so it waits for the timelock's delay.
+    function unpause() external onlyOwner {
+        _unpause();
+    }
+
+    /// @notice Replaces the guardian.
+    function setGuardian(address guardian_) external onlyOwner {
+        _setGuardian(guardian_);
+    }
+
+    function _setGuardian(address guardian_) private {
+        require(guardian_ != address(0), ZeroAddress());
+        L1EscrowStorage storage $ = _s();
+        emit GuardianSet($.guardian, guardian_);
+        $.guardian = guardian_;
+    }
+
+    /// @notice Commits the migration list. Once only: corrections go through `setEntitlement`, so no published
+    ///         proof ever goes stale. `total` is the list's sum; the escrow must hold at least that much.
+    function setRoot(bytes32 root_, uint256 total) external onlyOwner {
+        L1EscrowStorage storage $ = _s();
+        require($.root == bytes32(0), RootAlreadySet());
+        require(root_ != bytes32(0), InvalidRoot());
+        uint256 free = unallocated();
+        require(total <= free, ExceedsCap(free));
+        $.root = root_;
+        $.outstanding += total;
+        emit RootSet(msg.sender, root_, total);
+    }
+
+    /// @notice Releases ZIL from the unallocated part. Never touches what is owed.
+    function sweepUnallocated(address to, uint256 amount) external onlyOwner {
+        require(to != address(0), ZeroAddress());
+        uint256 free = unallocated();
+        require(amount <= free, ExceedsCap(free));
+        TOKEN.safeTransfer(to, amount);
+        emit SweepEvent(msg.sender, to, amount);
+    }
+
+    /// @notice Corrects an account's entitlement: raises or lowers it, or sets one for an account that has none
+    ///         (not in the list, or already claimed). Its current unclaimed amount is the override's if the key has
+    ///         one; otherwise `leafAmount`, proven by `proof`, for a key in the list; otherwise 0 (pass leafAmount 0
+    ///         and no proof). `expected` must equal it, so a claim that lands first makes the correction revert
+    ///         instead of paying twice. An increase must be covered by the unallocated part; a reduction returns
+    ///         the difference to it.
+    /// @dev A key that has a leaf but is corrected as if it had none keeps its leaf amount in `outstanding`, which
+    ///      then overstates what is owed: the safe direction.
+    function setEntitlement(
+        bytes32 accountKey,
+        uint256 expected,
+        uint256 amount,
+        uint256 leafAmount,
+        bytes32[] calldata proof
+    ) external onlyOwner {
+        L1EscrowStorage storage $ = _s();
+        require($.root != bytes32(0), RootNotSet());
+        require(amount <= type(uint128).max, AmountTooLarge());
+        Override storage o = $.overrides[accountKey];
+        uint256 current;
+        if (o.set) {
+            current = o.amount;
+        } else if (leafAmount != 0) {
+            require(
+                _isLeaf(accountKey, leafAmount, proof),
+                InvalidMerkleProof()
+            );
+            current = leafAmount;
+        }
+        require(current == expected, BalanceChanged(current));
+        if (amount > current) {
+            uint256 free = unallocated();
+            require(amount - current <= free, ExceedsCap(free));
+        }
+        $.outstanding = $.outstanding - current + amount;
+        o.amount = uint128(amount);
+        o.set = true;
+        emit EntitlementConfigured(msg.sender, current, amount, accountKey);
+    }
+
+    // --- claims ---
+
+    /// @notice Pays the destination committed by a valid legacy-account proof.
+    /// @param pubSignals [oldAddress, newAddress, domain, isHardened]
+    /// @param leafAmount, proof The account's leaf; ignored (pass 0 and no proof) if the key has an override.
+    function claim(
+        uint256[2] calldata pA,
+        uint256[2][2] calldata pB,
+        uint256[2] calldata pC,
+        uint256[4] calldata pubSignals,
+        uint256 leafAmount,
+        bytes32[] calldata proof
+    ) external whenNotPaused {
+        (address account, address recipient) = _verifyZkClaim(
+            pA,
+            pB,
+            pC,
+            pubSignals
+        );
+        uint256 amount = _payout(account, recipient, leafAmount, proof);
+        emit ClaimEvent(msg.sender, account, recipient, amount);
+    }
+
+    /// @notice Pays an EVM account after verifying its EIP-712 signature.
+    function claim(
+        address account,
+        uint64 deadline,
+        bytes calldata signature,
+        uint256 leafAmount,
+        bytes32[] calldata proof
+    ) external whenNotPaused {
+        _verifySignedClaim(account, deadline, signature);
+        uint256 amount = _payout(account, account, leafAmount, proof);
+        emit ClaimEvent(msg.sender, account, amount);
+    }
+
+    /// @notice Pays the caller's entitlement directly.
+    function claim(uint256 leafAmount, bytes32[] calldata proof) external whenNotPaused {
+        uint256 amount = _payout(msg.sender, msg.sender, leafAmount, proof);
+        emit ClaimEvent(msg.sender, amount);
+    }
+
+    /// @dev Checks a ZKP-app proof and returns the legacy account it proves and the destination it commits to.
+    /// @param pubSignals [oldAddress, newAddress, domain, isHardened]
+    function _verifyZkClaim(
+        uint256[2] calldata pA,
+        uint256[2][2] calldata pB,
+        uint256[2] calldata pC,
+        uint256[4] calldata pubSignals
+    ) private view returns (address account, address recipient) {
+        require(pubSignals[2] == DOMAIN, InvalidDomain(pubSignals[2]));
+        account = address(uint160(pubSignals[0]));
+        recipient = address(uint160(pubSignals[1]));
+        require(
+            account != address(0) && recipient != address(0),
+            ZeroAddress()
+        );
+        require(verifyProof(pA, pB, pC, pubSignals), InvalidZkProof());
+    }
+
+    /// @dev Checks that `account` signed a claim whose deadline has not passed and lies within CLAIM_WINDOW.
+    function _verifySignedClaim(
+        address account,
+        uint64 deadline,
+        bytes calldata signature
+    ) private view {
+        // no zero-address check: ECDSA.recover never returns address(0), it reverts on an invalid signature
+        require(block.timestamp <= deadline, SignatureExpired());
+        require(deadline <= block.timestamp + CLAIM_WINDOW, InvalidDeadline());
+        require(
+            ECDSA.recover(claimDigest(account, deadline), signature) == account,
+            InvalidSignature()
+        );
+    }
+
+    /// @dev The migration list's key of an account: keccak256(address), the Zilliqa 2 state-trie key.
+    function _key(address account) private pure returns (bytes32) {
+        return keccak256(abi.encodePacked(account));
+    }
+
+    function _isLeaf(
+        bytes32 accountKey,
+        uint256 amount,
+        bytes32[] calldata proof
+    ) private view returns (bool) {
+        bytes32 root_ = _s().root;
+        return
+            root_ != bytes32(0) &&
+            MerkleProof.verifyCalldata(proof, root_, leaf(accountKey, amount));
+    }
+
+    function _payout(
+        address account,
+        address recipient,
+        uint256 leafAmount,
+        bytes32[] calldata proof
+    ) private returns (uint256 amount) {
+        L1EscrowStorage storage $ = _s();
+        bytes32 key = _key(account);
+        Override storage o = $.overrides[key];
+        if (o.set) {
+            amount = o.amount;
+        } else {
+            require($.root != bytes32(0), RootNotSet());
+            require(_isLeaf(key, leafAmount, proof), InvalidMerkleProof());
+            amount = leafAmount;
+            o.set = true;
+        }
+        require(amount != 0, NothingToClaim());
+        o.amount = 0;
+        $.outstanding -= amount;
+        TOKEN.safeTransfer(recipient, amount);
+    }
+}

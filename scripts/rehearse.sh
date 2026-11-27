@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# Rehearses the Ethereum migration end to end on anvil, by default a fork of mainnet (FORK_URL), with the real list:
+#   1. the list plus three test accounts (an EIP-712 signer, a direct claimer and the ZKP-app fixture's legacy account)
+#      -> zil-snapshot merkle
+#   2. deploy.sh (a test key acts as the Safe)
+#   3. the first root through the timelock with a 48 h delay: executing early fails, then time is warped; a holder's
+#      check: the published files are fetched over HTTP and the root recomputed from them offline equals the escrow's
+#   4. one claim per path: direct, EIP-712 in a relayer batch through Multicall3 (a duplicate in the same batch fails
+#      without sinking it), ZK proof
+#      and a correction raced by the ZK claim, which must revert and is then cancelled
+#   5. corrections: up after a claim, and down for an unclaimed key of the real list; the Safe pauses the claims at
+#      once, and unpausing waits for the timelock's delay
+#   6. the relayer (its default 1000 ZIL minimum) against the same chain: claims
+#      wait while the base fee is above the gas ceiling, then while the escrow is paused, and go out together once it
+#      is unpaused (one Multicall3 batch where the chain has it); a second claim of the same account is refused while
+#      the first is pending, and so is a key that is not in the list, a leaf below the minimum, an account that has
+#      claimed and a second request of an account within 24 h
+#   7. the two-step ownership transfer: the timelock names a new owner, who must accept
+#   8. a gas report
+#
+# Environment:
+#   LIST       the migration list [../snapshot/out/snapshot.csv]
+#   FORK_URL   Ethereum mainnet RPC to fork (anvil fetches the state it touches on demand); unset: a fresh local chain
+#   FORK_BLOCK block to fork at [latest]
+#   PORT       anvil's port [8546]
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+SNAPSHOT=$ROOT/snapshot
+LIST=${LIST:-$SNAPSHOT/out/snapshot.csv}
+PORT=${PORT:-8546}
+export RPC=http://127.0.0.1:$PORT
+WORK=$(mktemp -d)
+trap 'kill "${RELAYER_PID:-}" "${ANVIL_PID:-}" "${HTTP_PID:-}" 2>/dev/null || true; rm -rf "$WORK"' EXIT
+fail() {
+  echo "REHEARSAL FAILED: $*" >&2
+  [ -f "$WORK/relayer.log" ] && { echo "-- relayer log:" >&2; sed 's/\x1b\[[0-9;]*m//g' "$WORK/relayer.log" | tail -20 >&2; }
+  exit 1
+}
+step() { echo "== $*"; }
+[ -f "$LIST" ] || fail "no list at $LIST (LIST=...)"
+
+# anvil's default accounts
+DEPLOYER_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+SAFE_KEY=0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d
+SIGNER_KEY=0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a
+DIRECT_KEY=0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6
+RELAYER_KEY=0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a
+RELAYED_KEY=0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba
+SMALL_KEY=0x92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564e
+RELAYED2_KEY=0x4bbbf85ce3377467afe5d46f804f221813b2bb87f24d81f60f1fcdbf7cbf4356
+NEW_OWNER_KEY=0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6
+NEW_OWNER=$(cast wallet address --private-key $NEW_OWNER_KEY)
+RELAYED2=$(cast wallet address --private-key $RELAYED2_KEY)
+RELAYED=$(cast wallet address --private-key $RELAYED_KEY)
+SMALL=$(cast wallet address --private-key $SMALL_KEY)
+SAFE=$(cast wallet address --private-key $SAFE_KEY)
+SIGNER=$(cast wallet address --private-key $SIGNER_KEY)
+DIRECT=$(cast wallet address --private-key $DIRECT_KEY)
+# the ZKP-app proof of the contract tests: SOURCE's seed phrase holder sends to DESTINATION, domain 32769
+SOURCE=0x4D69CbF7cdA2e4e47513Afe79A19F4dD3949Fa13
+DESTINATION=0x38467F10a56226E8147bD5C8977CeFC61A027B07
+ZK_CALLDATA=$(cast sig 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4])')$(grep -o 'hex"[0-9a-f]\{768\}"' "$ROOT/contracts/test/L1Escrow.t.sol" | tr -d '"' | cut -c4-)
+MULTICALL3=0xcA11bde05977b3631167028862bE2a173976CA11
+# wei amounts as strings: they overflow bash's 64-bit arithmetic
+A_SIGNER=1000000000000000000000 A_DIRECT=2000000000000000000000 A_SOURCE=3000000000000000000000
+A_SOURCE_HALF=1500000000000000000000 RAISE=100000000000000000000 A_DIRECT_RAISED=2100000000000000000000
+# the relayer's default minimum is 1000 ZIL: two claims above it, one just below
+A_RELAYED=1500000000000000000000 A_RELAYED2=1600000000000000000000 A_SMALL=999000000000000000000
+
+step "1. rehearsal list and Merkle tree"
+(cd "$SNAPSHOT" && cargo build --release --locked -q)
+ZS=$SNAPSHOT/target/release/zil-snapshot
+{ cat "$LIST"; printf '%s,%s\n' "$SIGNER" $A_SIGNER "$DIRECT" $A_DIRECT "$SOURCE" $A_SOURCE "$RELAYED" $A_RELAYED "$RELAYED2" $A_RELAYED2 "$SMALL" $A_SMALL; } \
+  > "$WORK/list.csv"
+"$ZS" merkle "$WORK/list.csv" "$WORK/merkle"
+proof() { "$ZS" proof "$1" "$WORK/list.csv"; }
+
+step "2. anvil${FORK_URL:+ (fork of mainnet${FORK_BLOCK:+ at $FORK_BLOCK})} and deployment"
+ANVIL_ARGS=(--port "$PORT" --silent)
+[ -n "${FORK_URL:-}" ] && ANVIL_ARGS+=(--fork-url "$FORK_URL" ${FORK_BLOCK:+--fork-block-number "$FORK_BLOCK"})
+anvil "${ANVIL_ARGS[@]}" & ANVIL_PID=$!
+for _ in $(seq 60); do cast chain-id --rpc-url "$RPC" >/dev/null 2>&1 && break; sleep 1; done
+export DEPLOYMENT=$WORK/deployment.json
+RPC=$RPC DEPLOYER_KEY=$DEPLOYER_KEY SAFE=$SAFE MIN_DELAY=3600 OUT=$DEPLOYMENT "$HERE/deploy.sh" >/dev/null
+ESCROW=$(jq -r .escrow "$DEPLOYMENT") TOKEN=$(jq -r .token "$DEPLOYMENT")
+echo "escrow $ESCROW, token $TOKEN, timelock $(jq -r .timelock "$DEPLOYMENT")"
+
+GAS=()
+send() {   # <label> <key> <to> <calldata> -> records gas; fails on revert
+  local r; r=$(cast send --json --rpc-url "$RPC" --private-key "$2" "$3" "$4") || fail "$1 reverted"
+  [ "$(echo "$r" | jq -r .status)" = 0x1 ] || fail "$1 reverted"
+  GAS+=("$1|$(cast to-dec "$(echo "$r" | jq -r .gasUsed)")")
+}
+gov() { SEND_KEY=$SAFE_KEY "$HERE/governance.sh" "$@" >/dev/null; }
+warp() { cast rpc --rpc-url "$RPC" evm_increaseTime "$1" >/dev/null; cast rpc --rpc-url "$RPC" evm_mine >/dev/null; }
+call() { cast call --rpc-url "$RPC" "$@" | cut -d' ' -f1; }
+balance() { call "$TOKEN" 'balanceOf(address)(uint256)' "$1"; }
+
+step "3. first root: scheduled with a 48 h delay"
+DELAY=172800 gov schedule set-root "$WORK/merkle/root.json"
+gov execute set-root "$WORK/merkle/root.json" 2>/dev/null && fail "the root executed before its delay"
+warp 172800
+EXEC=$(cast calldata 'execute(address,uint256,bytes,bytes32,bytes32)' "$ESCROW" 0 \
+  "$(cast calldata 'setRoot(bytes32,uint256)' "$(jq -r .root "$WORK/merkle/root.json")" "$(jq -r .total "$WORK/merkle/root.json")")" \
+  0x0000000000000000000000000000000000000000000000000000000000000000 0x0000000000000000000000000000000000000000000000000000000000000000)
+send "setRoot (via timelock)" $SAFE_KEY "$(jq -r .timelock "$DEPLOYMENT")" "$EXEC"
+[ "$(call "$ESCROW" 'root()(bytes32)')" = "$(jq -r .root "$WORK/merkle/root.json")" ] || fail root
+[ "$(call "$ESCROW" 'outstanding()(uint256)')" = "$(jq -r .total "$WORK/merkle/root.json")" ] || fail outstanding
+
+step "3b. a holder's check: fetch the published files, recompute the root offline, compare it with the escrow's"
+HTTP_PORT=$((PORT + 2))
+python3 -m http.server -b 127.0.0.1 -d "$WORK/merkle" $HTTP_PORT >/dev/null 2>&1 & HTTP_PID=$!
+for _ in $(seq 30); do curl -sf "http://127.0.0.1:$HTTP_PORT/top.txt" >/dev/null && break; sleep 0.2; done
+"$ZS" fetch "http://127.0.0.1:$HTTP_PORT" "$WORK/fetched" 2>/dev/null
+kill $HTTP_PID; HTTP_PID=
+"$ZS" verify "$WORK/fetched" --escrow "$ESCROW" --eth-rpc "$RPC" | jq -e '.rootMatches and .topMatches and .rootJsonMatches' >/dev/null \
+  || fail "the root recomputed from the fetched files differs"
+[ "$("$ZS" proof "$DIRECT" "$WORK/fetched" | jq -c .proof)" = "$(proof "$DIRECT" | jq -c .proof)" ] \
+  || fail "the proof from the fetched files differs from the list's"
+echo "the root recomputed offline from the fetched files equals the escrow's"
+
+step "4a. direct claim"
+send "claim: direct" $DIRECT_KEY "$ESCROW" "$(proof "$DIRECT" | jq -r .directClaimCalldata)"
+[ "$(balance "$DIRECT")" = $A_DIRECT ] || fail "direct claimer paid $(balance "$DIRECT")"
+
+step "4b. EIP-712 claim in a relayer batch (Multicall3, allowFailure)"
+# what the claim page does: sign Claim(account, deadline) for the escrow's EIP-712 domain, add the leaf and its proof
+claim712() {   # <key> <amount> [<deadline>] [<proof>] -> calldata
+  local account; account=$(cast wallet address --private-key "$1")
+  local deadline=${3:-$(( $(cast block --rpc-url "$RPC" -f timestamp latest) + 6 * 86400 ))}
+  jq -n --argjson chain "$(cast chain-id --rpc-url "$RPC")" --arg escrow "$ESCROW" --arg account "$account" --argjson deadline "$deadline" '{
+    types: {EIP712Domain: [{name: "name", type: "string"}, {name: "version", type: "string"}, {name: "chainId", type: "uint256"},
+                           {name: "verifyingContract", type: "address"}],
+            Claim: [{name: "account", type: "address"}, {name: "deadline", type: "uint64"}]},
+    primaryType: "Claim", domain: {name: "L1Escrow", version: "1", chainId: $chain, verifyingContract: $escrow},
+    message: {account: $account, deadline: $deadline}}' > "$WORK/typed.json"
+  cast calldata 'claim(address,uint64,bytes,uint256,bytes32[])' "$account" "$deadline" \
+    "$(cast wallet sign --private-key "$1" --data --from-file "$WORK/typed.json")" "$2" "${4:-$(proof "$account" | jq -c .proof | tr -d '"')}"
+}
+CLAIM712=$(claim712 $SIGNER_KEY $A_SIGNER)
+if [ "$(cast code --rpc-url "$RPC" $MULTICALL3)" != 0x ]; then
+  send "relayer batch: 1 claim + 1 failing duplicate" $RELAYER_KEY $MULTICALL3 \
+    "$(cast calldata 'aggregate3((address,bool,bytes)[])' "[($ESCROW,true,$CLAIM712),($ESCROW,true,$CLAIM712)]")"
+else
+  echo "(no Multicall3 on this chain: the claim is sent alone)"
+  send "claim: EIP-712" $RELAYER_KEY "$ESCROW" "$CLAIM712"
+fi
+[ "$(balance "$SIGNER")" = $A_SIGNER ] || fail "signer paid $(balance "$SIGNER")"
+[ "$(balance "$(cast wallet address --private-key $RELAYER_KEY)")" = 0 ] || fail "the relayer was paid"
+
+step "4c. a correction scheduled now, before the ZK claim below lands: executing it must revert"
+SOURCE_KEY=$(cast keccak "$SOURCE")
+SOURCE_PROOF=$(proof "$SOURCE" | jq -c .proof)
+SALT=0x$(printf '%064x' 1) gov schedule set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF $A_SOURCE "$SOURCE_PROOF"
+
+step "4d. ZK claim (the ZKP app's proof, domain 32769), its calldata from zil-snapshot proof --zkp-calldata"
+# one argument per line; cast annotates large numbers ("123 [1.2e2]"), which calldata does not take
+mapfile -t ZK < <(cast calldata-decode 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4])' "$ZK_CALLDATA" \
+  | sed -E 's/ \[[0-9.e]+\]//g; s/ //g')
+CAST_ZK=$(cast calldata 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4],uint256,bytes32[])' "${ZK[@]}" $A_SOURCE \
+  "$(echo "$SOURCE_PROOF" | tr -d '"')")
+# what a legacy holder runs: the ZK claim from the ZKP app's calldata and the fetched files, checked against the escrow
+TOOL_ZK=$("$ZS" proof "$SOURCE" "$WORK/fetched" --zkp-calldata "$ZK_CALLDATA" --escrow "$ESCROW" --eth-rpc "$RPC" \
+  | jq -er 'select(.rootMatches and .zkDomainMatches) | .zkClaimCalldata') || fail "zil-snapshot proof --zkp-calldata"
+[ "$TOOL_ZK" = "$CAST_ZK" ] || fail "zil-snapshot's ZK claim differs from cast's"
+"$ZS" proof "$DIRECT" "$WORK/fetched" --zkp-calldata "$ZK_CALLDATA" >/dev/null 2>&1 && fail "another account's ZKP calldata was accepted"
+send "claim: ZK proof" $RELAYER_KEY "$ESCROW" "$TOOL_ZK"
+[ "$(balance "$DESTINATION")" = $A_SOURCE ] || fail "ZK destination paid $(balance "$DESTINATION")"
+
+warp 3600
+RACED=$(SALT=0x$(printf '%064x' 1) "$HERE/governance.sh" execute set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF $A_SOURCE "$SOURCE_PROOF" | jq -r .data)
+OUTCOME=$(cast call --rpc-url "$RPC" --from "$SAFE" "$(jq -r .timelock "$DEPLOYMENT")" "$RACED" 2>&1) \
+  && fail "the correction would execute after the claim it raced"
+echo "$OUTCOME" | grep -q "$(cast sig 'BalanceChanged(uint256)')" || fail "the raced correction reverted for another reason: $OUTCOME"
+SALT=0x$(printf '%064x' 1) SEND_KEY=$SAFE_KEY "$HERE/governance.sh" cancel set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF \
+  $A_SOURCE "$SOURCE_PROOF" | grep -q '(none)$' || fail "the stale correction was not cancelled"
+echo "the raced correction reverts with BalanceChanged(0) and is cancelled"
+
+step "5a. correction up after a claim, claimed without a proof"
+DIRECT_KEYHASH=$(cast keccak "$DIRECT")
+gov schedule set-entitlement "$DIRECT_KEYHASH" 0 $RAISE
+warp 3600
+gov execute set-entitlement "$DIRECT_KEYHASH" 0 $RAISE
+send "claim: direct, override (no proof)" $DIRECT_KEY "$ESCROW" "$(cast calldata 'claim(uint256,bytes32[])' 0 '[]')"
+[ "$(balance "$DIRECT")" = $A_DIRECT_RAISED ] || fail "raise not paid"
+
+step "5b. correction down for an unclaimed key of the real list"
+ROW=$(sed -n "$(( $(wc -l < "$LIST") / 2 ))p" "$LIST")
+KEY=$(echo "$ROW" | cut -d, -f1) AMOUNT=$(echo "$ROW" | cut -d, -f2)
+case ${#KEY} in 42) KEY=$(cast keccak "$KEY") ;; esac
+P=$(proof "$KEY" | jq -c .proof)
+BEFORE=$(call "$ESCROW" 'outstanding()(uint256)')
+SALT=0x$(printf '%064x' 2) gov schedule set-entitlement "$KEY" "$AMOUNT" 1 "$AMOUNT" "$P"
+warp 3600
+SALT=0x$(printf '%064x' 2) gov execute set-entitlement "$KEY" "$AMOUNT" 1 "$AMOUNT" "$P"
+[ "$(call "$ESCROW" 'claimable(bytes32,uint256,bytes32[])(uint256)' "$KEY" "$AMOUNT" "$(echo "$P" | tr -d '"')")" = 1 ] || fail "lowered amount"
+python3 -c "import sys; b,a,n=map(int,sys.argv[1:]); sys.exit(0 if b-a==n-1 else 1)" "$BEFORE" "$(call "$ESCROW" 'outstanding()(uint256)')" "$AMOUNT" \
+  || fail "outstanding after the reduction"
+
+step "5c. the Safe pauses the claims at once (guardian); they resume only through the timelock, in 6"
+gov pause
+[ "$(call "$ESCROW" 'paused()(bool)')" = true ] || fail "not paused"
+cast send -q --rpc-url "$RPC" --private-key $RELAYED2_KEY "$ESCROW" "$(proof "$RELAYED2" | jq -r .directClaimCalldata)" 2>/dev/null \
+  && fail "a claim went through while paused"
+gov schedule unpause
+gov execute unpause 2>/dev/null && fail "unpaused before the delay"
+warp 3600   # executable now; executed in 6, while the relayer's claims wait
+
+step "6. relayer: pause and gas ceiling, local Merkle check, one pending claim and one request a day per account"
+(cd "$ROOT/relayer" && cargo build --locked -q)
+# rust-rapidsnark links librapidsnark.so dynamically; the build leaves it under target/
+RAPIDSNARK=$(find "$ROOT/relayer/target/debug/build" -name librapidsnark.so | head -1)
+export LD_LIBRARY_PATH=$(dirname "$RAPIDSNARK")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+RELAYER_PORT=$((PORT + 1)) CEILING=10000000000   # 10 gwei
+base_fee() { cast rpc --rpc-url "$RPC" anvil_setNextBlockBaseFeePerGas "$1" >/dev/null; cast rpc --rpc-url "$RPC" evm_mine >/dev/null; }
+base_fee 50000000000   # 50 gwei: above the ceiling
+JSONRPC=$RPC PRIVATE_KEY=$RELAYER_KEY ESCROW_ADDRESS=$ESCROW MAX_FEE_PER_GAS=$CEILING \
+  MAX_PRIORITY_FEE_PER_GAS=1000000000 GAS_POLL_SECS=1 LISTEN=127.0.0.1:$RELAYER_PORT FLUTTER_HTDOCS=$WORK \
+  RUST_LOG=info "$ROOT/relayer/target/debug/relayer" > "$WORK/relayer.log" 2>&1 & RELAYER_PID=$!
+relayer_log() { sed 's/\x1b\[[0-9;]*m//g' "$WORK/relayer.log"; }   # without the colours
+for _ in $(seq 30); do curl -sf "http://127.0.0.1:$RELAYER_PORT/health" >/dev/null 2>&1 && break; sleep 1; done
+curl -sf "http://127.0.0.1:$RELAYER_PORT/health" >/dev/null 2>&1 || fail "the relayer did not start"
+submit() {   # <account> <calldata> -> the relayer's JSON-RPC answer
+  curl -s "http://127.0.0.1:$RELAYER_PORT/rpc" -H 'content-type: application/json' -d "$(jq -nc --arg a "$1" --arg d "$2" \
+    '{jsonrpc: "2.0", id: 1, method: "zil_sendTransaction", params: [{from: $a, to: $a, data: $d}]}')"
+}
+# the chain's clock runs ahead of the wall clock by the warps above; the relayer checks deadlines against the wall
+# clock, the escrow against the chain's: an hour after the chain's time satisfies both
+SOON=$(( $(cast block --rpc-url "$RPC" -f timestamp latest) + 3600 ))
+RELAYED_CLAIM=$(claim712 $RELAYED_KEY $A_RELAYED $SOON)
+R=$(submit "$RELAYED" "$RELAYED_CLAIM"); echo "$R" | jq -e .result >/dev/null || fail "the relayer refused a valid claim: $R"
+submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32003' >/dev/null || fail "a second pending claim was accepted"
+R=$(submit "$RELAYED2" "$(claim712 $RELAYED2_KEY $A_RELAYED2 $SOON)"); echo "$R" | jq -e .result >/dev/null || fail "second claim refused: $R"
+submit "$SMALL" "$(claim712 $SMALL_KEY $A_SMALL $SOON)" | jq -e '.error.message | test("below the relayer.s minimum")' >/dev/null \
+  || fail "an entitlement below the minimum was accepted"
+# a key that is not in the list, here with another account's proof: refused locally, before any RPC call
+FRESH_KEY=0x$(openssl rand -hex 32)
+FRESH=$(cast wallet address --private-key "$FRESH_KEY")
+submit "$FRESH" "$(claim712 "$FRESH_KEY" $A_RELAYED2 $SOON "$(proof "$RELAYED2" | jq -c .proof | tr -d '"')")" \
+  | jq -e '.error.message | test("not in the migration list")' >/dev/null || fail "a key that is not in the list was accepted"
+# a listed account that has claimed (4b): passes the local check, refused by the on-chain one
+submit "$SIGNER" "$(claim712 $SIGNER_KEY $A_SIGNER $SOON)" | jq -e '.error.message | test("nothing to claim")' >/dev/null \
+  || fail "an account that has claimed was accepted"
+sleep 4
+[ "$(balance "$RELAYED")$(balance "$RELAYED2")" = 00 ] || fail "a claim went out while the base fee was above the ceiling"
+relayer_log | grep -q "above the gas ceiling" || fail "the relayer did not report the wait"
+echo "both claims wait while the base fee (50 gwei) is above the ceiling (10 gwei)"
+base_fee 1000000000   # 1 gwei
+sleep 4
+[ "$(balance "$RELAYED")$(balance "$RELAYED2")" = 00 ] || fail "a claim went out while the escrow was paused"
+relayer_log | grep -q "escrow paused" || fail "the relayer did not report the pause"
+echo "both still wait under the ceiling while the escrow is paused"
+gov execute unpause
+[ "$(call "$ESCROW" 'paused()(bool)')" = false ] || fail "still paused"
+for _ in $(seq 30); do [ "$(balance "$RELAYED2")" = $A_RELAYED2 ] && break; sleep 1; done
+[ "$(balance "$RELAYED")" = $A_RELAYED ] && [ "$(balance "$RELAYED2")" = $A_RELAYED2 ] || fail "the relayed claims were not paid"
+BATCHES=$(relayer_log | grep -c "claim batch mined")
+echo "both paid once unpaused, in $BATCHES transaction(s)"
+[ "$(cast code --rpc-url "$RPC" $MULTICALL3)" = 0x ] || [ "$BATCHES" = 1 ] || fail "the queued claims were not batched"
+# once paid and released, a second request of the account within 24 h is refused before any RPC call
+for _ in $(seq 10); do submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null && break; sleep 1; done
+submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"
+GAS+=("relayer: last transaction ($([ "$BATCHES" = 1 ] && echo "2 claims batched" || echo "1 claim"))|$(relayer_log | grep -o 'gas_used=[0-9]*' | tail -1 | cut -d= -f2)")
+
+step "7. ownership: the timelock names a new owner, who must accept"
+TIMELOCK=$(jq -r .timelock "$DEPLOYMENT")
+lower() { tr 'A-F' 'a-f'; }
+gov schedule transfer-ownership "$NEW_OWNER"
+gov execute transfer-ownership "$NEW_OWNER" 2>/dev/null && fail "ownership transferred before the delay"
+warp 3600
+gov execute transfer-ownership "$NEW_OWNER"
+[ "$(call "$ESCROW" 'owner()(address)' | lower)" = "$(echo "$TIMELOCK" | lower)" ] || fail "the owner changed before acceptance"
+[ "$(call "$ESCROW" 'pendingOwner()(address)' | lower)" = "$(echo "$NEW_OWNER" | lower)" ] || fail "pending owner"
+cast send -q --rpc-url "$RPC" --private-key $SAFE_KEY "$ESCROW" 'acceptOwnership()' 2>/dev/null \
+  && fail "someone other than the pending owner accepted"
+SEND_KEY=$NEW_OWNER_KEY "$HERE/governance.sh" accept-ownership >/dev/null
+[ "$(call "$ESCROW" 'owner()(address)' | lower)" = "$(echo "$NEW_OWNER" | lower)" ] || fail "the new owner did not take over"
+echo "the escrow's owner is the new owner, after the timelock's delay and the new owner's acceptance"
+
+step "8. gas"
+printf '%s\n' "${GAS[@]}" | awk -F'|' '{printf "  %-45s %9d\n", $1, $2}'
+echo "rehearsal passed ($(jq -r .entries "$WORK/merkle/root.json") entries, root $(jq -r .root "$WORK/merkle/root.json"))"

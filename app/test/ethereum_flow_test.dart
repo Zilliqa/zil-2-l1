@@ -1,0 +1,266 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:claim_app/config.dart';
+import 'package:claim_app/models/claim_account_type.dart';
+import 'package:claim_app/models/ethereum_claim_calldata.dart';
+import 'package:claim_app/models/merkle_proof.dart';
+import 'package:claim_app/models/network_balance.dart';
+import 'package:claim_app/models/wallet_option.dart';
+import 'package:claim_app/services/account_balance_service.dart';
+import 'package:claim_app/services/claim_flow_service.dart';
+import 'package:claim_app/services/ethereum_entitlement_service.dart';
+import 'package:claim_app/services/manual_submission_service.dart';
+import 'package:claim_app/services/wallet_connector.dart';
+import 'package:claim_app/widgets/claim_step_content.dart';
+
+// The claim flow against fakes of the wallet, the balance RPC, the entitlement reader and the relayer.
+
+// the ZKP app's proof of the contract tests: SOURCE's seed phrase holder sends to DESTINATION, domain 32769
+const _zkpAppCalldata =
+    '0xcf1c94611e8b379dcd92526ee5767559eb18f482301b6a452181580444666c4f203cae582751a05cd8a7b18e32de7f7966e87e22bd05f8d10ad3a57205a3516a6141aaea183bec4c43763668c7b0534ab3e41a2b05f0bc2edf34bcdb267b76f41ee254050c03797d6dbb4b2a62c985010e0509d7b13032d956092cc5ec068e2a682ad4f112028efa8be2e1537a79ea1de92e1abdb0e44a0c61804b4a296f2e4852eba046086bea21af1019b8952ba49f3d7fdef859266a91fab11d750b72c6e8e79252671d22394c2d7511eb60ff7f58f73665278d971f093fa847ee09a5a4af5a01e4ab131e567bc398131d10f912f1fd12561ea8ed8dd14854ebbba58b05119e8800d20000000000000000000000004d69cbf7cda2e4e47513afe79a19f4dd3949fa1300000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b0700000000000000000000000000000000000000000000000000000000000080010000000000000000000000000000000000000000000000000000000000000001';
+const _source = '0x4d69cbf7cda2e4e47513afe79a19f4dd3949fa13';
+const _destination = '0x38467f10a56226e8147bd5c8977cefc61a027b07';
+const _signer = '0x1234567890abcdef1234567890abcdef12345678';
+
+final _leaf = LeafProof(amount: BigInt.from(5) * BigInt.from(10).pow(18), proof: [Uint8List(32)..fillRange(0, 32, 9)]);
+
+class _Wallet implements WalletConnector {
+  _Wallet(this.account);
+
+  final String account;
+  String chainId = '0x1';
+  Map<String, Object?>? typedData;
+  String? sentTo;
+  String? sentData;
+  static final signature = '0x${List.filled(64, '22').join()}1b';
+
+  @override
+  void discoverWallets(void Function(List<WalletOption>) onUpdated) =>
+      onUpdated(const [WalletOption(id: 'w', name: 'Wallet', icon: '')]);
+  @override
+  Future<String?> connect(String walletId) async => account;
+  @override
+  Future<void> revokePermissions() async {}
+  @override
+  Future<String> getChainId() async => chainId;
+  @override
+  Future<void> switchChain(int id) async => chainId = '0x${id.toRadixString(16)}';
+  @override
+  Future<void> switchOrAddChain({required int chainId, required String chainName, required String rpcUrl}) =>
+      switchChain(chainId);
+  @override
+  Future<String> sendTransaction({required String account, required String to, required String data}) async {
+    sentTo = to;
+    sentData = data;
+    return '0x${List.filled(32, 'ab').join()}';
+  }
+  @override
+  Future<String> signTransaction({required String account, required String to, required String data}) async => '0x';
+  @override
+  Future<String> signTypedData({required String account, required Map<String, Object?> typedData}) async {
+    this.typedData = typedData;
+    return signature;
+  }
+  @override
+  void subscribeToChanges({
+    required void Function(List<String>) onAccountsChanged,
+    required void Function(String) onChainChanged,
+  }) {}
+  @override
+  void stopDiscovery() {}
+  @override
+  void disconnect() {}
+  @override
+  void dispose() {}
+}
+
+class _Balances implements AccountBalanceReader {
+  final rpcs = <String>[];
+  @override
+  Future<int> fetchChainId({required String rpcUrl}) async => EscrowConfig.chainId;
+  @override
+  Future<NetworkBalance> fetchBalance({required String rpcUrl, required String address}) async {
+    rpcs.add(rpcUrl);
+    return NetworkBalance.success(BigInt.from(10).pow(18));
+  }
+  @override
+  void dispose() {}
+}
+
+class _Entitlements implements EthereumEntitlementReader {
+  final accounts = <String>[];
+  bool paused = false;
+  @override
+  Future<EthereumEntitlement> fetch({required String account}) async {
+    accounts.add(account.toLowerCase());
+    return EthereumEntitlement(claimable: _leaf.amount, leaf: _leaf, overridden: false, paused: paused);
+  }
+  @override
+  void dispose() {}
+}
+
+Future<void> _settle() async {
+  for (var i = 0; i < 10; i++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
+Future<(ClaimFlowService, _Wallet, _Entitlements, _Balances)> _connected(
+  String account, {
+  ManualSubmissionService? relayer,
+}) async {
+  final wallet = _Wallet(account);
+  final entitlements = _Entitlements();
+  final balances = _Balances();
+  final flow = ClaimFlowService(
+    wallet,
+    balances,
+    manualSubmissionService: relayer ?? ManualSubmissionService(),
+    ethereumReader: entitlements,
+  );
+  flow.beginClaim();
+  await flow.connectWallet(flow.wallets.single);
+  return (flow, wallet, entitlements, balances);
+}
+
+void main() {
+  testWidgets('while the escrow is paused, the wallet submission is disabled and the pause is shown', (tester) async {
+    late ClaimFlowService flow;
+    await tester.runAsync(() async {
+      final (connected, _, entitlements, _) = await _connected(_signer);
+      flow = connected;
+      entitlements.paused = true;
+      flow.continueFlow(); // account type: individual
+      flow.continueFlow(); // calldata
+      await _settle();
+      flow.continueFlow(); // confirmation
+      await _settle();
+      flow.continueFlow(); // submission
+      await _settle();
+    });
+    expect(flow.claimsPaused, isTrue);
+    expect(flow.hasEthBalance, isTrue);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SingleChildScrollView(child: ClaimStepContent(step: flow.currentStep, flow: flow))),
+    ));
+    expect(find.byKey(const Key('claims-paused-notice')), findsOneWidget);
+    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Submit on Ethereum')).onPressed, isNull);
+    expect(tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Gasless Submission')).onPressed, isNotNull);
+  });
+
+  test('connects the wallet to Ethereum', () async {
+    final (flow, wallet, _, _) = await _connected(_signer);
+    expect(flow.walletConnected, isTrue);
+    expect(wallet.chainId, '0x${EscrowConfig.chainId.toRadixString(16)}');
+  });
+
+  test('an EVM account signs for the Ethereum escrow and its calldata carries the leaf', () async {
+    final (flow, wallet, entitlements, balances) = await _connected(_signer);
+    flow.continueFlow(); // account type: individual
+    flow.continueFlow(); // calldata: reads the leaf, then signs
+    await _settle();
+
+    final domain = wallet.typedData!['domain']! as Map<String, Object?>;
+    expect(domain['name'], 'L1Escrow');
+    expect(domain['chainId'], EscrowConfig.chainId);
+    expect(domain['verifyingContract'], EscrowConfig.address);
+    final deadline = (wallet.typedData!['message']! as Map<String, Object?>)['deadline']! as int;
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    expect(deadline - now, closeTo(EscrowConfig.claimLifetime.inSeconds, 5));
+    expect(entitlements.accounts, [_signer]);
+    expect(
+      flow.individualCalldata,
+      EthereumClaimCalldata.encodeSigned(account: _signer, deadline: deadline, signature: _Wallet.signature, leaf: _leaf),
+    );
+
+    flow.continueFlow(); // confirmation: the entitlement from the list files
+    await _settle();
+    expect(flow.entitlement!.wei, _leaf.amount);
+
+    flow.continueFlow(); // submission
+    await _settle();
+    expect(balances.rpcs, [EscrowConfig.rpcUrl]);
+    await flow.submitWithWallet();
+    expect(wallet.sentTo, EscrowConfig.address);
+    expect(wallet.sentData, flow.individualCalldata);
+  });
+
+  test('a legacy account submits the ZKP app proof with its source account\'s leaf', () async {
+    final (flow, wallet, entitlements, _) = await _connected(_destination);
+    flow.selectAccountType(ClaimAccountType.legacy);
+    flow.continueFlow(); // account type
+    flow.updateLegacyCalldata(_zkpAppCalldata);
+    expect(flow.legacyCalldataError, isNull);
+    flow.continueFlow(); // calldata
+    flow.continueFlow(); // confirmation: the source's entitlement
+    await _settle();
+    expect(entitlements.accounts, [_source]);
+    expect(flow.submissionCalldata, EthereumClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf));
+
+    flow.continueFlow(); // submission
+    await _settle();
+    await flow.submitWithWallet();
+    expect(wallet.sentTo, EscrowConfig.address);
+    expect(wallet.sentData, startsWith('0x${EthereumClaimCalldata.zkSelector}'));
+  });
+
+  testWidgets('after a Gasless Submission, the relayer\'s acceptance is shown, not its hash', (tester) async {
+    final accepted = '0x${'cd' * 32}';
+    late ClaimFlowService flow;
+    await tester.runAsync(() async {
+      final relayer = ManualSubmissionService(
+        client: MockClient((_) async => http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': accepted}), 200)),
+      );
+      (flow, _, _, _) = await _connected(_signer, relayer: relayer);
+      flow.continueFlow(); // account type: individual
+      flow.continueFlow(); // calldata
+      await _settle();
+      flow.continueFlow(); // confirmation
+      await _settle();
+      flow.continueFlow(); // submission
+      await _settle();
+      await flow.submitManually();
+    });
+    expect(flow.submissionError, isNull);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SingleChildScrollView(child: ClaimStepContent(step: flow.currentStep, flow: flow))),
+    ));
+    expect(find.textContaining('The relayer accepted your claim and will submit it.'), findsOneWidget);
+    expect(find.textContaining('if it is still claimable, submit the claim again'), findsOneWidget);
+    expect(find.textContaining(accepted), findsNothing);
+    expect(find.textContaining('Transaction submitted'), findsNothing);
+    expect(tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Gasless Submission')).onPressed, isNull);
+  });
+
+  test('a legacy account\'s Gasless Submission sends the source, the destination and the re-encoded proof', () async {
+    Map<String, dynamic>? sent;
+    final relayer = ManualSubmissionService(
+      client: MockClient((request) async {
+        sent = ((jsonDecode(request.body) as Map<String, dynamic>)['params'] as List)[0] as Map<String, dynamic>;
+        return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
+      }),
+    );
+    final (flow, _, _, _) = await _connected(_destination, relayer: relayer);
+    flow.selectAccountType(ClaimAccountType.legacy);
+    flow.continueFlow(); // account type
+    flow.updateLegacyCalldata(_zkpAppCalldata);
+    flow.continueFlow(); // calldata
+    flow.continueFlow(); // confirmation: the source's entitlement
+    await _settle();
+    flow.continueFlow(); // submission
+    await _settle();
+
+    await flow.submitManually();
+    expect(flow.submissionError, isNull);
+    expect(sent, {
+      'from': _source,
+      'to': _destination,
+      'data': EthereumClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf),
+    });
+  });
+}

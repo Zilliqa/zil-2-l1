@@ -1,0 +1,30 @@
+# zil-2-l1
+
+Migration of ZIL from Zilliqa 2 to Ethereum mainnet as an ERC-20. Zilliqa 2 is frozen by a final hard fork, a public
+migration list is compiled from the frozen state, and an escrow on Ethereum holds the whole supply and the list's
+Merkle root. Holders claim their ZIL from the escrow by EIP-712 signature (EVM accounts), zero-knowledge proof
+(legacy accounts, with the ZKP app) or a direct transaction; every claim carries the account's leaf and Merkle proof.
+A relayer pays the gas of relayed claims; direct claims pay their own.
+
+| Path | Contents |
+|---|---|
+| [`contracts/`](contracts/) | `L1Escrow_v1.sol`, the escrow (UUPS proxy, owned by a timelock whose proposer, executor and canceller is a Safe; the Safe is also the guardian, who can pause the claims at once), `ZilToken.sol` and the Groth16 verifier, with their Foundry tests |
+| [`scripts/`](scripts/) | `deploy.sh` (timelock, escrow and token), `governance.sh` (the Safe's timelock calls: the root, corrections, unpausing, upgrades), `rehearse.sh` (everything end to end on anvil or a mainnet fork) |
+| [`relayer/`](relayer/README.md) | the relayer: validates claims, queues them while gas is above its ceiling, and sends them in batches through Multicall3; it also serves the claim app |
+| [`app/`](app/README.md) | the Flutter claim app |
+| [`snapshot/`](snapshot/README.md) | `zil-snapshot`: compiles the migration list from public Zilliqa 2 data, builds the escrow's Merkle tree, and lets holders fetch, verify and prove from the published files |
+
+```bash
+git clone --recurse-submodules git@github.com:Zilliqa/zil-2-l1.git
+(cd contracts && forge test)
+(cd relayer && cargo test --locked)
+(cd snapshot && cargo test --locked)
+(cd app && flutter test)
+scripts/rehearse.sh   # needs anvil and a migration list (snapshot/out/snapshot.csv, see snapshot/README.md)
+```
+
+## Licence
+
+MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`), except the escrow contract and the Groth16 verifier, which are
+GPL-3.0 (`LICENSE-GPL-3.0`); their tests (`contracts/test/`) are MIT. Most source files state their licence in an SPDX
+header or `license` field; the relayer's `Cargo.toml` and the Flutter app's Dart files do not yet.

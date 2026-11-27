@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Compiles the migration list (out/snapshot.csv) from public Zilliqa 2 data; see README.md.
+#   - CHECKPOINT_FILE (required): the Zilliqa 2 checkpoint file whose state is the snapshot state
+#   - SNAPSHOT_BLOCK (required): the block whose state it holds, the checkpoint's block minus 3600
+#   - STAKED_ZILS_FILE (required): zq2's blocked_recipients/staked_zils_001.bin (SHA-256 checked)
+#   - reads contract state and logs over JSON-RPC (RPC, default https://api.zilliqa.com)
+# Outputs stay in out/ and are reused by later runs of the same checkpoint; FORCE=1 compiles again. Prints the SHA-256
+# of the list and of the checkpoint (out/CHECKPOINT), to publish together.
+set -euo pipefail
+: "${CHECKPOINT_FILE:?CHECKPOINT_FILE is required: the Zilliqa 2 checkpoint file whose state is the snapshot state}"
+: "${SNAPSHOT_BLOCK:?SNAPSHOT_BLOCK is required: the block whose state the checkpoint holds (<N>.ckpt holds block N - 3600)}"
+: "${STAKED_ZILS_FILE:?STAKED_ZILS_FILE is required: blocked_recipients/staked_zils_001.bin of the zq2 repository (README.md)}"
+# absolute paths, as the script runs in its own directory
+[[ "$CHECKPOINT_FILE" = /* ]] || CHECKPOINT_FILE=$PWD/$CHECKPOINT_FILE
+[[ "$STAKED_ZILS_FILE" = /* ]] || STAKED_ZILS_FILE=$PWD/$STAKED_ZILS_FILE
+export CHECKPOINT_FILE SNAPSHOT_BLOCK STAKED_ZILS_FILE
+cd "$(dirname "$0")"
+if [ "${FORCE:-0}" != 1 ] && [ -f out/snapshot.csv ]; then
+  record=$(cat out/CHECKPOINT 2>/dev/null || true)
+  recorded="${record% *} $(cat out/SNAPSHOT_BLOCK 2>/dev/null || true)"
+  [ "$recorded" = "$CHECKPOINT_FILE $SNAPSHOT_BLOCK" ] \
+    || { echo "out/snapshot.csv is not from CHECKPOINT_FILE=$CHECKPOINT_FILE SNAPSHOT_BLOCK=$SNAPSHOT_BLOCK: out/CHECKPOINT and out/SNAPSHOT_BLOCK record '$recorded' (FORCE=1 compiles again)" >&2; exit 1; }
+  echo "out/snapshot.csv exists for this checkpoint (FORCE=1 to recompile)"
+  exit 0
+fi
+cargo build --release -q
+ARGS=()
+if [ "${REUSE_LOGS:-0}" = 1 ]; then
+  ARGS=(--reuse-logs)
+fi
+rm -f out/snapshot.csv
+target/release/zil-snapshot --out out "${ARGS[@]}" all
+echo "sha256 $(sha256sum out/snapshot.csv | cut -d' ' -f1)  out/snapshot.csv"
+echo "checkpoint $(cat out/CHECKPOINT)"

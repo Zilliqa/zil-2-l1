@@ -1,0 +1,5 @@
+target/
+out/
+# the input files (README.md), never committed or shipped by the build's code sync
+*.ckpt
+staked_zils_001.bin

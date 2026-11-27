@@ -1,0 +1,598 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:claim_app/config.dart';
+import 'package:claim_app/models/claim_account_type.dart';
+import 'package:claim_app/models/claim_step.dart';
+import 'package:claim_app/models/ethereum_claim_calldata.dart';
+import 'package:claim_app/models/legacy_claim_calldata.dart';
+import 'package:claim_app/models/merkle_proof.dart';
+import 'package:claim_app/models/network_balance.dart';
+import 'package:claim_app/models/wallet_option.dart';
+import 'package:claim_app/models/zilliqa_address.dart';
+import 'package:claim_app/main.dart';
+import 'package:claim_app/services/account_balance_service.dart';
+import 'package:claim_app/services/ethereum_entitlement_service.dart';
+import 'package:claim_app/services/wallet_connector.dart';
+import 'package:claim_app/widgets/claim_theme.dart';
+
+void main() {
+  test('claim steps use the requested labels', () {
+    expect(ClaimStep.values.map((step) => step.title).toList(), [
+      'Link Wallet',
+      'Account Type',
+      'Call Data',
+      'Confirmation',
+      'Submission',
+    ]);
+  });
+
+  test('account types use the requested labels', () {
+    expect(ClaimAccountType.values.map((type) => type.label).toList(), [
+      'Legacy',
+      'Individual',
+    ]);
+  });
+
+  test('legacy calldata decodes the final public signals', () {
+    final calldata = LegacyClaimCalldata.tryParse(_validLegacyCalldata);
+
+    expect(calldata?.sourceAddress, _validLegacySource);
+    expect(calldata?.destinationAddress, _validLegacyDestination);
+    expect(calldata?.chainId, BigInt.from(32769));
+  });
+
+  test('formats legacy source as a Zilliqa bech32 address', () {
+    expect(
+      ZilliqaAddress.fromHex(_validLegacySource),
+      'zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9z',
+    );
+  });
+
+  test('web theme matches the Zilliqa site palette', () {
+    final theme = buildClaimTheme();
+
+    expect(theme.scaffoldBackgroundColor, const Color(0xFFF3F2EF));
+    expect(theme.colorScheme.primary, const Color(0xFFD7352D));
+    expect(theme.colorScheme.onSurface, const Color(0xFF121211));
+  });
+
+  test('the chain and RPC follow the debug mode', () {
+    expect(EscrowConfig.rpcUrl, kDebugMode ? EscrowConfig.sepoliaRpc : EscrowConfig.mainnetRpc);
+    expect(EscrowConfig.chainName, kDebugMode ? 'Ethereum Sepolia' : 'Ethereum Mainnet');
+    expect(EscrowConfig.chainId, kDebugMode ? 11155111 : 1);
+  });
+
+  testWidgets('landing page starts the five-step claim flow', (
+    WidgetTester tester,
+  ) async {
+    final walletConnector = _FakeWalletConnector();
+    final balanceReader = _FakeAccountBalanceReader();
+    final entitlements = _FakeEntitlementReader();
+    tester.view.physicalSize = const Size(1280, 1000);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      MyApp(walletConnector: walletConnector, balanceReader: balanceReader, entitlementReader: entitlements),
+    );
+
+    expect(find.text('Your Zilliqa claim, made simple.'), findsOneWidget);
+    expect(find.byKey(const ValueKey('zilliqa-logo')), findsOneWidget);
+    expect(find.text('Get Started'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Get Started'));
+    await tester.tap(find.text('Get Started'));
+    await tester.pumpAndSettle();
+    expect(find.text('Connect your wallet'), findsOneWidget);
+
+    await tester.tap(find.text('Connect MetaMask'));
+    await tester.pumpAndSettle();
+    expect(find.text('EVM account linked'), findsOneWidget);
+    expect(
+      find.text('0x1234567890abcdef1234567890abcdef12345678'),
+      findsOneWidget,
+    );
+    expect(walletConnector.revokePermissionCount, 0);
+    await tester.tap(find.text('Disconnect'));
+    await tester.pumpAndSettle();
+    expect(walletConnector.revokePermissionCount, 1);
+    expect(find.text('EVM account linked'), findsNothing);
+    expect(find.text('Connect MetaMask'), findsOneWidget);
+
+    walletConnector.chainId = '0x1';
+    await tester.tap(find.text('Connect MetaMask'));
+    await tester.pumpAndSettle();
+    expect(find.text('EVM account linked'), findsOneWidget);
+    expect(walletConnector.addedChainId, EscrowConfig.chainId);
+    expect(walletConnector.addedChainName, EscrowConfig.chainName);
+    expect(walletConnector.addedChainRpcUrl, EscrowConfig.rpcUrl);
+    expect(walletConnector.switchedChainId, EscrowConfig.chainId);
+    expect(balanceReader.queriedAddresses, isEmpty);
+    walletConnector.emitAccountsChanged([
+      '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd',
+    ]);
+    await tester.pumpAndSettle();
+    expect(
+      find.text('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'),
+      findsOneWidget,
+    );
+    expect(balanceReader.queriedAddresses, isEmpty);
+    walletConnector.emitAccountsChanged([]);
+    await tester.pumpAndSettle();
+    expect(find.text('The wallet was disconnected.'), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Continue'))
+          .onPressed,
+      isNull,
+    );
+    walletConnector.emitAccountsChanged([
+      '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd',
+    ]);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Continue'));
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    expect(find.text('Choose an account type'), findsOneWidget);
+    expect(
+      find.text('I am claiming my old Schnorr-based account.'),
+      findsOneWidget,
+    );
+    expect(
+      find.text('I am claiming for my own EVM-based account.'),
+      findsOneWidget,
+    );
+    expect(find.text('Organization'), findsNothing);
+
+    await tester.ensureVisible(find.text('Individual'));
+    await tester.tap(find.text('Individual'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Continue'));
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    expect(find.text('Generate your claim calldata'), findsOneWidget);
+    expect(find.text('Claim account'), findsNothing);
+    expect(
+      find.text('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'),
+      findsNothing,
+    );
+    final continueButton = find.widgetWithText(FilledButton, 'Continue');
+    expect(tester.widget<FilledButton>(continueButton).onPressed, isNotNull);
+    expect(
+      walletConnector.signedAccount,
+      '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd',
+    );
+    final signedData = walletConnector.signedTypedData!;
+    expect(signedData['primaryType'], 'Claim');
+    expect(signedData['domain'], {
+      'name': 'L1Escrow',
+      'version': '1',
+      'chainId': EscrowConfig.chainId,
+      'verifyingContract': EscrowConfig.address,
+    });
+    final message = signedData['message']! as Map<String, Object?>;
+    expect(message['account'], '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd');
+    expect(
+      message['deadline'],
+      inInclusiveRange(
+        DateTime.now().millisecondsSinceEpoch ~/ 1000 + EscrowConfig.claimLifetime.inSeconds - 1,
+        DateTime.now().millisecondsSinceEpoch ~/ 1000 + EscrowConfig.claimLifetime.inSeconds + 1,
+      ),
+    );
+    expect(tester.widget<FilledButton>(continueButton).onPressed, isNotNull);
+    expect(find.text('Claim calldata'), findsOneWidget);
+    expect(find.text(walletConnector.signatureCalldata), findsOneWidget);
+    await tester.ensureVisible(find.text('Continue'));
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    expect(find.text('Review your information'), findsOneWidget);
+    expect(find.text('Individual'), findsOneWidget);
+    expect(
+      find.text('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'),
+      findsNWidgets(2),
+    );
+    expect(find.text('From'), findsOneWidget);
+    expect(find.text('To'), findsOneWidget);
+    expect(find.text('Entitlement'), findsOneWidget);
+    expect(find.text('1000000000000000000 wei (1 ZIL)'), findsOneWidget);
+    // read when signing (the leaf) and on the confirmation (the entitlement)
+    expect(entitlements.accounts, everyElement('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'));
+    expect(find.text(walletConnector.signatureCalldata), findsOneWidget);
+
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    expect(find.text('Submit your claim'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Finish'));
+    await tester.tap(find.text('Finish'));
+    await tester.pumpAndSettle();
+    expect(find.text('Get Started'), findsOneWidget);
+
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+  });
+
+  testWidgets('legacy claims require matching calldata chain and destination', (
+    WidgetTester tester,
+  ) async {
+    final walletConnector = _FakeWalletConnector();
+    final balanceReader = _FakeAccountBalanceReader();
+    final entitlements = _FakeEntitlementReader();
+    tester.view.physicalSize = const Size(1280, 1000);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      MyApp(walletConnector: walletConnector, balanceReader: balanceReader, entitlementReader: entitlements),
+    );
+
+    await tester.ensureVisible(find.text('Get Started'));
+    await tester.tap(find.text('Get Started'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect MetaMask'));
+    await tester.pumpAndSettle();
+    walletConnector.emitAccountsChanged([_validLegacyDestination]);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Legacy'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Legacy claim calldata'), findsOneWidget);
+    final continueButton = find.widgetWithText(FilledButton, 'Continue');
+    expect(tester.widget<FilledButton>(continueButton).onPressed, isNull);
+
+    final calldataField = find.byKey(const ValueKey('legacy-calldata'));
+    await tester.enterText(calldataField, '0x1234');
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'Enter the complete claim(uint256[2],uint256[2][2],uint256[2],uint256[4]) calldata.',
+      ),
+      findsOneWidget,
+    );
+    expect(tester.widget<FilledButton>(continueButton).onPressed, isNull);
+
+    await tester.enterText(
+      calldataField,
+      _legacyCalldata(chainId: 1, destination: _validLegacyDestination),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('The calldata chain-id must be 32769.'), findsOneWidget);
+    expect(tester.widget<FilledButton>(continueButton).onPressed, isNull);
+
+    await tester.enterText(
+      calldataField,
+      _legacyCalldata(chainId: 32769, destination: _connectedWallet),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'The calldata destination must match the linked wallet address.',
+      ),
+      findsOneWidget,
+    );
+    expect(tester.widget<FilledButton>(continueButton).onPressed, isNull);
+
+    await tester.enterText(calldataField, _validLegacyCalldata);
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Calldata is valid and targets your linked wallet.'),
+      findsOneWidget,
+    );
+    expect(tester.widget<FilledButton>(continueButton).onPressed, isNotNull);
+
+    await tester.ensureVisible(continueButton);
+    await tester.tap(continueButton);
+    await tester.pumpAndSettle();
+    expect(find.text('From'), findsOneWidget);
+    expect(find.text('To'), findsOneWidget);
+    expect(find.text('Entitlement'), findsOneWidget);
+    expect(
+      find.text(ZilliqaAddress.fromHex(_validLegacySource)),
+      findsOneWidget,
+    );
+    expect(find.text(_validLegacyDestination), findsOneWidget);
+    expect(find.text('1000000000000000000 wei (1 ZIL)'), findsOneWidget);
+    expect(entitlements.accounts.single, _validLegacySource);
+    // the ZKP app's proof with the legacy account's leaf
+    expect(
+      find.text(EthereumClaimCalldata.encodeZk(zkpAppCalldata: _validLegacyCalldata, leaf: _leaf)),
+      findsOneWidget,
+    );
+
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+  });
+
+  testWidgets('narrow screens use the compact horizontal stepper', (
+    WidgetTester tester,
+  ) async {
+    final walletConnector = _FakeWalletConnector();
+    final balanceReader = _FakeAccountBalanceReader();
+    final entitlements = _FakeEntitlementReader();
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      MyApp(walletConnector: walletConnector, balanceReader: balanceReader, entitlementReader: entitlements),
+    );
+
+    await tester.ensureVisible(find.text('Get Started'));
+    await tester.tap(find.text('Get Started'));
+    await tester.pumpAndSettle();
+    expect(find.text('Link Wallet'), findsOneWidget);
+    expect(find.text('Account Type'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Connect MetaMask'));
+    await tester.tap(find.text('Connect MetaMask'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Continue'));
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    expect(find.text('Choose an account type'), findsOneWidget);
+
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+  });
+
+  testWidgets('submission step shows calldata and submits it with the wallet', (
+    WidgetTester tester,
+  ) async {
+    final walletConnector = _FakeWalletConnector();
+    final balanceReader = _FakeAccountBalanceReader();
+    final entitlements = _FakeEntitlementReader();
+    tester.view.physicalSize = const Size(1280, 1600);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      MyApp(walletConnector: walletConnector, balanceReader: balanceReader, entitlementReader: entitlements),
+    );
+
+    await tester.tap(find.text('Get Started'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect MetaMask'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Individual'));
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Submit your claim'), findsOneWidget);
+    expect(find.text('Claim calldata'), findsOneWidget);
+    expect(find.text('Ethereum escrow contract'), findsOneWidget);
+    expect(find.text('Wallet balances'), findsNothing);
+    expect(find.text('Refresh balances'), findsNothing);
+    expect(find.byIcon(Icons.content_copy), findsNWidgets(2));
+    expect(
+      tester.getTopLeft(find.text('Claim calldata')).dy,
+      lessThan(tester.getTopLeft(find.text('Gasless Submission')).dy),
+    );
+    expect(
+      tester.getTopLeft(find.text('Gasless Submission')).dy,
+      lessThan(tester.getTopLeft(find.text('Ethereum escrow contract')).dy),
+    );
+    expect(
+      tester.getTopLeft(find.text('Ethereum escrow contract')).dy,
+      lessThan(tester.getTopLeft(find.text('Submit on Ethereum')).dy),
+    );
+    expect(
+      tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Submit on Ethereum')).onPressed,
+      isNotNull,
+    );
+    expect(
+      tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Gasless Submission')).onPressed,
+      isNotNull,
+    );
+    expect(balanceReader.queriedRpcs.toSet(), {EscrowConfig.rpcUrl});
+
+    await tester.ensureVisible(find.text('Submit on Ethereum'));
+    await tester.tap(find.text('Submit on Ethereum'));
+    await tester.pumpAndSettle();
+    expect(walletConnector.submittedTo, EscrowConfig.address);
+    expect(walletConnector.submittedData, walletConnector.signatureCalldata);
+    expect(walletConnector.switchedChainId, EscrowConfig.chainId);
+    expect(find.textContaining('Transaction submitted.'), findsOneWidget);
+
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+  });
+}
+
+const _connectedWallet = '0x1234567890abcdef1234567890abcdef12345678';
+const _legacySource = '0x1111111111111111111111111111111111111111';
+const _validLegacySource = '0x680ffaeb3f8d74072d1a202d57ac8df8fada5fdf';
+const _validLegacyDestination = '0x0ca4cc82200c60da9da0ddef4e7c58b1b9464fd7';
+
+const _validLegacyCalldata =
+    '0xcf1c9461'
+    '10ad51b1a2e626006736729bb6aa8da81d2b6f50c4e5659640ff4505c20c0fe0'
+    '1cf3e6ef79253666ad947220b05345dc3a6df062c94564b3dc3d943a1933e59e'
+    '18ddba15f3fc3eef43815fc22e77346d5f05a21fd01a00a9de44d96b063ca9a0'
+    '195d98bfc70e7f966f574fe91141085d88f83000b04ca5e6ad06ffcdb761af07'
+    '1a344d11b708b30d11928aaa7455005fe1c5e682a7c41e6a7686259c00ce3829'
+    '27389057c7e65c0733f46de3d2dd65295e4e6a7395e7811dfe2fa0083cb5ed41'
+    '125daffad3572ed861cd24bd25d75d9e8641f212fb1d58f3bd2fab1a9b253d24'
+    '294c58c89f4292eab4389cca78852e8f6646f633432c8935bd77bd1c12873572'
+    '000000000000000000000000680ffaeb3f8d74072d1a202d57ac8df8fada5fdf'
+    '0000000000000000000000000ca4cc82200c60da9da0ddef4e7c58b1b9464fd7'
+    '0000000000000000000000000000000000000000000000000000000000008001'
+    '0000000000000000000000000000000000000000000000000000000000000001';
+
+String _legacyCalldata({required int chainId, required String destination}) {
+  final words = [
+    _legacySource,
+    destination,
+    '0x${chainId.toRadixString(16).padLeft(64, '0')}',
+    '0x1',
+  ].map((value) => value.substring(2).padLeft(64, '0'));
+  return LegacyClaimCalldata.selector +
+      List.filled(8, ''.padLeft(64, '0')).join() +
+      words.join();
+}
+
+class _FakeWalletConnector implements WalletConnector {
+  static const _wallet = WalletOption(
+    id: 'metamask',
+    name: 'MetaMask',
+    icon: '',
+  );
+
+  void Function(List<String>)? _onAccountsChanged;
+  int revokePermissionCount = 0;
+  int? switchedChainId;
+  int? addedChainId;
+  String? addedChainName;
+  String? addedChainRpcUrl;
+  String? submittedTo;
+  String? submittedData;
+  String? signedTransactionTo;
+  String? signedTransactionData;
+  Map<String, Object?>? signedTypedData;
+  String? signedAccount;
+  static final signature = '0x${List.filled(65, '11').join()}';
+  String get signatureCalldata => EthereumClaimCalldata.encodeSigned(
+    account: signedAccount!,
+    deadline:
+        (signedTypedData!['message']! as Map<String, Object?>)['deadline']!
+            as int,
+    signature: signature,
+    leaf: _leaf,
+  );
+
+  void emitAccountsChanged(List<String> accounts) {
+    _onAccountsChanged?.call(accounts);
+  }
+
+  @override
+  void discoverWallets(void Function(List<WalletOption>) onUpdated) {
+    onUpdated(const [_wallet]);
+  }
+
+  @override
+  Future<String?> connect(String walletId) async {
+    if (walletId != _wallet.id) {
+      throw StateError('Unknown test wallet');
+    }
+    return '0x1234567890abcdef1234567890abcdef12345678';
+  }
+
+  @override
+  Future<void> revokePermissions() async {
+    revokePermissionCount++;
+  }
+
+  String chainId = '0x8001';
+
+  @override
+  Future<String> getChainId() async => chainId;
+
+  @override
+  Future<void> switchChain(int chainId) async {
+    switchedChainId = chainId;
+    this.chainId = '0x${chainId.toRadixString(16)}';
+  }
+
+  @override
+  Future<void> switchOrAddChain({
+    required int chainId,
+    required String chainName,
+    required String rpcUrl,
+  }) async {
+    addedChainId = chainId;
+    addedChainName = chainName;
+    addedChainRpcUrl = rpcUrl;
+    await switchChain(chainId);
+  }
+
+  @override
+  Future<String> sendTransaction({
+    required String account,
+    required String to,
+    required String data,
+  }) async {
+    submittedTo = to;
+    submittedData = data;
+    return '0x${List.filled(32, '1').join()}';
+  }
+
+  @override
+  Future<String> signTransaction({
+    required String account,
+    required String to,
+    required String data,
+  }) async {
+    signedTransactionTo = to;
+    signedTransactionData = data;
+    return '0xf86c1234';
+  }
+
+  @override
+  Future<String> signTypedData({
+    required String account,
+    required Map<String, Object?> typedData,
+  }) async {
+    signedAccount = account;
+    signedTypedData = typedData;
+    return signature;
+  }
+
+  @override
+  void subscribeToChanges({
+    required void Function(List<String>) onAccountsChanged,
+    required void Function(String) onChainChanged,
+  }) {
+    _onAccountsChanged = onAccountsChanged;
+  }
+
+  @override
+  void stopDiscovery() {}
+
+  @override
+  void disconnect() {
+    _onAccountsChanged = null;
+  }
+
+  @override
+  void dispose() => disconnect();
+}
+
+class _FakeAccountBalanceReader implements AccountBalanceReader {
+  final List<String> queriedAddresses = [];
+  final List<String> queriedRpcs = [];
+
+  @override
+  Future<int> fetchChainId({required String rpcUrl}) async => EscrowConfig.chainId;
+
+  @override
+  Future<NetworkBalance> fetchBalance({
+    required String rpcUrl,
+    required String address,
+  }) async {
+    queriedAddresses.add(address);
+    queriedRpcs.add(rpcUrl);
+    return NetworkBalance.success(BigInt.from(10).pow(18));
+  }
+
+  @override
+  void dispose() {}
+}
+
+/// Every account is in the list with 1 ZIL.
+final _leaf = LeafProof(amount: BigInt.from(10).pow(18), proof: [Uint8List(32)]);
+
+class _FakeEntitlementReader implements EthereumEntitlementReader {
+  final List<String> accounts = [];
+
+  @override
+  Future<EthereumEntitlement> fetch({required String account}) async {
+    accounts.add(account);
+    return EthereumEntitlement(claimable: _leaf.amount, leaf: _leaf, overridden: false);
+  }
+
+  @override
+  void dispose() {}
+}
