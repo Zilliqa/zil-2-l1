@@ -11,7 +11,7 @@ flutter run -d chrome \
   --dart-define=MIGRATION_LIST_URL=https://files.example/migration-list
 ```
 
-Debug builds use Ethereum Sepolia (chain ID 11155111), release builds Ethereum mainnet (chain ID 1). `lib/config.dart`
+Debug and profile builds use Ethereum Sepolia (chain ID 11155111), release builds Ethereum mainnet (chain ID 1). `lib/config.dart`
 holds the public RPC endpoints, which are free and rate-limited; replace them when the app needs guaranteed capacity.
 
 ## Flow
@@ -60,6 +60,6 @@ Submission waits in the relayer's queue.
 flutter test
 ```
 
-`test/ethereum_escrow_test.dart` checks the proofs against the fixture `zil-snapshot` writes
+`test/escrow_test.dart` checks the proofs against the fixture `zil-snapshot` writes
 (`../contracts/test/fixtures/merkle.json`) and the calldata against Foundry's encoder. `../scripts/rehearse.sh` runs
 the escrow, the relayer and the holders' tools end to end on anvil.

@@ -11,9 +11,9 @@ For each incoming `zil_sendTransaction` request:
 3. **Cryptographic validation** — the signature or zero-knowledge proof must be valid and bound to the escrow: the EIP-712 domain (name `L1Escrow`, `chain_id`, escrow address) and a deadline within the escrow's `CLAIM_WINDOW`, or the ZK proof's `domain` equal to the escrow's `DOMAIN`. The relayer reads both from the escrow at startup.
 4. **One pending claim per account** (`acquire_pending`) — a second claim of the same account is refused while the first is queued or in flight (error -32003). The account is released when its claim is mined, dropped or fails.
 5. **Queue place** — a place in the queue is reserved without waiting; a full queue refuses the request (error -32000) before step 6, so the account's allowance is not used.
-6. **Rate limit** (`acquire_rate_limit`) — one request per account per 24 hours (error -32002), held in memory. The request uses the account's allowance, which stays used if step 7 fails or refuses, and once the queued claim is settled: paid, or refused for a reason of its own (a revert in simulation, such as a claim paid meanwhile). A queued claim the relayer drops for a reason of its own gives the allowance back, so the account can resubmit at once: an RPC error in the worker, a transaction that failed, reverted or was not mined in time, a paused escrow, or an EIP-712 signature that expired in the queue although it had at least 50 minutes left when accepted (`MIN_REFUNDED_LIFETIME`). With step 2, requests can cause at most one claim's worth of RPC calls per listed account per day, plus one more for each claim the relayer drops; a requeue by expiry needs a signature with at least 50 minutes left.
+6. **Rate limit** (`acquire_rate_limit`) — one request per account per 24 hours (error -32002), held in memory. The request uses the account's allowance, which stays used if step 7 fails or refuses, and once the queued claim is settled: paid, or refused for a reason of its own (a revert in simulation, such as a claim paid meanwhile). A queued claim the relayer drops for a reason of its own gives the allowance back, so the account can resubmit at once: an RPC error in the worker, a transaction that failed, reverted or was not mined in time, a paused escrow, or an EIP-712 signature that expired in the queue although it had at least a day left when accepted (`MIN_REFUNDED_LIFETIME`). With step 2, requests can cause at most one claim's worth of RPC calls per listed account per day, plus one more for each claim the relayer drops; a requeue by expiry needs a signature with at least a day left.
 7. **Entitlement check** (`check_entitlement`) — what the account can claim now, read on-chain (`claimable(key, leafAmount, proof)`, which counts corrections), must be at least `--min-entitlement`; smaller entitlements are claimed directly. An RPC error is retried twice, half a second apart, before the request is refused.
-8. **Enqueue** (`enqueue_claim`) — the claim goes into its reserved place in the bounded channel (capacity: 86,400; claims wait in it while the escrow is paused or gas is above the ceiling); the RPC returns `keccak256(data)` as the acceptance hash.
+8. **Enqueue** (`enqueue_claim`) — the claim goes into its reserved place in the bounded channel (capacity: 86,400, at most one claim per account; claims wait in it while the escrow is paused or gas is above the ceiling); the RPC returns `keccak256(data)` as the acceptance hash.
 
 The worker (`worker::spawn_worker`):
 
@@ -31,8 +31,8 @@ Error codes:
 
 | Code | Meaning |
 |------|---------|
-| `-32602` | Invalid params (bad shape, mismatched from/to, unknown claimant, bad calldata, invalid deadline, a leaf that does not prove the key, or a leaf amount below the minimum) |
-| `-32002` | Rate limited: one request per account per 24 hours (as on main) |
+| `-32602` | Invalid params (bad shape, mismatched from/to, bad calldata, invalid deadline, a leaf that does not prove the key, or a leaf amount below the minimum) |
+| `-32002` | Rate limited: one request per account per 24 hours |
 | `-32003` | A claim of this account is already pending |
 | `-32603` | Internal error (e.g., nothing to claim, an on-chain entitlement below the minimum, or an upstream RPC error) |
 | `-32000` | Queue full or closed |

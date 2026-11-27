@@ -5,7 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:claim_app/config.dart';
 import 'package:claim_app/models/claim_account_type.dart';
 import 'package:claim_app/models/claim_step.dart';
-import 'package:claim_app/models/ethereum_claim_calldata.dart';
+import 'package:claim_app/models/claim_calldata.dart';
 import 'package:claim_app/models/legacy_claim_calldata.dart';
 import 'package:claim_app/models/merkle_proof.dart';
 import 'package:claim_app/models/network_balance.dart';
@@ -13,7 +13,7 @@ import 'package:claim_app/models/wallet_option.dart';
 import 'package:claim_app/models/zilliqa_address.dart';
 import 'package:claim_app/main.dart';
 import 'package:claim_app/services/account_balance_service.dart';
-import 'package:claim_app/services/ethereum_entitlement_service.dart';
+import 'package:claim_app/services/entitlement_service.dart';
 import 'package:claim_app/services/wallet_connector.dart';
 import 'package:claim_app/widgets/claim_theme.dart';
 
@@ -58,10 +58,10 @@ void main() {
     expect(theme.colorScheme.onSurface, const Color(0xFF121211));
   });
 
-  test('the chain and RPC follow the debug mode', () {
-    expect(EscrowConfig.rpcUrl, kDebugMode ? EscrowConfig.sepoliaRpc : EscrowConfig.mainnetRpc);
-    expect(EscrowConfig.chainName, kDebugMode ? 'Ethereum Sepolia' : 'Ethereum Mainnet');
-    expect(EscrowConfig.chainId, kDebugMode ? 11155111 : 1);
+  test('the chain and RPC are Sepolia outside release builds', () {
+    expect(EscrowConfig.rpcUrl, kReleaseMode ? EscrowConfig.mainnetRpc : EscrowConfig.sepoliaRpc);
+    expect(EscrowConfig.chainName, kReleaseMode ? 'Ethereum Mainnet' : 'Ethereum Sepolia');
+    expect(EscrowConfig.chainId, kReleaseMode ? 1 : 11155111);
   });
 
   testWidgets('landing page starts the five-step claim flow', (
@@ -297,7 +297,7 @@ void main() {
     expect(entitlements.accounts.single, _validLegacySource);
     // the ZKP app's proof with the legacy account's leaf
     expect(
-      find.text(EthereumClaimCalldata.encodeZk(zkpAppCalldata: _validLegacyCalldata, leaf: _leaf)),
+      find.text(ClaimCalldata.encodeZk(zkpAppCalldata: _validLegacyCalldata, leaf: _leaf)),
       findsOneWidget,
     );
 
@@ -364,8 +364,6 @@ void main() {
     expect(find.text('Submit your claim'), findsOneWidget);
     expect(find.text('Claim calldata'), findsOneWidget);
     expect(find.text('Ethereum escrow contract'), findsOneWidget);
-    expect(find.text('Wallet balances'), findsNothing);
-    expect(find.text('Refresh balances'), findsNothing);
     expect(find.byIcon(Icons.content_copy), findsNWidgets(2));
     expect(
       tester.getTopLeft(find.text('Claim calldata')).dy,
@@ -387,7 +385,6 @@ void main() {
       tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Gasless Submission')).onPressed,
       isNotNull,
     );
-    expect(balanceReader.queriedRpcs.toSet(), {EscrowConfig.rpcUrl});
 
     await tester.ensureVisible(find.text('Submit on Ethereum'));
     await tester.tap(find.text('Submit on Ethereum'));
@@ -449,12 +446,10 @@ class _FakeWalletConnector implements WalletConnector {
   String? addedChainRpcUrl;
   String? submittedTo;
   String? submittedData;
-  String? signedTransactionTo;
-  String? signedTransactionData;
   Map<String, Object?>? signedTypedData;
   String? signedAccount;
   static final signature = '0x${List.filled(65, '11').join()}';
-  String get signatureCalldata => EthereumClaimCalldata.encodeSigned(
+  String get signatureCalldata => ClaimCalldata.encodeSigned(
     account: signedAccount!,
     deadline:
         (signedTypedData!['message']! as Map<String, Object?>)['deadline']!
@@ -520,17 +515,6 @@ class _FakeWalletConnector implements WalletConnector {
   }
 
   @override
-  Future<String> signTransaction({
-    required String account,
-    required String to,
-    required String data,
-  }) async {
-    signedTransactionTo = to;
-    signedTransactionData = data;
-    return '0xf86c1234';
-  }
-
-  @override
   Future<String> signTypedData({
     required String account,
     required Map<String, Object?> typedData,
@@ -562,18 +546,10 @@ class _FakeWalletConnector implements WalletConnector {
 
 class _FakeAccountBalanceReader implements AccountBalanceReader {
   final List<String> queriedAddresses = [];
-  final List<String> queriedRpcs = [];
 
   @override
-  Future<int> fetchChainId({required String rpcUrl}) async => EscrowConfig.chainId;
-
-  @override
-  Future<NetworkBalance> fetchBalance({
-    required String rpcUrl,
-    required String address,
-  }) async {
+  Future<NetworkBalance> fetchBalance({required String address}) async {
     queriedAddresses.add(address);
-    queriedRpcs.add(rpcUrl);
     return NetworkBalance.success(BigInt.from(10).pow(18));
   }
 
@@ -584,13 +560,13 @@ class _FakeAccountBalanceReader implements AccountBalanceReader {
 /// Every account is in the list with 1 ZIL.
 final _leaf = LeafProof(amount: BigInt.from(10).pow(18), proof: [Uint8List(32)]);
 
-class _FakeEntitlementReader implements EthereumEntitlementReader {
+class _FakeEntitlementReader implements EntitlementReader {
   final List<String> accounts = [];
 
   @override
-  Future<EthereumEntitlement> fetch({required String account}) async {
+  Future<Entitlement> fetch({required String account}) async {
     accounts.add(account);
-    return EthereumEntitlement(claimable: _leaf.amount, leaf: _leaf, overridden: false);
+    return Entitlement(claimable: _leaf.amount, leaf: _leaf, overridden: false);
   }
 
   @override

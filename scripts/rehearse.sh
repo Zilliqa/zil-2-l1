@@ -10,11 +10,11 @@
 #      and a correction raced by the ZK claim, which must revert and is then cancelled
 #   5. corrections: up after a claim, and down for an unclaimed key of the real list; the Safe pauses the claims at
 #      once, and unpausing waits for the timelock's delay
-#   6. the relayer (its default 1000 ZIL minimum) against the same chain: claims
-#      wait while the base fee is above the gas ceiling, then while the escrow is paused, and go out together once it
-#      is unpaused (one Multicall3 batch where the chain has it); a second claim of the same account is refused while
-#      the first is pending, and so is a key that is not in the list, a leaf below the minimum, an account that has
-#      claimed and a second request of an account within 24 h
+#   6. the relayer (its default 1000 ZIL minimum) against the same chain: claims wait while the base fee is above
+#      the gas ceiling, then while the escrow is paused, and go out together once it is unpaused (one Multicall3
+#      batch where the chain has it); a second claim of the same account is refused while the first is pending, and
+#      so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
+#      request of an account within 24 h
 #   7. the two-step ownership transfer: the timelock names a new owner, who must accept
 #   8. a gas report
 #

@@ -5,9 +5,9 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:claim_app/models/ethereum_claim_calldata.dart';
+import 'package:claim_app/models/claim_calldata.dart';
 import 'package:claim_app/models/merkle_proof.dart';
-import 'package:claim_app/services/ethereum_entitlement_service.dart';
+import 'package:claim_app/services/entitlement_service.dart';
 
 // Expected calldata from cast (Foundry), an independent ABI encoder.
 const _signature = '0x111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111b';
@@ -89,16 +89,16 @@ void main() {
     });
   });
 
-  group('Ethereum claim calldata', () {
+  group('claim calldata', () {
     test('EIP-712 claim with and without a leaf', () {
-      final signed = EthereumClaimCalldata.encodeSigned(
+      final signed = ClaimCalldata.encodeSigned(
         account: '0x00000000000000000000000000000000000D1EC7',
         deadline: 1700000000,
         signature: _signature,
         leaf: _leaf(),
       );
       expect(signed, _signed);
-      final overridden = EthereumClaimCalldata.encodeSigned(
+      final overridden = ClaimCalldata.encodeSigned(
         account: '0x00000000000000000000000000000000000D1EC7',
         deadline: 1700000000,
         signature: _signature,
@@ -108,16 +108,16 @@ void main() {
     });
 
     test('direct claim', () {
-      expect(EthereumClaimCalldata.encodeDirect(leaf: _leaf()), _direct);
+      expect(ClaimCalldata.encodeDirect(leaf: _leaf()), _direct);
     });
 
     test('ZK claim from the ZKP app calldata', () {
-      expect(EthereumClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf()), _zk);
-      expect(() => EthereumClaimCalldata.encodeZk(zkpAppCalldata: '0x1234', leaf: _leaf()), throwsFormatException);
+      expect(ClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf()), _zk);
+      expect(() => ClaimCalldata.encodeZk(zkpAppCalldata: '0x1234', leaf: _leaf()), throwsFormatException);
     });
   });
 
-  group('EthereumEntitlementService', () {
+  group('EntitlementService', () {
     final fixture = _fixture();
     final published = _publish(fixture);
     final entry = (fixture['entries'] as List)[2] as Map<String, dynamic>;
@@ -145,7 +145,7 @@ void main() {
       return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': body['id'], 'result': result}), 200);
     });
 
-    EthereumEntitlementService service(http.Client c) => EthereumEntitlementService(
+    EntitlementService service(http.Client c) => EntitlementService(
       rpcUrl: 'http://rpc.test',
       escrowAddress: '0x5555555555555555555555555555555555555555',
       listUrl: 'http://files.test/list',

@@ -96,7 +96,7 @@ mod tests {
     use std::{str::FromStr, time::Duration};
 
     use super::*;
-    use crate::{ClaimFormat, MigrationList, validate_send_transaction};
+    use crate::{ClaimFormat, validate_send_transaction};
     use alloy::{
         network::TransactionBuilder,
         primitives::keccak256,
@@ -105,7 +105,7 @@ mod tests {
     };
 
     fn rules(escrow: Address) -> Rules {
-        Rules { chain_id: 1, escrow, claim_window: 7 * 86_400, zk_domain: U256::from(0x8001) }
+        Rules { root: B256::ZERO, min_entitlement: U256::ZERO, chain_id: 1, escrow, claim_window: 7 * 86_400, zk_domain: U256::from(0x8001) }
     }
 
     fn signer(key: u8) -> PrivateKeySigner {
@@ -190,47 +190,45 @@ mod tests {
         assert!(format.validate_calldata(&SELECTOR, &rules(Address::repeat_byte(0x56))).is_err());
     }
 
-    /// A list of `account`'s leaf of `amount` and one other node.
-    fn list_of(account: Address, amount: U256, sibling: B256) -> MigrationList {
+    /// `rules` with a list of `account`'s leaf of `amount` and one other node, and `amount` as the minimum.
+    fn with_list_of(rules: Rules, account: Address, amount: U256, sibling: B256) -> Rules {
         let mut encoded = [0u8; 64];
         encoded[..32].copy_from_slice(keccak256(account).as_slice());
         encoded[32..].copy_from_slice(&amount.to_be_bytes::<32>());
         let node = keccak256(keccak256(encoded));
         let (a, b) = if node <= sibling { (node, sibling) } else { (sibling, node) };
-        MigrationList { root: keccak256([a.as_slice(), b.as_slice()].concat()), min_entitlement: amount }
+        Rules { root: keccak256([a.as_slice(), b.as_slice()].concat()), min_entitlement: amount, ..rules }
     }
 
     #[tokio::test]
     async fn validates_send_transaction_fields() {
         let signer = signer(1);
         let account = signer.address();
-        let rules = rules(Address::repeat_byte(0x56));
         let (amount, sibling) = (U256::from(1_000u64), B256::repeat_byte(7));
-        let list = list_of(account, amount, sibling);
+        let rules = with_list_of(rules(Address::repeat_byte(0x56)), account, amount, sibling);
         let data = encode_claim(&signer, account, in_an_hour(), &rules, &Leaf { amount, proof: vec![sibling] }).await;
         let transaction = TransactionRequest::default().with_from(account).with_to(account).with_input(data.clone());
 
-        let validated = validate_send_transaction(transaction.clone(), &rules, &list).unwrap();
+        let validated = validate_send_transaction(transaction.clone(), &rules).unwrap();
         assert_eq!(validated.sender, account);
         assert_eq!(validated.claimant, keccak256(account));
         assert_eq!(validated.calldata, data);
         assert_eq!(validated.accepted_hash, keccak256(&data));
 
         let wrong_from = transaction.clone().with_from(Address::repeat_byte(0x99));
-        assert!(validate_send_transaction(wrong_from, &rules, &list).is_err());
+        assert!(validate_send_transaction(wrong_from, &rules).is_err());
         let wrong_to = transaction.clone().with_to(Address::repeat_byte(0x78));
-        assert!(validate_send_transaction(wrong_to, &rules, &list).is_err());
+        assert!(validate_send_transaction(wrong_to, &rules).is_err());
         let wrong_data = transaction.with_input(vec![]);
-        assert!(validate_send_transaction(wrong_data, &rules, &list).is_err());
+        assert!(validate_send_transaction(wrong_data, &rules).is_err());
     }
 
     #[tokio::test]
     async fn a_claim_needs_a_listed_leaf_at_the_minimum_before_any_rpc_call() {
         let signer = signer(1);
         let account = signer.address();
-        let rules = rules(Address::repeat_byte(0x57));
         let (amount, sibling) = (U256::from(1_000u64), B256::repeat_byte(7));
-        let list = list_of(account, amount, sibling);
+        let rules = with_list_of(rules(Address::repeat_byte(0x57)), account, amount, sibling);
 
         let request = |leaf: &Leaf| {
             let signer = signer.clone();
@@ -242,21 +240,22 @@ mod tests {
             }
         };
         let listed = Leaf { amount, proof: vec![sibling] };
-        let validated = validate_send_transaction(request(&listed).await, &rules, &list).unwrap();
+        let validated = validate_send_transaction(request(&listed).await, &rules).unwrap();
         assert_eq!(validated.leaf, listed);
 
-        let error = |leaf: Leaf, list: MigrationList| {
+        // the claim is signed with `rules`; it is checked against `checked`
+        let error = |leaf: Leaf, checked: Rules| {
             let request = request(&leaf);
-            let rules = rules.clone();
-            async move { validate_send_transaction(request.await, &rules, &list).err().unwrap().to_string() }
+            async move { validate_send_transaction(request.await, &checked).err().unwrap().to_string() }
         };
         // a key that is not in the list (any fresh key), or a leaf with another amount
-        assert!(error(Leaf { amount, proof: vec![] }, list).await.contains("not in the migration list"));
-        assert!(error(Leaf { amount: amount + U256::from(1), proof: vec![sibling] }, list).await.contains("not in the migration list"));
-        let other = MigrationList { root: B256::repeat_byte(9), ..list };
-        assert!(error(listed.clone(), other).await.contains("not in the migration list"));
+        assert!(error(Leaf { amount, proof: vec![] }, rules.clone()).await.contains("not in the migration list"));
+        let other_amount = Leaf { amount: amount + U256::from(1), proof: vec![sibling] };
+        assert!(error(other_amount, rules.clone()).await.contains("not in the migration list"));
+        let other_root = Rules { root: B256::repeat_byte(9), ..rules.clone() };
+        assert!(error(listed.clone(), other_root).await.contains("not in the migration list"));
         // a listed leaf below the minimum
-        let higher = MigrationList { min_entitlement: amount + U256::from(1), ..list };
+        let higher = Rules { min_entitlement: amount + U256::from(1), ..rules.clone() };
         assert!(error(listed, higher).await.contains("below the relayer's minimum"));
     }
 }

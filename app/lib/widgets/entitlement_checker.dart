@@ -1,8 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../config.dart';
 import '../models/network_balance.dart';
-import '../services/ethereum_entitlement_service.dart';
+import '../services/entitlement_service.dart';
 import 'claim_theme.dart';
 
 /// What the read-only check shows for an address.
@@ -11,36 +10,30 @@ typedef EntitlementLookup = Future<String> Function(String address);
 /// The default lookup: the published list files checked against the escrow's root, plus the key's override. Needs no
 /// wallet and no relayer.
 Future<String> lookUpEntitlement(String address) async {
-  final service = EthereumEntitlementService(
-    rpcUrl: EscrowConfig.rpcUrl,
-    escrowAddress: EscrowConfig.address,
-    listUrl: EscrowConfig.listUrl,
-  );
+  final service = EntitlementService.ofEscrow();
   try {
-    return describeEthereumEntitlement(await service.fetch(account: address));
+    return describeEntitlement(await service.fetch(account: address));
   } finally {
     service.dispose();
   }
 }
 
 /// What the check shows for an entitlement.
-String describeEthereumEntitlement(EthereumEntitlement result) {
-  final text = _describeEthereumAmount(result);
-  return result.paused ? '$text Claims are paused at the moment.' : text;
-}
-
-String _describeEthereumAmount(EthereumEntitlement result) {
+String describeEntitlement(Entitlement result) {
   final amount = NetworkBalance.success(result.claimable).formattedAmount('ZIL');
+  final leaf = result.leaf;
+  final String text;
   if (result.overridden) {
-    return result.claimable == BigInt.zero
+    text = result.claimable == BigInt.zero
         ? 'Nothing left to claim: this account has claimed (or its entitlement was corrected to 0).'
         : 'Claimable: $amount (corrected by governance).';
+  } else if (leaf == null) {
+    text = 'This address is not in the migration list.';
+  } else {
+    text = 'Claimable: $amount (in the migration list; Merkle proof of ${leaf.proof.length} hashes verified '
+        'against the escrow\'s root).';
   }
-  final leaf = result.leaf;
-  return leaf == null
-      ? 'This address is not in the migration list.'
-      : 'Claimable: $amount (in the migration list; Merkle proof of ${leaf.proof.length} hashes verified '
-            'against the escrow\'s root).';
+  return result.paused ? '$text Claims are paused at the moment.' : text;
 }
 
 /// The read-only check on the landing page: anyone can look up an address's entitlement, without a wallet.

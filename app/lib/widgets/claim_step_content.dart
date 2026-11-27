@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../config.dart';
 import '../models/claim_account_type.dart';
 import '../models/claim_step.dart';
+import '../models/network_balance.dart';
 import '../models/zilliqa_address.dart';
 import '../services/claim_flow_service.dart';
 import 'claim_shared_widgets.dart';
@@ -377,12 +378,12 @@ class _EntitlementSummary extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final value = switch (flow.entitlement) {
-      final result? when result.succeeded =>
-        '${result.wei} wei (${result.formattedAmount('ZIL')})',
-      final result? => 'Unavailable: ${result.error}',
-      null when flow.isLoadingEntitlement => 'Loading entitlement...',
-      null => 'Not loaded',
+    final value = switch ((flow.entitlement, flow.entitlementError)) {
+      (final entitlement?, _) =>
+        '${entitlement.claimable} wei (${NetworkBalance.success(entitlement.claimable).formattedAmount('ZIL')})',
+      (_, final error?) => 'Unavailable: $error',
+      _ when flow.isLoadingEntitlement => 'Loading entitlement...',
+      _ => 'Not loaded',
     };
     return SummaryRow(
       label: 'Entitlement',

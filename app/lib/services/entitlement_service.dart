@@ -3,11 +3,12 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
+import '../config.dart';
 import '../models/merkle_proof.dart';
 
-/// What an account can claim from the Ethereum escrow now, and the leaf its claim must carry.
-class EthereumEntitlement {
-  const EthereumEntitlement({
+/// What an account can claim from the escrow now, and the leaf its claim must carry.
+class Entitlement {
+  const Entitlement({
     required this.claimable,
     required this.leaf,
     required this.overridden,
@@ -28,8 +29,8 @@ class EthereumEntitlement {
   final bool paused;
 }
 
-abstract interface class EthereumEntitlementReader {
-  Future<EthereumEntitlement> fetch({required String account});
+abstract interface class EntitlementReader {
+  Future<Entitlement> fetch({required String account});
 
   void dispose();
 }
@@ -37,14 +38,21 @@ abstract interface class EthereumEntitlementReader {
 /// Reads an account's entitlement from the published list files (its shard and the top file, the same files anyone
 /// can regenerate with `zil-snapshot merkle`) and the escrow's state: its root, which the files must lead to, and
 /// the key's override.
-class EthereumEntitlementService implements EthereumEntitlementReader {
-  EthereumEntitlementService({
+class EntitlementService implements EntitlementReader {
+  EntitlementService({
     required this.rpcUrl,
     required this.escrowAddress,
     required this.listUrl,
     http.Client? client,
   }) : _client = client ?? http.Client(),
        _ownsClient = client == null;
+
+  /// The service for the escrow and the list files the app is built for ([EscrowConfig]).
+  factory EntitlementService.ofEscrow() => EntitlementService(
+    rpcUrl: EscrowConfig.rpcUrl,
+    escrowAddress: EscrowConfig.address,
+    listUrl: EscrowConfig.listUrl,
+  );
 
   static const _rootSelector = 'ebf0c717';
   static const _overrideSelector = '23aa34a4';
@@ -61,7 +69,7 @@ class EthereumEntitlementService implements EthereumEntitlementReader {
   int _requestId = 0;
 
   @override
-  Future<EthereumEntitlement> fetch({required String account}) async {
+  Future<Entitlement> fetch({required String account}) async {
     final key = MerkleProof.accountKey(account);
     final shard = MerkleProof.shardName(MerkleProof.shardOf(key));
     final results = await Future.wait([
@@ -90,9 +98,9 @@ class EthereumEntitlementService implements EthereumEntitlementReader {
     }
     if (override[63] != 0) {
       final amount = BigInt.parse(MerkleProof.toHex(override.sublist(0, 32)).substring(2), radix: 16);
-      return EthereumEntitlement(claimable: amount, leaf: leaf, overridden: true, paused: paused);
+      return Entitlement(claimable: amount, leaf: leaf, overridden: true, paused: paused);
     }
-    return EthereumEntitlement(claimable: leaf?.amount ?? BigInt.zero, leaf: leaf, overridden: false, paused: paused);
+    return Entitlement(claimable: leaf?.amount ?? BigInt.zero, leaf: leaf, overridden: false, paused: paused);
   }
 
   Future<String> _call(String data) async {

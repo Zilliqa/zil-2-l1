@@ -49,6 +49,7 @@ RUN ldconfig
 COPY --from=flutter-build /src/app/build/web /srv/relayer/web
 
 ENV FLUTTER_HTDOCS="/srv/relayer/web"
+ENV LISTEN="0.0.0.0:8080"
 USER relayer
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/relayer"]

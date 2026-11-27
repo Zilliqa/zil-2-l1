@@ -23,12 +23,6 @@ abstract interface class WalletConnector {
     required String data,
   });
 
-  Future<String> signTransaction({
-    required String account,
-    required String to,
-    required String data,
-  });
-
   Future<String> signTypedData({
     required String account,
     required Map<String, Object?> typedData,

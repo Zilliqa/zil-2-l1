@@ -39,13 +39,6 @@ class _UnsupportedWalletConnector implements WalletConnector {
   }) async => _unsupported();
 
   @override
-  Future<String> signTransaction({
-    required String account,
-    required String to,
-    required String data,
-  }) async => _unsupported();
-
-  @override
   Future<String> signTypedData({
     required String account,
     required Map<String, Object?> typedData,

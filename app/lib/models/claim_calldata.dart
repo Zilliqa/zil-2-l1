@@ -1,10 +1,11 @@
 import 'legacy_claim_calldata.dart';
 import 'merkle_proof.dart';
 
-/// Calldata of the escrow's (L1Escrow's) claims, each with the account's leaf: its amount and Merkle proof. Without a leaf (a key added by a correction only) it is sent as amount 0 and no proof, which the
-/// escrow accepts for a key with an override and the relayer refuses.
-class EthereumClaimCalldata {
-  const EthereumClaimCalldata._();
+/// Calldata of the escrow's (L1Escrow's) claims, each with the account's leaf: its amount and Merkle proof. Without a
+/// leaf (a key added by a correction only) it is sent as amount 0 and no proof, which the escrow accepts for a key
+/// with an override and the relayer refuses.
+class ClaimCalldata {
+  const ClaimCalldata._();
 
   /// claim(address,uint64,bytes,uint256,bytes32[])
   static const signedSelector = 'c9b5c5ca';

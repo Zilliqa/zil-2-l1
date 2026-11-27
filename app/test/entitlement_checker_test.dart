@@ -3,7 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:claim_app/models/merkle_proof.dart';
-import 'package:claim_app/services/ethereum_entitlement_service.dart';
+import 'package:claim_app/services/entitlement_service.dart';
 import 'package:claim_app/widgets/entitlement_checker.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -73,36 +73,36 @@ void main() {
     });
   });
 
-  group('describeEthereumEntitlement', () {
+  group('describeEntitlement', () {
     final leaf = LeafProof(amount: _fiveZil, proof: [Uint8List(32), Uint8List(32)]);
 
     test('a listed account', () {
-      final text = describeEthereumEntitlement(EthereumEntitlement(claimable: _fiveZil, leaf: leaf, overridden: false));
+      final text = describeEntitlement(Entitlement(claimable: _fiveZil, leaf: leaf, overridden: false));
       expect(text, startsWith('Claimable: '));
       expect(text, contains('Merkle proof of 2 hashes'));
     });
 
     test('an account that has claimed, and one corrected by governance', () {
       expect(
-        describeEthereumEntitlement(EthereumEntitlement(claimable: BigInt.zero, leaf: leaf, overridden: true)),
+        describeEntitlement(Entitlement(claimable: BigInt.zero, leaf: leaf, overridden: true)),
         startsWith('Nothing left to claim'),
       );
       expect(
-        describeEthereumEntitlement(EthereumEntitlement(claimable: _fiveZil, leaf: leaf, overridden: true)),
+        describeEntitlement(Entitlement(claimable: _fiveZil, leaf: leaf, overridden: true)),
         endsWith('(corrected by governance).'),
       );
     });
 
     test('a paused escrow', () {
       expect(
-        describeEthereumEntitlement(EthereumEntitlement(claimable: _fiveZil, leaf: leaf, overridden: false, paused: true)),
+        describeEntitlement(Entitlement(claimable: _fiveZil, leaf: leaf, overridden: false, paused: true)),
         endsWith('Claims are paused at the moment.'),
       );
     });
 
     test('an address outside the list', () {
       expect(
-        describeEthereumEntitlement(EthereumEntitlement(claimable: BigInt.zero, leaf: null, overridden: false)),
+        describeEntitlement(Entitlement(claimable: BigInt.zero, leaf: null, overridden: false)),
         'This address is not in the migration list.',
       );
     });

@@ -1,6 +1,6 @@
 //! The migration list as `snapshot.csv` holds it: one `account,amountWei` row per account, where `account` is an
-//! address or its key keccak256(address) (the Zilliqa 2 state-trie key). Read by the Merkle tree
-//! of L1Escrow (`merkle`) and the holders' `proof`.
+//! address or its key keccak256(address) (the Zilliqa 2 state-trie key). Read by the Merkle tree of L1Escrow (`merkle`)
+//! and the holders' `proof`.
 
 use alloy::primitives::{keccak256, Address, B256, U256};
 use anyhow::{bail, Context, Result};

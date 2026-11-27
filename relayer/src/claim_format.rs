@@ -3,9 +3,14 @@ use anyhow::{Context as _, bail};
 
 use crate::{eip712, groth16};
 
-/// What a claim must satisfy besides its own signature or proof: the escrow it is bound to and the escrow's settings.
+/// What a claim must satisfy besides its own signature or proof: the escrow it is bound to, the escrow's settings, the
+/// migration list its leaf must be in and the relayer's minimum. All of it is checked locally, before any RPC call.
 #[derive(Debug, Clone)]
 pub struct Rules {
+    /// The migration list's Merkle root: the escrow's, read at startup (it is set once).
+    pub root: B256,
+    /// The smallest entitlement the relayer sponsors, in wei.
+    pub min_entitlement: U256,
     pub chain_id: u64,
     pub escrow: Address,
     /// How far ahead an EIP-712 claim's deadline may lie, in seconds: the escrow's CLAIM_WINDOW.

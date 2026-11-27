@@ -1,5 +1,5 @@
 target/
 out/
-# the input files (README.md), never committed or shipped by the build's code sync
+# the input files (README.md), never committed
 *.ckpt
 staked_zils_001.bin

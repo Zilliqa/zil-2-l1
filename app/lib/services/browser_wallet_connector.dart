@@ -190,8 +190,8 @@ class BrowserWalletConnector implements WalletConnector {
                     'chainName': chainName,
                     'rpcUrls': [rpcUrl],
                     'nativeCurrency': {
-                      'name': 'Zilliqa',
-                      'symbol': 'ZIL',
+                      'name': 'Ether',
+                      'symbol': 'ETH',
                       'decimals': 18,
                     },
                   },
@@ -230,36 +230,6 @@ class BrowserWalletConnector implements WalletConnector {
       throw StateError('The wallet returned an invalid transaction hash.');
     }
     return hash;
-  }
-
-  @override
-  Future<String> signTransaction({
-    required String account,
-    required String to,
-    required String data,
-  }) async {
-    final provider = _activeProvider;
-    if (provider == null) {
-      throw StateError('No wallet is connected.');
-    }
-
-    final result = await provider
-        .request(
-          {
-                'method': 'eth_signTransaction',
-                'params': [
-                  {'from': account, 'to': to, 'data': data},
-                ],
-              }.jsify()
-              as JSObject,
-        )
-        .toDart;
-    final signedTransaction = result.dartify();
-    if (signedTransaction is! String ||
-        !RegExp(r'^0x(?:[0-9a-fA-F]{2})+$').hasMatch(signedTransaction)) {
-      throw StateError('The wallet returned an invalid signed transaction.');
-    }
-    return signedTransaction;
   }
 
   @override

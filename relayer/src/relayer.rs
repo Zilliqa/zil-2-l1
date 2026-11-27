@@ -17,8 +17,7 @@ use alloy::{
     rpc::types::TransactionRequest,
     signers::{Signer, local::PrivateKeySigner},
     sol,
-    sol_types::SolError,
-    transports::{TransportError, http::reqwest::Url},
+    transports::http::reqwest::Url,
 };
 use anyhow::{Context, bail, ensure};
 use axum::{
@@ -46,17 +45,18 @@ use crate::{
     pending::{PendingClaims, PendingGuard},
 };
 
-/// Maximum queued claims. Claims wait in the queue while the escrow is paused or gas is above the ceiling; once it is
-/// full, requests are refused (-32000) until it drains, before they use the account's 24 h allowance.
+/// Maximum queued claims, one per account at most (`PendingClaims`). Claims wait in the queue while the escrow is
+/// paused or gas is above the ceiling; the bound keeps a flood of requests from growing the relayer's memory without
+/// limit. Once the queue is full, requests are refused (-32000) until it drains, before they use the account's 24 h
+/// allowance.
 const QUEUE_CAPACITY: usize = 86_400;
-/// One request per claimant per window: with the Merkle check, it bounds the RPC
-/// calls the requests can cause to one per listed key per day. A claim the relayer drops for a reason of its own gives
-/// the allowance back (`PendingGuard`).
+/// One request per claimant per window: with the Merkle check, it bounds the RPC calls the requests can cause to one
+/// per listed key per day. A claim the relayer drops for a reason of its own gives the allowance back (`PendingGuard`).
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// An EIP-712 claim whose signature expires in the queue gets its allowance back only if it had at least this long
-/// left when accepted: below the app's 6-day signatures, so a claim that expires in
-/// a long queue gets it back, while a claim requeued by short deadlines expires at most every 50 minutes.
-const MIN_REFUNDED_LIFETIME: Duration = Duration::from_secs(50 * 60);
+/// left when accepted: well below the app's 6-day signatures, so a claim that expires in a long queue gets it back,
+/// while a claim requeued by short deadlines can expire at most once a day.
+const MIN_REFUNDED_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 /// The on-chain check of a request is tried this often, a short pause apart, before an RPC error refuses the request;
 /// the allowance then stays used, so an upstream that keeps failing cannot be called again and again.
 const CHECK_ATTEMPTS: u32 = 3;
@@ -126,30 +126,15 @@ struct Args {
 }
 
 sol! {
-    #[sol(rpc)]
-    interface IClaimable {
-        function claimable(bytes32 accountKey, uint256 leafAmount, bytes32[] proof) external view returns (uint256);
-    }
-
-    /// The escrow's root and settings; the relayer reads them instead of being told, so they cannot differ.
+    /// What the relayer reads from the escrow: its root and settings at startup (instead of being told, so they cannot
+    /// differ), and what a claimant can claim now.
     #[sol(rpc)]
     interface IL1Escrow {
         function root() external view returns (bytes32);
         function DOMAIN() external view returns (uint256);
         function CLAIM_WINDOW() external view returns (uint64);
+        function claimable(bytes32 accountKey, uint256 leafAmount, bytes32[] proof) external view returns (uint256);
     }
-
-    /// The reverts that are the relayer's delay or the escrow's state, not the claim's: L1Escrow's and OpenZeppelin
-    /// Pausable's.
-    error SignatureExpired();
-    error EnforcedPause();
-}
-
-/// The migration list a claim's leaf must be in, checked locally before any RPC call.
-#[derive(Clone, Copy)]
-struct MigrationList {
-    root: B256,
-    min_entitlement: U256,
 }
 
 struct ValidatedClaim {
@@ -170,42 +155,16 @@ struct QueuedClaim {
     guard: PendingGuard,
 }
 
-/// After a failed simulation: settles the claim (its allowance stays used) if it reverted for a reason of its own,
-/// e.g. nothing left to claim. It stays unsettled, so dropping it gives the allowance back, if the RPC failed, the
-/// escrow is paused, or its signature expired in the queue although it was long-lived when accepted.
-fn settle_failed_simulation(queued: &mut QueuedClaim, err: &TransportError) {
-    // a node's revert: code 3 (geth and its kin) or a message that says so, in any case
-    let Some(payload) = err
-        .as_error_resp()
-        .filter(|payload| payload.code == 3 || payload.message.to_lowercase().contains("revert"))
-    else {
-        return;
-    };
-    let selector = payload.as_revert_data().and_then(|data| data.get(..4).map(|s| [s[0], s[1], s[2], s[3]]));
-    let relayers_reason = selector == Some(EnforcedPause::SELECTOR)
-        || (selector == Some(SignatureExpired::SELECTOR) && queued.claim.long_lived);
-    if !relayers_reason {
-        queued.guard.settle();
-    }
-}
-
 #[derive(Clone)]
 struct Relayer {
     pending: PendingClaims,
     limiter: Arc<FixedRateLimiter<B256>>,
     upstream: DynProvider,
     rules: Rules,
-    min_entitlement: U256,
     queue: Sender<QueuedClaim>,
-    list: MigrationList,
 }
 
 impl Relayer {
-    /// Validates an incoming `zil_sendTransaction` request before reserving its claimant or enqueueing it.
-    fn validate_request(&self, tx: TransactionRequest) -> anyhow::Result<ValidatedClaim> {
-        validate_send_transaction(tx, &self.rules, &self.list)
-    }
-
     /// What the claimant can claim now, read on-chain (corrections count); an RPC error is retried
     /// (`CHECK_ATTEMPTS`).
     async fn claimable_now(&self, claim: &ValidatedClaim) -> anyhow::Result<U256> {
@@ -223,7 +182,7 @@ impl Relayer {
     }
 
     async fn read_claimable(&self, claim: &ValidatedClaim) -> anyhow::Result<U256> {
-        IClaimable::new(self.rules.escrow, &self.upstream)
+        IL1Escrow::new(self.rules.escrow, &self.upstream)
             .claimable(claim.claimant, claim.leaf.amount, claim.leaf.proof.clone())
             .call()
             .await
@@ -234,9 +193,9 @@ impl Relayer {
     fn check_entitlement(&self, amount: U256) -> anyhow::Result<()> {
         ensure!(!amount.is_zero(), "nothing to claim");
         ensure!(
-            amount >= self.min_entitlement,
+            amount >= self.rules.min_entitlement,
             "entitlement {amount} wei is below the relayer's minimum {}; claim it directly",
-            self.min_entitlement
+            self.rules.min_entitlement
         );
         Ok(())
     }
@@ -279,7 +238,6 @@ impl Relayer {
 fn validate_send_transaction(
     tx: TransactionRequest,
     rules: &Rules,
-    list: &MigrationList,
 ) -> anyhow::Result<ValidatedClaim> {
     let sender = tx
         .from
@@ -305,14 +263,14 @@ fn validate_send_transaction(
     let claimant = keccak256(from);
     let leaf = format.extract_leaf(&calldata)?;
     ensure!(
-        leaf.proves(claimant, list.root),
+        leaf.proves(claimant, rules.root),
         "{from} is not in the migration list (a key added or raised by a correction only is claimed directly)"
     );
     ensure!(
-        leaf.amount >= list.min_entitlement,
+        leaf.amount >= rules.min_entitlement,
         "entitlement {} wei is below the relayer's minimum {}; claim it directly",
         leaf.amount,
-        list.min_entitlement
+        rules.min_entitlement
     );
 
     format.validate_calldata(&calldata, rules)?;
@@ -353,9 +311,7 @@ async fn send_transaction(relayer: &Relayer, params: Value) -> RpcResult {
     let (tx,) = serde_json::from_value::<(TransactionRequest,)>(params)
         .map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
 
-    let claim = relayer
-        .validate_request(tx)
-        .map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
+    let claim = validate_send_transaction(tx, &relayer.rules).map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
 
     let mut guard = relayer
         .acquire_pending(claim.claimant)
@@ -400,7 +356,7 @@ struct RpcRequest {
     id: Value,
 }
 
-/// Serves `GET /health`, static files from `htdocs`, and `POST /` JSON-RPC (`zil_sendTransaction`).
+/// Serves `GET /health`, `POST /rpc` JSON-RPC (`zil_sendTransaction`), and the claim app's files from `htdocs`.
 async fn start_server(
     relayer: Relayer,
     listen: &str,
@@ -408,7 +364,6 @@ async fn start_server(
 ) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
-        // POST / -> JSON-RPC, GET / -> index.html
         .route("/rpc", post(rpc))
         .fallback_service(ServeDir::new(htdocs))
         .with_state(Arc::new(relayer))
@@ -464,9 +419,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let escrow = IL1Escrow::new(args.escrow_address, &upstream);
     let root = escrow.root().call().await.context("failed to read the escrow's root")?;
     ensure!(!root.is_zero(), "the escrow has no root yet: start the relayer once claims open");
-    let list = MigrationList { root, min_entitlement: args.min_entitlement };
     let limiter = Arc::new(FixedRateLimiter::<B256>::new(1, RATE_LIMIT_WINDOW)?);
     let rules = Rules {
+        root,
+        min_entitlement: args.min_entitlement,
         chain_id,
         escrow: args.escrow_address,
         claim_window: escrow.CLAIM_WINDOW().call().await.context("failed to read the escrow's CLAIM_WINDOW")?,
@@ -495,7 +451,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         claim_window = rules.claim_window,
         zk_domain = %rules.zk_domain,
         min_entitlement = %args.min_entitlement,
-        root = %list.root,
+        root = %rules.root,
         "relayer initialized"
     );
 
@@ -504,9 +460,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         limiter,
         upstream,
         rules,
-        min_entitlement: args.min_entitlement,
         queue,
-        list,
     };
 
     let mut handle = start_server(relayer.clone(), &args.listen, &args.flutter_htdocs).await?;
@@ -564,75 +518,6 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::claim_format::ClaimFormat;
-
-    mod allowance {
-        use alloy::{
-            hex,
-            transports::{TransportError, TransportErrorKind},
-        };
-        use pacekeeper::{common::Decision, fixed::FixedRateLimiter};
-
-        use super::super::*;
-
-        const CLAIMANT: B256 = B256::repeat_byte(1);
-
-        /// A node's error reply, as JSON.
-        fn error_reply(reply: Value) -> TransportError {
-            TransportError::ErrorResp(serde_json::from_value(reply).unwrap())
-        }
-
-        fn revert(data: Option<String>) -> TransportError {
-            match data {
-                Some(data) => error_reply(json!({"code": 3, "message": "execution reverted", "data": data})),
-                None => error_reply(json!({"code": 3, "message": "execution reverted"})),
-            }
-        }
-
-        fn reverts_with(selector: [u8; 4]) -> TransportError {
-            revert(Some(hex::encode_prefixed(selector)))
-        }
-
-        /// Whether dropping a queued claim after its simulation failed with `err` gives its allowance back.
-        fn given_back(long_lived: bool, err: TransportError) -> bool {
-            let limiter = Arc::new(FixedRateLimiter::<B256>::new(1, RATE_LIMIT_WINDOW).unwrap());
-            let mut guard = PendingGuard::new(&PendingClaims::default(), CLAIMANT).unwrap();
-            assert!(matches!(limiter.try_acquire(&CLAIMANT).unwrap(), Decision::Allowed { .. }));
-            guard.hold_allowance(limiter.clone());
-            let claim = ValidatedClaim {
-                sender: Address::ZERO,
-                claimant: CLAIMANT,
-                calldata: Bytes::new(),
-                accepted_hash: B256::ZERO,
-                leaf: Leaf::default(),
-                long_lived,
-            };
-            let mut queued = QueuedClaim { claim, guard };
-            settle_failed_simulation(&mut queued, &err);
-            drop(queued);
-            matches!(limiter.try_acquire(&CLAIMANT).unwrap(), Decision::Allowed { .. })
-        }
-
-        #[test]
-        fn the_claims_own_reverts_keep_the_allowance_used() {
-            // NothingToClaim(): paid meanwhile, e.g. claimed directly
-            assert!(!given_back(true, revert(Some("0x969bf728".into()))));
-            // a revert without data
-            assert!(!given_back(true, revert(None)));
-            // a revert another node words differently
-            assert!(!given_back(true, error_reply(json!({"code": -32000, "message": "Reverted", "data": "0x969bf728"}))));
-            assert!(!given_back(true, error_reply(json!({"code": 3, "message": "execution failed", "data": "0x969bf728"}))));
-            // a signature that was short-lived when accepted
-            assert!(!given_back(false, reverts_with(SignatureExpired::SELECTOR)));
-        }
-
-        #[test]
-        fn the_relayers_reasons_give_the_allowance_back() {
-            assert!(given_back(true, reverts_with(SignatureExpired::SELECTOR)));
-            assert!(given_back(false, reverts_with(EnforcedPause::SELECTOR)));
-            assert!(given_back(true, TransportErrorKind::backend_gone()));
-            assert!(given_back(true, error_reply(json!({"code": -32005, "message": "limit exceeded"}))));
-        }
-    }
 
     #[test]
     fn claim_format_rejects_short_or_unknown_selector() {

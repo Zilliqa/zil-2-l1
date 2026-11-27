@@ -7,33 +7,10 @@ import 'package:claim_app/models/network_balance.dart';
 import 'package:claim_app/services/account_balance_service.dart';
 
 void main() {
-  test('reads and parses the RPC chain ID', () async {
-    late http.Request capturedRequest;
-    final service = AccountBalanceService(
-      client: MockClient((request) async {
-        capturedRequest = request;
-        return http.Response(
-          jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x8001'}),
-          200,
-        );
-      }),
-    );
-
-    final chainId = await service.fetchChainId(rpcUrl: 'https://rpc.example');
-
-    expect(capturedRequest.url.toString(), 'https://rpc.example');
-    expect(jsonDecode(capturedRequest.body), {
-      'jsonrpc': '2.0',
-      'id': 1,
-      'method': 'eth_chainId',
-      'params': [],
-    });
-    expect(chainId, 32769);
-  });
-
   test('waits one second before sending the RPC request', () async {
     var requestSent = false;
     final service = AccountBalanceService(
+      rpcUrl: 'https://rpc.example',
       client: MockClient((_) async {
         requestSent = true;
         return http.Response(
@@ -45,7 +22,6 @@ void main() {
 
     final stopwatch = Stopwatch()..start();
     final request = service.fetchBalance(
-      rpcUrl: 'https://rpc.example',
       address: '0x1234',
     );
 
@@ -61,6 +37,7 @@ void main() {
   test('requests the latest EVM balance and parses wei exactly', () async {
     late http.Request capturedRequest;
     final service = AccountBalanceService(
+      rpcUrl: 'https://rpc.example',
       requestDelay: Duration.zero,
       client: MockClient((request) async {
         capturedRequest = request;
@@ -76,7 +53,6 @@ void main() {
     );
 
     final balance = await service.fetchBalance(
-      rpcUrl: 'https://rpc.example',
       address: '0x1234',
     );
 
@@ -93,6 +69,7 @@ void main() {
 
   test('reports RPC errors instead of presenting a balance', () async {
     final service = AccountBalanceService(
+      rpcUrl: 'https://rpc.example',
       requestDelay: Duration.zero,
       client: MockClient(
         (_) async => http.Response(
@@ -107,7 +84,6 @@ void main() {
     );
 
     final result = await service.fetchBalance(
-      rpcUrl: 'https://rpc.example',
       address: '0x1234',
     );
 

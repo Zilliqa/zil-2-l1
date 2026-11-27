@@ -9,8 +9,8 @@ use tracing::{info, warn};
 
 /// The claimants with a claim in the relayer's queue or in flight: at most one per key. A key is released when its
 /// claim is mined, dropped (its simulation fails, e.g. after its signature expired) or fails to send. Next to the
-/// 24 h limit per key, it keeps a claim that waits longer than that (while gas is above the ceiling)
-/// from being queued twice.
+/// 24 h limit per key, it keeps a claim that waits longer than that (while gas is above the ceiling) from being
+/// queued twice.
 #[derive(Clone, Default)]
 pub struct PendingClaims {
     keys: Arc<Mutex<HashSet<B256>>>,

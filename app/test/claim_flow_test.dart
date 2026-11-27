@@ -7,13 +7,13 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:claim_app/config.dart';
 import 'package:claim_app/models/claim_account_type.dart';
-import 'package:claim_app/models/ethereum_claim_calldata.dart';
+import 'package:claim_app/models/claim_calldata.dart';
 import 'package:claim_app/models/merkle_proof.dart';
 import 'package:claim_app/models/network_balance.dart';
 import 'package:claim_app/models/wallet_option.dart';
 import 'package:claim_app/services/account_balance_service.dart';
 import 'package:claim_app/services/claim_flow_service.dart';
-import 'package:claim_app/services/ethereum_entitlement_service.dart';
+import 'package:claim_app/services/entitlement_service.dart';
 import 'package:claim_app/services/manual_submission_service.dart';
 import 'package:claim_app/services/wallet_connector.dart';
 import 'package:claim_app/widgets/claim_step_content.dart';
@@ -60,8 +60,6 @@ class _Wallet implements WalletConnector {
     return '0x${List.filled(32, 'ab').join()}';
   }
   @override
-  Future<String> signTransaction({required String account, required String to, required String data}) async => '0x';
-  @override
   Future<String> signTypedData({required String account, required Map<String, Object?> typedData}) async {
     this.typedData = typedData;
     return signature;
@@ -80,25 +78,19 @@ class _Wallet implements WalletConnector {
 }
 
 class _Balances implements AccountBalanceReader {
-  final rpcs = <String>[];
   @override
-  Future<int> fetchChainId({required String rpcUrl}) async => EscrowConfig.chainId;
-  @override
-  Future<NetworkBalance> fetchBalance({required String rpcUrl, required String address}) async {
-    rpcs.add(rpcUrl);
-    return NetworkBalance.success(BigInt.from(10).pow(18));
-  }
+  Future<NetworkBalance> fetchBalance({required String address}) async => NetworkBalance.success(BigInt.from(10).pow(18));
   @override
   void dispose() {}
 }
 
-class _Entitlements implements EthereumEntitlementReader {
+class _Entitlements implements EntitlementReader {
   final accounts = <String>[];
   bool paused = false;
   @override
-  Future<EthereumEntitlement> fetch({required String account}) async {
+  Future<Entitlement> fetch({required String account}) async {
     accounts.add(account.toLowerCase());
-    return EthereumEntitlement(claimable: _leaf.amount, leaf: _leaf, overridden: false, paused: paused);
+    return Entitlement(claimable: _leaf.amount, leaf: _leaf, overridden: false, paused: paused);
   }
   @override
   void dispose() {}
@@ -121,7 +113,7 @@ Future<(ClaimFlowService, _Wallet, _Entitlements, _Balances)> _connected(
     wallet,
     balances,
     manualSubmissionService: relayer ?? ManualSubmissionService(),
-    ethereumReader: entitlements,
+    entitlementReader: entitlements,
   );
   flow.beginClaim();
   await flow.connectWallet(flow.wallets.single);
@@ -175,16 +167,15 @@ void main() {
     expect(entitlements.accounts, [_signer]);
     expect(
       flow.individualCalldata,
-      EthereumClaimCalldata.encodeSigned(account: _signer, deadline: deadline, signature: _Wallet.signature, leaf: _leaf),
+      ClaimCalldata.encodeSigned(account: _signer, deadline: deadline, signature: _Wallet.signature, leaf: _leaf),
     );
 
     flow.continueFlow(); // confirmation: the entitlement from the list files
     await _settle();
-    expect(flow.entitlement!.wei, _leaf.amount);
+    expect(flow.entitlement!.claimable, _leaf.amount);
 
     flow.continueFlow(); // submission
     await _settle();
-    expect(balances.rpcs, [EscrowConfig.rpcUrl]);
     await flow.submitWithWallet();
     expect(wallet.sentTo, EscrowConfig.address);
     expect(wallet.sentData, flow.individualCalldata);
@@ -200,13 +191,13 @@ void main() {
     flow.continueFlow(); // confirmation: the source's entitlement
     await _settle();
     expect(entitlements.accounts, [_source]);
-    expect(flow.submissionCalldata, EthereumClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf));
+    expect(flow.submissionCalldata, ClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf));
 
     flow.continueFlow(); // submission
     await _settle();
     await flow.submitWithWallet();
     expect(wallet.sentTo, EscrowConfig.address);
-    expect(wallet.sentData, startsWith('0x${EthereumClaimCalldata.zkSelector}'));
+    expect(wallet.sentData, startsWith('0x${ClaimCalldata.zkSelector}'));
   });
 
   testWidgets('after a Gasless Submission, the relayer\'s acceptance is shown, not its hash', (tester) async {
@@ -260,7 +251,7 @@ void main() {
     expect(sent, {
       'from': _source,
       'to': _destination,
-      'data': EthereumClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf),
+      'data': ClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf),
     });
   });
 }

@@ -26,9 +26,9 @@ class PortalHeader extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 2),
-            Text(
+            const Text(
               'ETHEREUM ESCROW',
-              style: const TextStyle(
+              style: TextStyle(
                 color: ClaimColors.mutedInk,
                 fontSize: 10,
                 fontWeight: FontWeight.w700,

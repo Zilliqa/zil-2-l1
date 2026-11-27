@@ -92,8 +92,8 @@ address is excluded. All amounts are in wei (10⁻¹⁸ ZIL).
 
 ## Merkle tree and proofs
 
-The escrow (`../contracts/src/L1Escrow_v1.sol`) holds only the list's Merkle root, and each claim
-carries its proof. The tree has two levels, so that a holder's proof follows from two small static files:
+The escrow (`../contracts/src/L1Escrow_v1.sol`) holds only the list's Merkle root, and each claim carries its proof.
+The tree has two levels, so that a holder's proof follows from two small static files:
 
 - **Leaf:** `keccak256(keccak256(abi.encode(key, amount)))`, OpenZeppelin's standard leaf.
 - **Shards:** 4,096, one per 3-hex-digit prefix of the key. A shard's leaves are in key order, its root is a tree over

@@ -84,7 +84,7 @@ mod tests {
     }
 
     fn rules(escrow: Address) -> Rules {
-        Rules { chain_id: 1, escrow, claim_window: 7 * 86_400, zk_domain: U256::from(0x8001) }
+        Rules { root: B256::ZERO, min_entitlement: U256::ZERO, chain_id: 1, escrow, claim_window: 7 * 86_400, zk_domain: U256::from(0x8001) }
     }
 
     /// The ZKP app's proof below, for SOURCE -> DESTINATION and domain 32769.

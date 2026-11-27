@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 /// The escrow the app claims from (L1Escrow): its chain, its address, where the list files are published, its EIP-712
-/// settings and the relayer. Debug builds use Ethereum Sepolia, release builds Ethereum mainnet.
+/// settings and the relayer. Debug and profile builds use Ethereum Sepolia, release builds Ethereum mainnet.
 class EscrowConfig {
   EscrowConfig._();
 
@@ -34,7 +34,7 @@ class EscrowConfig {
   static const sepoliaChainId = 11155111;
   static const mainnetChainId = 1;
 
-  static bool get useSepolia => kDebugMode;
+  static bool get useSepolia => !kReleaseMode;
   static int get chainId => useSepolia ? sepoliaChainId : mainnetChainId;
   static String get chainName => useSepolia ? 'Ethereum Sepolia' : 'Ethereum Mainnet';
   static String get rpcUrl => useSepolia ? sepoliaRpc : mainnetRpc;

@@ -8,10 +8,10 @@ import '../models/claim_draft.dart';
 import '../models/legacy_claim_calldata.dart';
 import '../models/network_balance.dart';
 import '../models/claim_step.dart';
-import '../models/ethereum_claim_calldata.dart';
+import '../models/claim_calldata.dart';
 import '../models/wallet_option.dart';
 import 'account_balance_service.dart';
-import 'ethereum_entitlement_service.dart';
+import 'entitlement_service.dart';
 import 'manual_submission_service.dart';
 import 'wallet_connector.dart';
 
@@ -20,25 +20,18 @@ class ClaimFlowService extends ChangeNotifier {
     this._walletConnector,
     this._balanceReader, {
     ManualSubmissionService? manualSubmissionService,
-    EthereumEntitlementReader? ethereumReader,
+    EntitlementReader? entitlementReader,
   }) : _manualSubmissionService =
            manualSubmissionService ?? ManualSubmissionService(),
-       _ethereumReader = ethereumReader ??
-           EthereumEntitlementService(
-             rpcUrl: EscrowConfig.rpcUrl,
-             escrowAddress: EscrowConfig.address,
-             listUrl: EscrowConfig.listUrl,
-           );
+       _entitlementReader = entitlementReader ?? EntitlementService.ofEscrow();
 
   final WalletConnector _walletConnector;
   final AccountBalanceReader _balanceReader;
   final ManualSubmissionService _manualSubmissionService;
 
   /// Reads the account's leaf and proof from the published list files and its override from the escrow.
-  final EthereumEntitlementReader _ethereumReader;
+  final EntitlementReader _entitlementReader;
 
-  /// The entitlement of the claim's source account, with the leaf its claim carries.
-  EthereumEntitlement? _ethereumEntitlement;
   List<WalletOption> _wallets = [];
   bool _hasStarted = false;
   bool _isConnecting = false;
@@ -51,14 +44,14 @@ class ClaimFlowService extends ChangeNotifier {
   String? _individualCalldataError;
   String? _individualCalldata;
   int? _claimDeadline;
-  String? _chainId;
-  NetworkBalance? _entitlement;
+  /// The entitlement of the claim's source account, with the leaf its claim carries.
+  Entitlement? _entitlement;
+  String? _entitlementError;
   bool _isLoadingEntitlement = false;
   int _entitlementRequest = 0;
   NetworkBalance? _ethBalance;
-  bool _isLoadingSubmissionBalances = false;
   bool _isSubmitting = false;
-  int _submissionBalanceRequest = 0;
+  int _ethBalanceRequest = 0;
   String? _submissionError;
   String? _submissionTxHash;
   bool _submittedToRelayer = false;
@@ -80,17 +73,15 @@ class ClaimFlowService extends ChangeNotifier {
   String? get individualCalldataError => _individualCalldataError;
   String? get individualCalldata => _individualCalldata;
   int? get claimDeadline => _claimDeadline;
-  String? get chainId => _chainId;
-  NetworkBalance? get entitlement => _entitlement;
+  Entitlement? get entitlement => _entitlement;
+  String? get entitlementError => _entitlementError;
   bool get isLoadingEntitlement => _isLoadingEntitlement;
-  /// The linked account's ETH, which a submission with the wallet needs for gas.
-  NetworkBalance? get ethBalance => _ethBalance;
-  bool get isLoadingSubmissionBalances => _isLoadingSubmissionBalances;
   bool get isSubmitting => _isSubmitting;
   String? get submissionError => _submissionError;
   String? get submissionTxHash => _submissionTxHash;
   /// Whether the relayer accepted the claim; [submissionTxHash] is then its ID for the claim, not a transaction hash.
   bool get submittedToRelayer => _submittedToRelayer;
+  /// Whether the linked account holds ETH, which a submission with the wallet needs for gas.
   bool get hasEthBalance => _hasPositiveBalance(_ethBalance);
   int get currentStep => _currentStep;
   ClaimAccountType get accountType => _accountType;
@@ -105,13 +96,13 @@ class ClaimFlowService extends ChangeNotifier {
   };
 
   /// The escrow's guardian paused the claims (read with the entitlement).
-  bool get claimsPaused => _ethereumEntitlement?.paused ?? false;
+  bool get claimsPaused => _entitlement?.paused ?? false;
 
   /// The ZKP app's calldata with the source account's leaf, once its entitlement is loaded.
   String? get _zkCalldata {
-    final entitlement = _ethereumEntitlement;
+    final entitlement = _entitlement;
     if (entitlement == null) return null;
-    return EthereumClaimCalldata.encodeZk(
+    return ClaimCalldata.encodeZk(
       zkpAppCalldata: _legacyCalldata.trim(),
       leaf: entitlement.leaf,
     );
@@ -215,15 +206,10 @@ class ClaimFlowService extends ChangeNotifier {
       }
       _walletAddress = account;
       _walletName = wallet.name;
-      _chainId = chainId;
       _walletConnector.stopDiscovery();
       _walletConnector.subscribeToChanges(
         onAccountsChanged: _handleAccountsChanged,
-        onChainChanged: (chainId) {
-          if (_isDisposed) return;
-          _chainId = chainId;
-          notifyListeners();
-        },
+        onChainChanged: (_) {},
       );
     } catch (error) {
       if (_isDisposed || attempt != _connectionAttempt) return;
@@ -254,12 +240,11 @@ class ClaimFlowService extends ChangeNotifier {
       _isGeneratingIndividualCalldata = false;
       _walletAddress = null;
       _walletName = null;
-      _chainId = null;
       _individualCalldataError = null;
       _individualCalldata = null;
       _claimDeadline = null;
       _invalidateEntitlement();
-      _invalidateSubmissionBalances();
+      _invalidateSubmission();
     } catch (error) {
       if (_isDisposed || attempt != _connectionAttempt) return;
       _walletError =
@@ -279,13 +264,12 @@ class ClaimFlowService extends ChangeNotifier {
       _claimSigningAttempt++;
       _walletAddress = null;
       _walletName = null;
-      _chainId = null;
       _invalidateEntitlement();
       _isGeneratingIndividualCalldata = false;
       _individualCalldata = null;
       _claimDeadline = null;
       _individualCalldataError = null;
-      _invalidateSubmissionBalances();
+      _invalidateSubmission();
       _walletError = 'The wallet was disconnected.';
     } else {
       _claimSigningAttempt++;
@@ -296,12 +280,12 @@ class ClaimFlowService extends ChangeNotifier {
       _individualCalldataError = null;
       _walletError = null;
       _invalidateEntitlement();
-      _invalidateSubmissionBalances();
+      _invalidateSubmission();
       if (_currentStep == ClaimStep.confirmation.index) {
         _loadEntitlement();
       }
       if (_currentStep == ClaimStep.last) {
-        unawaited(loadSubmissionBalances());
+        unawaited(loadEthBalance());
       }
       _generateIndividualCalldataIfOnInputStep();
     }
@@ -319,7 +303,7 @@ class ClaimFlowService extends ChangeNotifier {
   void _invalidateEntitlement() {
     _entitlementRequest++;
     _entitlement = null;
-    _ethereumEntitlement = null;
+    _entitlementError = null;
     _isLoadingEntitlement = false;
   }
 
@@ -329,49 +313,43 @@ class ClaimFlowService extends ChangeNotifier {
 
     final request = ++_entitlementRequest;
     _entitlement = null;
+    _entitlementError = null;
     _isLoadingEntitlement = true;
     notifyListeners();
 
-    final EthereumEntitlement ethereum;
     try {
-      ethereum = await _ethereumReader.fetch(account: source);
+      final entitlement = await _entitlementReader.fetch(account: source);
+      if (_isDisposed || request != _entitlementRequest) return;
+      _entitlement = entitlement;
     } on Object catch (error) {
       if (_isDisposed || request != _entitlementRequest) return;
-      _entitlement = NetworkBalance.failure('Could not read the entitlement: $error');
-      _isLoadingEntitlement = false;
-      notifyListeners();
-      return;
+      _entitlementError = 'Could not read the entitlement: $error';
     }
-
-    if (_isDisposed || request != _entitlementRequest) return;
-    _entitlement = NetworkBalance.success(ethereum.claimable);
-    _ethereumEntitlement = ethereum;
     _isLoadingEntitlement = false;
     notifyListeners();
   }
 
-  Future<void> loadSubmissionBalances() async {
+  /// Reads the linked account's ETH balance for the submission step.
+  Future<void> loadEthBalance() async {
     final account = _walletAddress;
     if (account == null) return;
 
-    final request = ++_submissionBalanceRequest;
+    final request = ++_ethBalanceRequest;
     _ethBalance = null;
-    _isLoadingSubmissionBalances = true;
     _submissionError = null;
     notifyListeners();
 
-    final balance = await _balanceReader.fetchBalance(rpcUrl: EscrowConfig.rpcUrl, address: account);
+    final balance = await _balanceReader.fetchBalance(address: account);
 
-    if (_isDisposed || request != _submissionBalanceRequest) return;
+    if (_isDisposed || request != _ethBalanceRequest) return;
     _ethBalance = balance;
-    _isLoadingSubmissionBalances = false;
     notifyListeners();
   }
 
-  void _invalidateSubmissionBalances() {
-    _submissionBalanceRequest++;
+  /// Forgets the ETH balance and the submission's result, e.g. after the account or the claim changed.
+  void _invalidateSubmission() {
+    _ethBalanceRequest++;
     _ethBalance = null;
-    _isLoadingSubmissionBalances = false;
     _submissionError = null;
     _submissionTxHash = null;
     _submittedToRelayer = false;
@@ -484,7 +462,7 @@ class ClaimFlowService extends ChangeNotifier {
       unawaited(_loadEntitlement());
     }
     if (_currentStep == ClaimStep.last) {
-      unawaited(loadSubmissionBalances());
+      unawaited(loadEthBalance());
     }
   }
 
@@ -512,7 +490,7 @@ class ClaimFlowService extends ChangeNotifier {
     _currentStep = step;
     notifyListeners();
     if (_currentStep == ClaimStep.last) {
-      unawaited(loadSubmissionBalances());
+      unawaited(loadEthBalance());
     }
   }
 
@@ -520,14 +498,14 @@ class ClaimFlowService extends ChangeNotifier {
     if (_accountType == accountType) return;
     _accountType = accountType;
     _invalidateEntitlement();
-    _invalidateSubmissionBalances();
+    _invalidateSubmission();
     notifyListeners();
   }
 
   void updateLegacyCalldata(String value) {
     _legacyCalldata = value;
     _invalidateEntitlement();
-    _invalidateSubmissionBalances();
+    _invalidateSubmission();
     notifyListeners();
   }
 
@@ -548,9 +526,9 @@ class ClaimFlowService extends ChangeNotifier {
 
     try {
       // the claim carries the account's leaf and proof, so they are read before signing
-      final ethereum = await _ethereumReader.fetch(account: account);
+      final entitlement = await _entitlementReader.fetch(account: account);
       if (_isDisposed || attempt != _claimSigningAttempt) return;
-      if (ethereum.claimable == BigInt.zero) {
+      if (entitlement.claimable == BigInt.zero) {
         throw StateError('This account has nothing to claim.');
       }
       final deadline = DateTime.now().millisecondsSinceEpoch ~/ 1000 + EscrowConfig.claimLifetime.inSeconds;
@@ -585,11 +563,11 @@ class ClaimFlowService extends ChangeNotifier {
           _accountType != ClaimAccountType.individual) {
         return;
       }
-      _individualCalldata = EthereumClaimCalldata.encodeSigned(
+      _individualCalldata = ClaimCalldata.encodeSigned(
         account: account,
         deadline: deadline,
         signature: signature,
-        leaf: ethereum.leaf,
+        leaf: entitlement.leaf,
       );
       _claimDeadline = deadline;
     } catch (error) {
@@ -607,7 +585,7 @@ class ClaimFlowService extends ChangeNotifier {
     _claimSigningAttempt++;
     _connectionAttempt++;
     _entitlementRequest++;
-    _submissionBalanceRequest++;
+    _ethBalanceRequest++;
     _walletConnector.disconnect();
     _wallets = [];
     _hasStarted = false;
@@ -620,12 +598,10 @@ class ClaimFlowService extends ChangeNotifier {
     _individualCalldataError = null;
     _individualCalldata = null;
     _claimDeadline = null;
-    _chainId = null;
     _entitlement = null;
-    _ethereumEntitlement = null;
+    _entitlementError = null;
     _isLoadingEntitlement = false;
     _ethBalance = null;
-    _isLoadingSubmissionBalances = false;
     _isSubmitting = false;
     _submissionError = null;
     _submissionTxHash = null;
@@ -640,7 +616,7 @@ class ClaimFlowService extends ChangeNotifier {
     _isDisposed = true;
     _walletConnector.dispose();
     _balanceReader.dispose();
-    _ethereumReader.dispose();
+    _entitlementReader.dispose();
     _manualSubmissionService.dispose();
     super.dispose();
   }

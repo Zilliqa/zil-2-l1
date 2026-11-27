@@ -1,8 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../config.dart';
 import '../services/account_balance_service.dart';
 import '../services/claim_flow_service.dart';
-import '../services/ethereum_entitlement_service.dart';
+import '../services/entitlement_service.dart';
 import '../services/wallet_connector.dart';
 import '../services/wallet_connector_factory.dart';
 import 'claim_theme.dart';
@@ -14,7 +15,7 @@ class MyApp extends StatelessWidget {
 
   final WalletConnector? walletConnector;
   final AccountBalanceReader? balanceReader;
-  final EthereumEntitlementReader? entitlementReader;
+  final EntitlementReader? entitlementReader;
 
   @override
   Widget build(BuildContext context) {
@@ -35,7 +36,7 @@ class ClaimPortal extends StatefulWidget {
 
   final WalletConnector? walletConnector;
   final AccountBalanceReader? balanceReader;
-  final EthereumEntitlementReader? entitlementReader;
+  final EntitlementReader? entitlementReader;
 
   @override
   State<ClaimPortal> createState() => _ClaimPortalState();
@@ -49,8 +50,8 @@ class _ClaimPortalState extends State<ClaimPortal> {
     super.initState();
     _flow = ClaimFlowService(
       widget.walletConnector ?? createWalletConnector(),
-      widget.balanceReader ?? AccountBalanceService(),
-      ethereumReader: widget.entitlementReader,
+      widget.balanceReader ?? AccountBalanceService(rpcUrl: EscrowConfig.rpcUrl),
+      entitlementReader: widget.entitlementReader,
     );
   }
 
