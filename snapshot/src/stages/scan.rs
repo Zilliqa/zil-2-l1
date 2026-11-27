@@ -1,6 +1,6 @@
 //! Log scanner: all logs emitted by a set of addresses over a block range.
-//! eth_getLogs on api.zilliqa.com is limited to 50-block windows, so JSON-RPC batches of
-//! `windows_per_req` windows are sent, `workers` requests in flight. Resumable:
+//! eth_getLogs over `window`-block windows, in batches of `windows_per_req` windows, `workers` batches in flight.
+//! Resumable:
 use crate::fmtjson::dumps_value;
 use crate::rpc::{Rpc, ok};
 use alloy::primitives::Address;

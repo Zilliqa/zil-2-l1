@@ -13,19 +13,6 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-/// Offset and compressed size of the `state.bincode` member.
-fn locate_state(path: &Path) -> Result<(u64, u64, u16)> {
-    let mut zip = zip::ZipArchive::new(BufReader::new(File::open(path)?))?;
-    let (start, size, method) = {
-        let i = zip.index_for_name("state.bincode").context("no state.bincode in the checkpoint")?;
-        let e = zip.by_index_raw(i)?;
-        #[allow(deprecated)]
-        let method = e.compression().to_u16();
-        (e.data_start(), e.compressed_size(), method)
-    };
-    Ok((start, size, method))
-}
-
 struct Reader<R: Read> {
     r: R,
 }
@@ -63,48 +50,109 @@ impl<R: Read> Reader<R> {
     }
 }
 
-/// Decodes the accounts of the checkpoint at `ckpt` into `out` (accounts.tsv).
-pub fn accounts(ckpt: &Path, out: &Path) -> Result<()> {
-    let (start, size, method) = locate_state(ckpt)?;
-    ensure!(method == 93, "state.bincode: compression method {method}, expected zstd (93)");
-    let mut f = File::open(ckpt)?;
+/// A zstd-compressed member of the checkpoint archive.
+fn member(path: &Path, name: &str) -> Result<Reader<impl Read>> {
+    let mut zip = zip::ZipArchive::new(BufReader::new(File::open(path)?))?;
+    let i = zip.index_for_name(name).with_context(|| format!("no {name} in the checkpoint"))?;
+    let e = zip.by_index_raw(i)?;
+    #[allow(deprecated)]
+    let method = e.compression().to_u16();
+    let (start, size) = (e.data_start(), e.compressed_size());
+    ensure!(method == 93, "{name}: compression method {method}, expected zstd (93)");
+    let mut f = File::open(path)?;
     f.seek(SeekFrom::Start(start))?;
     let mut dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(1 << 22, f.take(size)))?;
     dec.window_log_max(31)?;
-    let mut r = Reader { r: BufReader::with_capacity(1 << 24, dec) };
-    let mut w = BufWriter::new(File::create(out)?);
-    let (mut n, mut cnt, mut tot) = (0u64, [0u64; 3], [BigUint::default(), BigUint::default(), BigUint::default()]);
-    const KINDS: [&str; 3] = ["eoa", "evm", "scilla"];
+    Ok(Reader { r: BufReader::with_capacity(1 << 24, dec) })
+}
+
+pub enum Code {
+    Evm(Vec<u8>),
+    Scilla,
+}
+
+pub struct Account {
+    pub nonce: u64,
+    pub balance: u128,
+    pub code: Code,
+}
+
+fn decode(n: u64, acc: &[u8]) -> Result<Account> {
+    ensure!(acc.len() >= 28, "account {n}: {} bytes", acc.len());
+    let code = match u32::from_le_bytes(acc[24..28].try_into()?) {
+        0 => {
+            ensure!(acc.len() >= 36, "account {n}: truncated code");
+            let len = u64::from_le_bytes(acc[28..36].try_into()?) as usize;
+            Code::Evm(acc.get(36..36 + len).with_context(|| format!("account {n}: truncated code"))?.to_vec())
+        }
+        1 => Code::Scilla,
+        t => bail!("account {n}: unknown code tag {t}"),
+    };
+    Ok(Account { nonce: u64::from_le_bytes(acc[0..8].try_into()?), balance: u128::from_le_bytes(acc[8..24].try_into()?), code })
+}
+
+/// Every account of the checkpoint's state: its key, the account, its number of storage records and, where
+/// `storage` selects the account, the records.
+pub fn read(
+    ckpt: &Path,
+    storage: impl Fn(&Account) -> bool,
+    mut f: impl FnMut(Vec<u8>, Account, u64, Vec<(Vec<u8>, Vec<u8>)>) -> Result<()>,
+) -> Result<()> {
+    let mut r = member(ckpt, "state.bincode")?;
+    let mut n = 0u64;
     while let Some(klen) = r.varint()? {
         let key = r.bytes(klen as usize)?;
         let alen = r.len()?;
-        let acc = r.bytes(alen)?;
-        let nrec = r.len()?;
+        let acc = decode(n, &r.bytes(alen)?)?;
+        let nrec = r.len()? as u64;
+        let keep = storage(&acc);
+        let mut recs = vec![];
         for _ in 0..nrec {
-            let k = r.len()? as u64;
-            r.skip(k)?;
-            let v = r.len()? as u64;
-            r.skip(v)?;
-        }
-        ensure!(acc.len() >= 28, "account {n}: {} bytes", acc.len());
-        let nonce = u64::from_le_bytes(acc[0..8].try_into()?);
-        let balance = BigUint::from_bytes_le(&acc[8..24]);
-        let kind = match u32::from_le_bytes(acc[24..28].try_into()?) {
-            0 => {
-                ensure!(acc.len() >= 36, "account {n}: truncated code");
-                if u64::from_le_bytes(acc[28..36].try_into()?) == 0 { 0 } else { 1 }
+            let k = r.len()?;
+            if keep {
+                let k = r.bytes(k)?;
+                let v = r.len()?;
+                recs.push((k, r.bytes(v)?));
+            } else {
+                r.skip(k as u64)?;
+                let v = r.len()? as u64;
+                r.skip(v)?;
             }
-            1 => 2,
-            t => bail!("account {n}: unknown code tag {t}"),
-        };
-        writeln!(w, "{}\t{nonce}\t{balance}\t{}\t{nrec}", crate::abi::hex(&key), KINDS[kind])?;
-        cnt[kind] += 1;
-        tot[kind] += &balance;
+        }
+        f(key, acc, nrec, recs)?;
         n += 1;
         if n % 1_000_000 == 0 {
             eprintln!("{n} accounts");
         }
     }
+    Ok(())
+}
+
+/// The number and hash of the block whose state the checkpoint holds (its epoch parent).
+pub fn epoch_parent(ckpt: &Path) -> Result<(u64, [u8; 32])> {
+    let mut r = member(ckpt, "epoch_parent.bincode")?;
+    r.len()?;
+    let number = r.len()? as u64;
+    Ok((number, r.bytes(32)?.try_into().unwrap()))
+}
+
+/// Decodes the accounts of the checkpoint at `ckpt` into `out` (accounts.tsv).
+pub fn accounts(ckpt: &Path, out: &Path) -> Result<()> {
+    let mut w = BufWriter::new(File::create(out)?);
+    let (mut n, mut cnt, mut tot) = (0u64, [0u64; 3], [BigUint::default(), BigUint::default(), BigUint::default()]);
+    const KINDS: [&str; 3] = ["eoa", "evm", "scilla"];
+    read(ckpt, |_| false, |key, acc, nrec, _| {
+        let kind = match acc.code {
+            Code::Evm(c) if c.is_empty() => 0,
+            Code::Evm(_) => 1,
+            Code::Scilla => 2,
+        };
+        writeln!(w, "{}\t{}\t{}\t{}\t{nrec}", crate::abi::hex(&key), acc.nonce, acc.balance, KINDS[kind])?;
+        cnt[kind] += 1;
+        tot[kind] += acc.balance;
+        n += 1;
+        Ok(())
+    })?;
     w.flush()?;
     println!("accounts {n}");
     for i in 0..3 {

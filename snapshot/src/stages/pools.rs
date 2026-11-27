@@ -10,12 +10,11 @@
 //! Unpaid commission = (getRewards() - getTaxedRewards()) * numerator / denominator -> getCommissionReceiver().
 //! Frozen callers (nonce = u64::MAX: eth_call fails with "nonce overflow") get their withdrawal queue read
 //! directly from storage.
-//! Out: pool_and_lst_addrs.txt, creation_blocks.txt, pool_positions.tsv, pool_summary.json
+//! Out: pool_and_lst_addrs.txt, pool_positions.tsv, pool_summary.json
 use crate::abi::{addr_arg, as_addr, as_seq, as_uint, calldata, dec, topic};
 use crate::logs::{self, topic_addr};
 use crate::fmtjson::{J, commas_f, to_f64};
 use crate::rpc::{Res, Rpc, RpcError, hex_int, ok};
-use crate::stages::validators::FIRST_STATE;
 use alloy::dyn_abi::DynSolValue;
 use alloy::primitives::{U256, keccak256};
 use anyhow::{Result, anyhow, bail};
@@ -62,40 +61,6 @@ pub async fn pool_addrs(rpc: &Rpc, out: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-// ------------------------------------------------------------------ 05b
-
-/// Creation block of each contract via binary search on eth_getCode (state available from FIRST_STATE).
-/// Writes creation_blocks.txt ("addr block") and returns the lowest block.
-pub async fn creation_blocks(rpc: &Rpc, out: &Path) -> Result<u64> {
-    let addrs = read_list(&out.join("pool_and_lst_addrs.txt"))?;
-    let snap = rpc.block;
-    let found: Vec<Result<(String, u64)>> = stream::iter(addrs.into_iter().map(|a| async move {
-        let (mut lo, mut hi) = (FIRST_STATE, snap);
-        while lo < hi {
-            let m = (lo + hi) / 2;
-            let c = rpc.call("eth_getCode", json!([a, format!("{m:#x}")])).await.map_err(|e| anyhow!("{e}"))?;
-            if c != "0x" {
-                hi = m;
-            } else {
-                lo = m + 1;
-            }
-        }
-        Ok((a, lo))
-    }))
-    .buffered(rpc.concurrency)
-    .collect()
-    .await;
-    let mut f = std::fs::File::create(out.join("creation_blocks.txt"))?;
-    let mut min = u64::MAX;
-    for r in found {
-        let (a, b) = r?;
-        println!("{a} {b}");
-        writeln!(f, "{a} {b}")?;
-        min = min.min(b);
-    }
-    Ok(min)
 }
 
 // ------------------------------------------------------------------ withdrawal queues read from storage

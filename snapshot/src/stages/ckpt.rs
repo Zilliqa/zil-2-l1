@@ -12,11 +12,11 @@ use std::path::Path;
 const PROBE: [&str; 7] = [
     DEPOSIT,
     ESCROW,
-    "0x0000000000000000000000000000000000000000",
-    "0x63ce81c023bb9f8a6ffa08fcf48ba885c21fcfbc",
-    "0x7e3a0aebbf8ec2f12a8a885cd663ee4a490f923f",
-    "0x18925ce668b2bbc26dfe6f630f5c285d46b937ae",
-    "0xf35e17333bd4ad7b11e18f750afbcce14e4101b7",
+    "0x0000000000000000000000000000000000000000", // zero address
+    "0x63ce81c023bb9f8a6ffa08fcf48ba885c21fcfbc", // Luganodes pool
+    "0x7e3a0aebbf8ec2f12a8a885cd663ee4a490f923f", // Zillet Staking Pool
+    "0x18925ce668b2bbc26dfe6f630f5c285d46b937ae", // CEX.IO pool
+    "0xf35e17333bd4ad7b11e18f750afbcce14e4101b7", // Moonlet pool
 ];
 
 /// Returns the (first, last) matching block and prints it.

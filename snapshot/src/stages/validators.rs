@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub const FIRST_STATE: u64 = 4770088; // lowest block for which api.zilliqa.com serves state
+pub const FIRST_STATE: u64 = 4770088; // first block of mainnet's databases
 const STEP: u64 = 3600;
 pub const STAKER_T: [&str; 3] = ["uint256", "uint256", "(address,address,bytes,(uint256,uint256)[],address)"];
 

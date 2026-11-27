@@ -25,6 +25,8 @@ glob = "0.3"
 zip = { version = "2", default-features = false }
 zstd = "0.13"
 sha2 = "0.10"
+revm = { version = "38", default-features = false, features = ["std", "optional_balance_check", "optional_block_gas_limit", "optional_eip3607", "optional_no_base_fee"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [profile.release]
 debug = false

@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# Compiles the migration list (out/snapshot.csv) from public Zilliqa 2 data; see README.md.
+# Compiles the migration list (out/snapshot.csv) offline from Zilliqa 2 data; see README.md.
 #   - CHECKPOINT_FILE (required): the Zilliqa 2 checkpoint file whose state is the snapshot state
 #   - SNAPSHOT_BLOCK (required): the block whose state it holds, the checkpoint's block minus 3600
 #   - STAKED_ZILS_FILE (required): zq2's blocked_recipients/staked_zils_001.bin (SHA-256 checked)
-#   - reads contract state and logs over JSON-RPC (RPC, default https://api.zilliqa.com)
+#   - DB (required): a zq2 node's db.sqlite3, holding the blocks up to the snapshot block (read-only)
 # Outputs stay in out/ and are reused by later runs of the same checkpoint; FORCE=1 compiles again. Prints the SHA-256
 # of the list and of the checkpoint (out/CHECKPOINT), to publish together.
 set -euo pipefail
 : "${CHECKPOINT_FILE:?CHECKPOINT_FILE is required: the Zilliqa 2 checkpoint file whose state is the snapshot state}"
 : "${SNAPSHOT_BLOCK:?SNAPSHOT_BLOCK is required: the block whose state the checkpoint holds (<N>.ckpt holds block N - 3600)}"
 : "${STAKED_ZILS_FILE:?STAKED_ZILS_FILE is required: blocked_recipients/staked_zils_001.bin of the zq2 repository (README.md)}"
+: "${DB:?DB is required: the db.sqlite3 of a zq2 node, holding the blocks up to the snapshot block}"
 # absolute paths, as the script runs in its own directory
 [[ "$CHECKPOINT_FILE" = /* ]] || CHECKPOINT_FILE=$PWD/$CHECKPOINT_FILE
 [[ "$STAKED_ZILS_FILE" = /* ]] || STAKED_ZILS_FILE=$PWD/$STAKED_ZILS_FILE
-export CHECKPOINT_FILE SNAPSHOT_BLOCK STAKED_ZILS_FILE
+[[ "$DB" = /* ]] || DB=$PWD/$DB
+export CHECKPOINT_FILE SNAPSHOT_BLOCK STAKED_ZILS_FILE DB
 cd "$(dirname "$0")"
 if [ "${FORCE:-0}" != 1 ] && [ -f out/snapshot.csv ]; then
   record=$(cat out/CHECKPOINT 2>/dev/null || true)
