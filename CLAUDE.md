@@ -31,7 +31,7 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
 | `scripts/` | `deploy.sh`, `governance.sh` (schedule, execute or cancel the Safe's timelock calls; pause; accept ownership), `rehearse.sh` (end to end on anvil or a mainnet fork) | Bash, cast |
 | `relayer/` | the relayer: `zil_sendTransaction` on `/rpc`, local checks (Merkle proof, minimum, signature or proof), one pending claim and one request a day per account, batches through Multicall3 under a gas ceiling; serves the app | Rust (axum, alloy) |
 | `app/` | the claim app: wallet linking, EIP-712 signing, the ZKP app's calldata, Merkle proofs from the published shards, submission with the wallet or the relayer | Flutter (web) |
-| `snapshot/` | `zil-snapshot`: compiles the list from a Zilliqa 2 checkpoint and RPC, `merkle` writes the published files; holders' tools: `fetch`, `verify`, `proof` (also a legacy account's ZK claim) | Rust |
+| `snapshot/` | `zil-snapshot`: compiles the list from a Zilliqa 2 checkpoint and a zq2 node's database, `merkle` writes the published files; holders' tools: `fetch`, `verify`, `proof` (also a legacy account's ZK claim) | Rust |
 | `Dockerfile` | the relayer and the app it serves, in one image | Docker |
 | `.github/workflows/ci.yaml` | forge tests, the Rust crates, the Flutter tests, `bash -n` on scripts | GitHub Actions |
 
@@ -57,7 +57,7 @@ git ls-files '*.sh' | xargs -n1 bash -n
 scripts/rehearse.sh   # LIST=<snapshot.csv> [snapshot/out/snapshot.csv]; FORK_URL=<mainnet RPC> runs it on a fork
 
 # the migration list (inputs: snapshot/README.md)
-CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAKED_ZILS_FILE=staked_zils_001.bin snapshot/compile.sh
+DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAKED_ZILS_FILE=staked_zils_001.bin snapshot/compile.sh
 ```
 
 ## Things that bite

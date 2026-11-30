@@ -47,6 +47,7 @@ pub struct Rpc {
     pub block: u64,
     pub concurrency: usize,
     client: reqwest::Client,
+    local: Option<std::sync::Arc<crate::local::Local>>,
     pub stats: Stats,
 }
 
@@ -70,7 +71,12 @@ fn jitter() -> f64 {
 impl Rpc {
     pub fn new(url: &str, block: u64, concurrency: usize) -> Result<Self> {
         let client = reqwest::Client::builder().timeout(Duration::from_secs(180)).pool_max_idle_per_host(64).build()?;
-        Ok(Self { url: url.to_string(), block, concurrency: concurrency.max(1), client, stats: Stats::default() })
+        Ok(Self { url: url.to_string(), block, concurrency: concurrency.max(1), client, local: None, stats: Stats::default() })
+    }
+
+    /// Answers from a checkpoint and a zq2 database instead of an endpoint.
+    pub fn local(local: std::sync::Arc<crate::local::Local>, block: u64) -> Result<Self> {
+        Ok(Self { local: Some(local), ..Self::new("local", block, 1)? })
     }
 
     pub fn snap_hex(&self) -> String {
@@ -97,6 +103,10 @@ impl Rpc {
 
     /// POST a JSON body until the server answers with a parsable non-429/5xx response.
     async fn post(&self, body: &Value) -> Value {
+        if let Some(l) = &self.local {
+            self.stats.requests.fetch_add(1, Relaxed);
+            return l.handle(body);
+        }
         let mut d = 1.0f64;
         loop {
             self.stats.requests.fetch_add(1, Relaxed);

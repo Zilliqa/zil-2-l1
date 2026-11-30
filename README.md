@@ -12,7 +12,7 @@ A relayer pays the gas of relayed claims; direct claims pay their own.
 | [`scripts/`](scripts/) | `deploy.sh` (timelock, escrow and token), `governance.sh` (the Safe's timelock calls: the root, corrections, unpausing, upgrades), `rehearse.sh` (everything end to end on anvil or a mainnet fork) |
 | [`relayer/`](relayer/README.md) | the relayer: validates claims, queues them while gas is above its ceiling, and sends them in batches through Multicall3; it also serves the claim app |
 | [`app/`](app/README.md) | the Flutter claim app |
-| [`snapshot/`](snapshot/README.md) | `zil-snapshot`: compiles the migration list from public Zilliqa 2 data, builds the escrow's Merkle tree, and lets holders fetch, verify and prove from the published files |
+| [`snapshot/`](snapshot/README.md) | `zil-snapshot`: compiles the migration list from a Zilliqa 2 checkpoint and a zq2 node's database, builds the escrow's Merkle tree, and lets holders fetch, verify and prove from the published files |
 
 ```bash
 git clone --recurse-submodules git@github.com:Zilliqa/zil-2-l1.git

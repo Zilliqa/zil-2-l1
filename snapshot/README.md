@@ -1,18 +1,21 @@
 # Migration list
 
 `zil-snapshot` compiles the migration list, one entry per Zilliqa 2 account with the ZIL it is entitled to on
-Ethereum, from public Zilliqa 2 data only, and builds the Merkle tree whose root the escrow holds. Anyone can run it
+Ethereum, from Zilliqa 2 data only, offline, and builds the Merkle tree whose root the escrow holds. Anyone can run it
 and compare the result with the published list and the escrow's root.
 
 ```bash
 curl -fLO <checkpoint URL>   # a Zilliqa 2 checkpoint <N>.ckpt (Inputs)
 curl -fLO https://raw.githubusercontent.com/Zilliqa/zq2/98a74f8642da502fec1e2088c8edb55f0c7be37b/blocked_recipients/staked_zils_001.bin
-CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAKED_ZILS_FILE=staked_zils_001.bin ./compile.sh   # -> out/snapshot.csv; prints its SHA-256 and the checkpoint's
+DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAKED_ZILS_FILE=staked_zils_001.bin ./compile.sh   # -> out/snapshot.csv; prints its SHA-256 and the checkpoint's
 ```
 
-It needs Rust (`cargo`) and network access. The checkpoint, and so the snapshot block, is an input: the final list is
-compiled from the checkpoint of Zilliqa 2's last block, and any earlier checkpoint compiles a list of that block's
-state. Results stay in `out/`, so later runs of the same checkpoint reuse them; `FORCE=1 ./compile.sh` compiles again.
+It needs Rust (`cargo`; the first build downloads crates) and, once the inputs are downloaded, no network: the state
+comes from the checkpoint and the blocks and logs from a zq2 node's SQLite database. The checkpoint, and so the
+snapshot block, is an input: the final list is compiled from the checkpoint of Zilliqa 2's last block, and any earlier
+checkpoint compiles a list of that block's state. Results stay in `out/`, so later runs of the same checkpoint reuse
+them; `FORCE=1 ./compile.sh` compiles again and scans the logs again, unless `REUSE_LOGS=1`, which uses the log files
+already in `out/`.
 
 ## Inputs
 
@@ -20,41 +23,29 @@ state. Results stay in `out/`, so later runs of the same checkpoint reuse them; 
 |---|---|---|
 | Account balances at the snapshot block | a Zilliqa 2 checkpoint file (`CHECKPOINT_FILE` or `--checkpoint-file`; mainnet's are published as `https://storage.googleapis.com/zq2-mainnet-checkpoint/previous/<N>.ckpt`, ~550 MB) | its SHA-256, printed and recorded in `out/CHECKPOINT`, to publish with the list |
 | Zilliqa 1 staking payout of the `invalidate_zq1_staking_contract` hard fork | `staked_zils_001.bin` (`STAKED_ZILS_FILE` or `--staked-zils-file`) from the zq2 repository: `https://raw.githubusercontent.com/Zilliqa/zq2/98a74f8642da502fec1e2088c8edb55f0c7be37b/blocked_recipients/staked_zils_001.bin` | SHA-256 `f7431f69e9488602af1c9be35bfe404aacc9590354058dae90a3679589322d18`, as documented in zq2's `blocked_recipients/README.md`; the tool refuses another file |
-| Contract state at the snapshot block (deposit contract, delegation pools, liquid staking tokens, Zilliqa 2 escrow) | Zilliqa 2 JSON-RPC (`RPC`, default `https://api.zilliqa.com`), `eth_call` at the snapshot block | the RPC's answers; any node can be used |
-| Event logs of the Zilliqa 2 escrow, the deposit contract and the 29 delegation pools and liquid staking tokens | Zilliqa 2 JSON-RPC, `eth_getLogs` | fetched on every compilation; from a trusted archive node to verify (see below) |
+| Contract state at the snapshot block (deposit contract, delegation pools, liquid staking tokens, Zilliqa 2 escrow) | the checkpoint: contract calls are executed with revm over its state | as the checkpoint |
+| Blocks and event logs of the Zilliqa 2 escrow, the deposit contract and the delegation pools and liquid staking tokens | a zq2 mainnet node's SQLite database (`DB` or `--db`, opened read-only; ~27 GB), its canonical blocks and receipts, from block 4,770,088, mainnet's first | its canonical blocks must be contiguous from 4,770,088 (or earlier) through the snapshot block, and its snapshot block's hash must be the checkpoint's |
 
 A checkpoint `<N>.ckpt` holds the state of block N − 3,600, the snapshot block (`SNAPSHOT_BLOCK` or `--block`); the
-`ckpt-block` stage confirms this by comparing the checkpoint's balances of a few probe accounts with the RPC's balances
-at that block.
+tool refuses a checkpoint whose block is not the snapshot block or whose hash differs from the database's block.
+That check binds the checkpoint's block (`epoch_parent.bincode`), not its state (`state.bincode`): the checkpoint's
+SHA-256, published with the list, is what identifies the state. The database's earlier blocks and logs are not
+authenticated either; a missing position would fail the escrow's, the deposit contract's or the pools' balance checks.
 
 **Event logs.** The logs are only used to find the addresses that hold positions; every amount is read from contract
-state at the snapshot block. `compile.sh` fetches them on every compilation (escrow: from block 36,383,378, the
-escrow's deployment; deposit contract, pools and tokens: from their deployments), and a scan is resumed from where it
-stopped (`REUSE_LOGS=1` uses the log files already in `out/` without scanning). The public API answers `eth_getLogs` for at most 50 blocks per request, which makes this take hours. For a
-fully independent verification, run against a Zilliqa 2 archive node you trust; a node without that limit answers far
-larger windows:
+state at the snapshot block. They are read from the database's receipts (escrow: from block 36,383,378, the escrow's
+deployment; deposit contract, pools and tokens: from block 4,770,088). Validator keys are the committee at the snapshot
+block and every key in the deposit contract's `StakerAdded` events; the deposit stage fails if they do not account for
+the contract's whole balance.
+
+**Running the binary directly.** With a mainnet node's `db.sqlite3` (blocks 4,770,088 to 40,225,546) and
+`040176000.ckpt`, which holds the state of block 40,172,400, the complete compilation took **1 min 7 s** (database in
+the page cache):
 
 ```bash
-RPC=<archive node> LOG_WINDOW=100000 FORCE=1 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAKED_ZILS_FILE=staked_zils_001.bin ./compile.sh
+target/release/zil-snapshot --out out --db db.sqlite3 --checkpoint-file 040176000.ckpt --block 40172400 \
+  --staked-zils-file staked_zils_001.bin all
 ```
-
-**From a local archive node, at a later checkpoint.** A node's database only answers `eth_call` for blocks whose state
-it holds. A mainnet node's block database together with the state of a node started from a checkpoint and synced past
-the database's head gives one node with the complete event history and the state from the checkpoint's block on. On
-such a node (zq2 v0.22.2: blocks up to 40,225,546 from a mainnet node's `db.sqlite3`, state from
-`040089600.ckpt`), the complete compilation took **2 h 22 min**, without any cached logs:
-
-```bash
-target/release/zil-snapshot --out out --checkpoint-file 040089600.ckpt --staked-zils-file staked_zils_001.bin \
-  --first-state 40086000 --pool-scan-from 4770088 all   # RPC=http://<node> SNAPSHOT_BLOCK=40086000 LOG_WINDOW=100000 LOG_WINDOWS_PER_REQ=1
-```
-
-`040089600.ckpt` holds the state of block 40,086,000 (the checkpoint's block minus 3,600), so that is the snapshot block;
-`--first-state` is the first block with state (older committee samples are skipped; validator keys also come from the
-deposit events), and `--pool-scan-from` starts the pool log scan at the first executable block instead of querying
-the pools' deployment state. Nearly all of it is the event-log scans: escrow 8 min, deposit contract 72 min, pools and
-liquid staking tokens 61 min (2 h 21 min in total); escrow balances took 21 s, the per-delegator calls about 1 min,
-everything else seconds.
 
 ## Stages
 
@@ -63,12 +54,12 @@ everything else seconds.
 | Stage | Computes | Output |
 |---|---|---|
 | `checkpoint` | records the checkpoint file with its SHA-256 and decodes every account of its state (`state.bincode`: key = `keccak256(address)`, nonce, balance, kind: EOA, EVM contract or Scilla contract) | `accounts.tsv`, `CHECKPOINT` |
-| `ckpt-block` | the block whose RPC state matches the checkpoint (probe accounts: deposit contract, escrow, zero address, four pools) | |
-| `validators` | every validator key that was ever in the deposit contract's committee, sampled once per epoch from block 4,770,088 (the first block whose state the public API serves) | `validator_keys.json` |
+| `ckpt-block` | checks that `accounts.tsv` is the checkpoint's state: the balances of probe accounts (deposit contract, escrow, zero address, four pools) at the snapshot block | |
+| `validators` | the validator keys of the deposit contract's committee at the snapshot block | `validator_keys.json` |
 | `staked-zils` | the entries of `staked_zils_001.bin` (after checking its SHA-256): source, destination, amount, payout block (the fork pays 100 entries per block from block 39,257,675) | `staked_zils.tsv` |
 | `escrow` | the Zilliqa 2 escrow's balance (`balanceOf`) of every address ever credited: `Deposited` senders, `Released` legacy addresses and the staking payout's sources whose destination is the escrow (the fork credited them without an event) | `escrow_balances.tsv` |
 | `deposit` | per validator key: stake, withdrawal queue, and whether a pool controls it; keys not controlled by a pool are owed to their control address | `direct_stake.tsv`, `pools.txt` |
-| `pool-addrs`, `creation-blocks`, `pools` | the pools and their liquid staking tokens, and every delegator's position: stake, unbonding withdrawals, unpaid rewards, token value (`balanceOf × getPrice`), and each pool's unpaid commission. Delegators are every address in the pools' staking events, staking history and the tokens' transfers; amounts are `eth_call`s made as the delegator | `pool_positions.tsv` |
+| `pool-addrs`, `pools` | the pools and their liquid staking tokens, and every delegator's position: stake, unbonding withdrawals, unpaid rewards, token value (`balanceOf × getPrice`), and each pool's unpaid commission. Delegators are every address in the pools' staking events, staking history and the tokens' transfers; amounts are `eth_call`s made as the delegator | `pool_positions.tsv` |
 | `reconcile` | per pool and in total: the ZIL the pools hold or are owed by the deposit contract, against the sum of all positions | `reconciliation.json` |
 | `aggregate` | one entry per externally owned account: its native balance plus every staking and escrow amount owed to it | `snapshot.csv` |
 
@@ -137,6 +128,7 @@ Test compilations, each from the checkpoint it names:
 |---|---|---|---|---|
 | 39,567,600 (`039571200.ckpt`) | 1,355,599 | 20,335,211,225.282979570845117157 | 111,152,759.245360998780552708 | `636146420c64881921ace32a154649b237557f17027014071057822d8a5783d0` |
 | 40,086,000 (`040089600.ckpt`) | 1,355,699 | 20,352,640,034.999137848554091424 | 110,750,435.900385358578968882 | `488e2f1aae8e4af66dc83a166b3cd07e2728e47dea33e6d74e9fb51305080bf7` |
+| 40,172,400 (`040176000.ckpt`) | 1,355,805 | 20,353,837,923.899107791946419321 | 110,446,472.918203207881211948 | `51c6a94f16f53d24afcd512382963b81d9aee15f3d854adbba96f8fff6b9eb77` |
 
 Every list in the table reconciles: the deposit contract's balance exactly, the staking pools' to within rounding. The
 compilation stops if either check fails.

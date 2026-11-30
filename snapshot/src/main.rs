@@ -1,8 +1,9 @@
 //! zil-snapshot: compiles the migration list of ZIL from Zilliqa 2 to Ethereum (one (account, amountWei) row per
-//! account) from public Zilliqa 2 data (the checkpoint of the snapshot state, the zq2 repository, JSON-RPC), builds
+//! account) from Zilliqa 2 data (the checkpoint of the snapshot state, a zq2 node's SQLite database, the zq2 repository), builds
 //! L1Escrow's Merkle tree of it, and gives holders the tools to check it. See README.md.
 mod abi;
 mod checkpoint;
+mod local;
 mod list;
 mod merkle;
 mod bigjson;
@@ -21,43 +22,37 @@ mod stages {
     pub mod validators;
 }
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use stages::*;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 const ESCROW_FORK: u64 = 36383378; // escrow deployment fork: first block that can hold escrow logs
+const FIRST_STATE: u64 = 4770088; // mainnet's first block: the deposit contract's and the pools' logs are read from here
 
 #[derive(Parser)]
-#[command(version, about = "Compile the ZQ2 -> Ethereum migration list from public Zilliqa 2 data")]
+#[command(version, about = "Compile the ZQ2 -> Ethereum migration list from a Zilliqa 2 checkpoint and a zq2 node's database")]
 struct Cli {
-    /// ZQ2 JSON-RPC endpoint (point at a local archive node for speed)
-    #[arg(long, env = "RPC", default_value = "https://api.zilliqa.com", global = true)]
-    rpc: String,
+    /// A zq2 node's SQLite database (db.sqlite3) with the canonical blocks from 4,770,088 through the snapshot block:
+    /// blocks and event logs, opened read-only; required by every stage that reads chain state, which is read from the
+    /// checkpoint
+    #[arg(long, env = "DB", global = true)]
+    db: Option<PathBuf>,
     /// Block whose state is snapshotted: the block whose state the checkpoint holds, the checkpoint's block minus 3600
     /// (<N>.ckpt -> N - 3600); required by every stage that reads chain state
     #[arg(long, env = "SNAPSHOT_BLOCK", global = true)]
     block: Option<u64>,
-    #[arg(long, default_value_t = validators::FIRST_STATE, global = true, help = "First available block for historical state queries")]
-    first_state: u64,
-    #[arg(long, global = true, help = "Start pool log discovery at this block instead of querying historical deployment state")]
-    pool_scan_from: Option<u64>,
     /// Output directory
     #[arg(long, env = "OUT", default_value = "out", global = true)]
     out: PathBuf,
-    /// JSON-RPC batch requests in flight for state queries
-    #[arg(long, env = "RPC_WORKERS", default_value_t = 4, global = true)]
-    concurrency: usize,
-    /// Blocks per eth_getLogs (public API rejects > 50)
-    #[arg(long, env = "LOG_WINDOW", default_value_t = 50, global = true)]
+    /// Blocks per eth_getLogs
+    #[arg(long, env = "LOG_WINDOW", default_value_t = 100_000_000, global = true)]
     log_window: u64,
     /// eth_getLogs calls per JSON-RPC batch request
-    #[arg(long, env = "LOG_WINDOWS_PER_REQ", default_value_t = 100, global = true)]
+    #[arg(long, env = "LOG_WINDOWS_PER_REQ", default_value_t = 1, global = true)]
     windows_per_req: u64,
-    /// Concurrent batch requests in the log scans
-    #[arg(long, env = "SCAN_WORKERS", default_value_t = 4, global = true)]
-    scan_workers: usize,
     /// Zilliqa 2 checkpoint file whose state is the snapshot state; required by `checkpoint` and `all` unless
     /// --accounts names an accounts.tsv
     #[arg(long, env = "CHECKPOINT_FILE", global = true)]
@@ -93,9 +88,9 @@ struct Cli {
 enum Cmd {
     /// decode the checkpoint's accounts -> accounts.tsv (and the checkpoint file with its SHA-256 -> CHECKPOINT)
     Checkpoint,
-    /// block range whose state matches accounts.tsv for probe accounts (default: only the snapshot block)
-    CkptBlock { lo: Option<u64>, hi: Option<u64> },
-    /// validator keys by per-epoch committee sampling -> validator_keys.json
+    /// check that accounts.tsv is the checkpoint's state (balances of probe accounts at the snapshot block)
+    CkptBlock,
+    /// validator keys of the committee at the snapshot block -> validator_keys.json
     Validators,
     /// parse staked_zils_001.bin -> staked_zils.tsv
     StakedZils,
@@ -107,8 +102,6 @@ enum Cmd {
     Deposit { logs: Vec<PathBuf> },
     /// pools and their LSTs -> pool_and_lst_addrs.txt
     PoolAddrs,
-    /// creation block of each pool/LST -> creation_blocks.txt
-    CreationBlocks,
     /// per-delegator pool positions -> pool_positions.tsv, pool_summary.json (log files default to --pool-logs)
     Pools { logs: Vec<PathBuf> },
     /// reconciliation -> reconciliation.json
@@ -171,6 +164,7 @@ pub fn sha256_file(p: &Path) -> Result<String> {
 
 struct Cfg {
     cli: Cli,
+    local: OnceLock<Arc<local::Local>>,
 }
 
 impl Cfg {
@@ -210,12 +204,15 @@ impl Cfg {
     fn block(&self) -> Result<u64> {
         self.cli.block.context("--block (SNAPSHOT_BLOCK) is required: the block whose state the checkpoint holds (<N>.ckpt -> N - 3600)")
     }
-    /// RPC client whose state queries default to the snapshot block
+    /// RPC client answered from the checkpoint (state at the snapshot block) and the database (blocks and logs)
     fn rpc(&self) -> Result<rpc::Rpc> {
-        self.rpc_at(self.block()?)
-    }
-    fn rpc_at(&self, block: u64) -> Result<rpc::Rpc> {
-        rpc::Rpc::new(&self.cli.rpc, block, self.cli.concurrency)
+        let block = self.block()?;
+        if self.local.get().is_none() {
+            let db = self.cli.db.as_deref().context("--db (DB) is required: a zq2 node's db.sqlite3")?;
+            let ckpt = self.cli.checkpoint_file.as_deref().context("--checkpoint-file (CHECKPOINT_FILE) is required")?;
+            let _ = self.local.set(Arc::new(local::Local::new(db, ckpt, block)?));
+        }
+        rpc::Rpc::local(self.local.get().unwrap().clone(), block)
     }
     fn out(&self) -> &Path {
         &self.cli.out
@@ -244,7 +241,7 @@ impl Cfg {
         ]
     }
     fn scan_cfg(&self) -> scan::ScanCfg {
-        scan::ScanCfg { window: self.cli.log_window, windows_per_req: self.cli.windows_per_req, workers: self.cli.scan_workers }
+        scan::ScanCfg { window: self.cli.log_window, windows_per_req: self.cli.windows_per_req }
     }
 }
 
@@ -268,12 +265,10 @@ async fn all(c: &Cfg, rpc: &rpc::Rpc) -> Result<()> {
     }
     step("C. snapshot accounts");
     c.checkpoint()?;
-    step(&format!("0. checkpoint/accounts.tsv state == state at block {snap}"));
-    if ckpt::run(rpc, &c.accounts(), snap, snap).await? != Some((snap, snap)) {
-        bail!("accounts.tsv is not the state of block {snap}");
-    }
-    step("1. validator keys (per-epoch committee sampling)");
-    validators::run(rpc, out, c.cli.first_state).await?;
+    step(&format!("0. accounts.tsv == the checkpoint's state at block {snap}"));
+    ckpt::run(rpc, &c.accounts()).await?;
+    step("1. validator keys (committee at the snapshot block)");
+    validators::run(rpc, out).await?;
     step("2. ZQ1 staking fork input file");
     staked_zils::run(c.staked_zils()?, out)?;
     step(&format!("3. escrow logs (eth_getLogs, {}-block windows, from escrow deployment fork {ESCROW_FORK})", c.cli.log_window));
@@ -291,20 +286,17 @@ async fn all(c: &Cfg, rpc: &rpc::Rpc) -> Result<()> {
     std::fs::write(out.join("addrs_deposit.txt"), format!("{}\n", rpc::DEPOSIT))?;
     let deposit_logs = if c.cli.reuse_logs {
         let paths = c.deposit_logs();
-        scan::validate(rpc, validators::FIRST_STATE, snap, &out.join("addrs_deposit.txt"), &paths).await?;
+        scan::validate(rpc, FIRST_STATE, snap, &out.join("addrs_deposit.txt"), &paths).await?;
         paths
     } else {
         let path = out.join("logs_deposit.jsonl");
-        scan::run(rpc, validators::FIRST_STATE, snap, &out.join("addrs_deposit.txt"), &path, &c.scan_cfg()).await?;
+        scan::run(rpc, FIRST_STATE, snap, &out.join("addrs_deposit.txt"), &path, &c.scan_cfg()).await?;
         vec![path]
     };
     deposit::run(rpc, out, &deposit_logs).await?;
-    step("6. pools: LSTs, logs of pools+LSTs from first pool/LST creation block, per-delegator calls");
+    step(&format!("6. pools: LSTs, logs of pools+LSTs from block {}, per-delegator calls", FIRST_STATE));
     pools::pool_addrs(rpc, out).await?;
-    let lo = match c.cli.pool_scan_from {
-        Some(lo) => lo,
-        None => pools::creation_blocks(rpc, out).await?,
-    };
+    let lo = FIRST_STATE;
     let pool_logs = c.pool_logs();
     if c.cli.reuse_logs {
         println!("reusing cached logs: {pool_logs:?}");
@@ -324,29 +316,28 @@ async fn all(c: &Cfg, rpc: &rpc::Rpc) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let c = Cfg { cli: Cli::parse() };
+    let c = Cfg { cli: Cli::parse(), local: OnceLock::new() };
     let out = c.out().to_path_buf();
     // the list tools (merkle, fetch, verify, proof) name their own files
     if !matches!(c.cli.cmd, Cmd::Merkle { .. } | Cmd::Fetch { .. } | Cmd::Verify { .. } | Cmd::Proof { .. }) {
         std::fs::create_dir_all(&out)?;
     }
     let t0 = Instant::now();
-    // the stages that read chain state get an RPC client at the snapshot block; a scan or a ckpt-block range names
-    // its own blocks
+    // the stages that read chain state get an RPC client at the snapshot block, answered from the checkpoint and the
+    // database
     let rpc: Option<rpc::Rpc> = match &c.cli.cmd {
         Cmd::Checkpoint => {
             c.checkpoint()?;
             None
         }
-        Cmd::CkptBlock { lo, hi } => {
-            let lo = match lo { Some(lo) => *lo, None => c.block()? };
-            let rpc = c.rpc_at(c.cli.block.unwrap_or(lo))?;
-            ckpt::run(&rpc, &c.accounts(), lo, hi.unwrap_or(lo)).await?;
+        Cmd::CkptBlock => {
+            let rpc = c.rpc()?;
+            ckpt::run(&rpc, &c.accounts()).await?;
             Some(rpc)
         }
         Cmd::Validators => {
             let rpc = c.rpc()?;
-            validators::run(&rpc, &out, c.cli.first_state).await?;
+            validators::run(&rpc, &out).await?;
             Some(rpc)
         }
         Cmd::StakedZils => {
@@ -354,7 +345,7 @@ async fn main() -> Result<()> {
             None
         }
         Cmd::Scan { from, to, addr_file, out_jsonl } => {
-            let rpc = c.rpc_at(c.cli.block.unwrap_or(*to))?;
+            let rpc = c.rpc()?;
             scan::run(&rpc, *from, *to, addr_file, out_jsonl, &c.scan_cfg()).await?;
             Some(rpc)
         }
@@ -371,11 +362,6 @@ async fn main() -> Result<()> {
         Cmd::PoolAddrs => {
             let rpc = c.rpc()?;
             pools::pool_addrs(&rpc, &out).await?;
-            Some(rpc)
-        }
-        Cmd::CreationBlocks => {
-            let rpc = c.rpc()?;
-            pools::creation_blocks(&rpc, &out).await?;
             Some(rpc)
         }
         Cmd::Pools { logs } => {
