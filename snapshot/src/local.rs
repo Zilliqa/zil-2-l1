@@ -105,6 +105,7 @@ impl Local {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
         ensure!(n == last - first + 1, "the database's canonical blocks {first}..={last} have gaps");
+        ensure!(first <= crate::FIRST_STATE, "the database's canonical blocks start at {first}, after block {}", crate::FIRST_STATE);
         println!("database blocks {first}..={last}; checkpoint block {block} 0x{}", hex(&hash));
         let env = BlockEnv {
             number: U256::from(block),
@@ -306,5 +307,91 @@ impl DatabaseRef for Local {
 
     fn block_hash_ref(&self, n: u64) -> Result<B256, Infallible> {
         Ok(self.block_hash(n).ok().flatten().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(b: &[u8]) -> Vec<u8> {
+        [&(b.len() as u64).to_le_bytes()[..], b].concat()
+    }
+
+    fn evm(a: u8, topics: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut v = [0u32.to_le_bytes().to_vec(), bytes(&[a; 20]), (topics.len() as u64).to_le_bytes().to_vec()].concat();
+        for t in topics {
+            v.extend(bytes(&[*t; 32]));
+        }
+        [v, bytes(data)].concat()
+    }
+
+    fn scilla(a: u8) -> Vec<u8> {
+        [1u32.to_le_bytes().to_vec(), bytes(&[a; 20]), bytes(b"Event"), 1u64.to_le_bytes().to_vec(), bytes(b"v"), bytes(b"Uint128"), bytes(b"1")]
+            .concat()
+    }
+
+    fn blob(logs: &[Vec<u8>]) -> Vec<u8> {
+        [(logs.len() as u64).to_le_bytes().to_vec(), logs.concat()].concat()
+    }
+
+    #[test]
+    fn decodes_evm_and_scilla_logs() {
+        let logs = decode_logs(&blob(&[evm(1, &[7, 8], b"data"), scilla(2), evm(3, &[], b"")])).unwrap();
+        assert_eq!(logs.len(), 3);
+        assert_eq!(logs[0], Some((Address::repeat_byte(1), vec![B256::repeat_byte(7), B256::repeat_byte(8)], b"data".to_vec())));
+        assert_eq!(logs[1], None);
+        assert_eq!(logs[2], Some((Address::repeat_byte(3), vec![], vec![])));
+        assert!(decode_logs(&[blob(&[scilla(2)]), vec![0]].concat()).is_err());
+        assert!(decode_logs(&blob(&[[2u32.to_le_bytes().to_vec(), bytes(&[0; 20])].concat()])).is_err());
+    }
+
+    #[test]
+    fn log_index_counts_every_log_of_the_block() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE blocks (block_hash BLOB, height INTEGER, is_canonical BOOLEAN);
+             CREATE TABLE receipts (tx_hash BLOB, block_hash BLOB, tx_index INTEGER, logs BLOB);",
+        )
+        .unwrap();
+        for (hash, height, canonical) in [(1u8, 1u64, true), (2, 2, true), (9, 1, false)] {
+            db.execute("INSERT INTO blocks VALUES (?1, ?2, ?3)", rusqlite::params![vec![hash; 32], height, canonical]).unwrap();
+        }
+        for (tx, block, index, logs) in [
+            (11u8, 1u8, 1u64, blob(&[evm(0xb, &[1], b""), evm(0xa, &[2], b"")])),
+            (10, 1, 0, blob(&[scilla(0xa), evm(0xa, &[3], b"")])),
+            (20, 2, 0, blob(&[evm(0xa, &[4], b"")])),
+            (90, 9, 0, blob(&[evm(0xa, &[5], b"")])),
+        ] {
+            db.execute("INSERT INTO receipts VALUES (?1, ?2, ?3, ?4)", rusqlite::params![vec![tx; 32], vec![block; 32], index, logs])
+                .unwrap();
+        }
+        let local = Local {
+            block: 2,
+            env: BlockEnv::default(),
+            db: Mutex::new(db),
+            first: 1,
+            last: 2,
+            accounts: HashMap::new(),
+            codes: vec![],
+            storage: HashMap::new(),
+        };
+        let a = Address::repeat_byte(0xa).to_string();
+        let logs = local.logs(&json!({"fromBlock": "0x1", "toBlock": "0x2", "address": [a]})).unwrap();
+        let got: Vec<(&str, &str, &str, &str)> = logs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                let s = |k: &str| l[k].as_str().unwrap();
+                (s("blockNumber"), s("transactionIndex"), s("logIndex"), l["topics"][0].as_str().unwrap())
+            })
+            .collect();
+        let t = |b: u8| B256::repeat_byte(b).to_string();
+        assert_eq!(
+            got,
+            [("0x1", "0x0", "0x1", t(3).as_str()), ("0x1", "0x1", "0x3", t(2).as_str()), ("0x2", "0x0", "0x0", t(4).as_str())]
+        );
+        assert!(local.logs(&json!({"fromBlock": "0x0", "toBlock": "0x2", "address": a})).is_err());
     }
 }

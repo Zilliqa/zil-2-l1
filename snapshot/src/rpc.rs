@@ -75,8 +75,8 @@ impl Rpc {
     }
 
     /// Answers from a checkpoint and a zq2 database instead of an endpoint.
-    pub fn local(local: std::sync::Arc<crate::local::Local>, block: u64, concurrency: usize) -> Result<Self> {
-        Ok(Self { local: Some(local), ..Self::new("local", block, concurrency)? })
+    pub fn local(local: std::sync::Arc<crate::local::Local>, block: u64) -> Result<Self> {
+        Ok(Self { local: Some(local), ..Self::new("local", block, 1)? })
     }
 
     pub fn snap_hex(&self) -> String {

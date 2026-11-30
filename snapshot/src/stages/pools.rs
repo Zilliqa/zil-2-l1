@@ -8,15 +8,12 @@
 //!   both: getClaimable(), getPendingClaims(); non-liquid: getDelegatedAmount(), rewards();
 //!   liquid: LST.balanceOf(d) * getPrice() / 1e18.
 //! Unpaid commission = (getRewards() - getTaxedRewards()) * numerator / denominator -> getCommissionReceiver().
-//! Frozen callers (nonce = u64::MAX: eth_call fails with "nonce overflow") get their withdrawal queue read
-//! directly from storage.
 //! Out: pool_and_lst_addrs.txt, pool_positions.tsv, pool_summary.json
 use crate::abi::{addr_arg, as_addr, as_seq, as_uint, calldata, dec, topic};
 use crate::logs::{self, topic_addr};
 use crate::fmtjson::{J, commas_f, to_f64};
 use crate::rpc::{Res, Rpc, RpcError, hex_int, ok};
 use alloy::dyn_abi::DynSolValue;
-use alloy::primitives::{U256, keccak256};
 use anyhow::{Result, anyhow, bail};
 use futures::{StreamExt, stream};
 use num_bigint::BigInt;
@@ -61,48 +58,6 @@ pub async fn pool_addrs(rpc: &Rpc, out: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-// ------------------------------------------------------------------ withdrawal queues read from storage
-
-/// BaseDelegationStorage namespace (delegated_staking v1.1.1); field 3 = mapping(address => Fifo),
-/// Fifo {first, last, mapping(uint256 => Item{blockNumber, amount})}. Item ready iff blockNumber <= the snapshot block.
-const BASE: &str = "c8ff0e571ef581b660c1651f85bbac921a40f9489bd04631c07fa723c13c6000";
-
-fn slot_hex(x: &U256) -> String {
-    format!("{x:#x}")
-}
-
-pub async fn queue_claims(rpc: &Rpc, pool: &str, who: &str) -> Result<(BigInt, BigInt)> {
-    let base = U256::from_str_radix(BASE, 16)?;
-    let mut enc = DynSolValue::Tuple(vec![addr_arg(who)?, DynSolValue::Uint(base + U256::from(3), 256)]).abi_encode_params();
-    let fifo = U256::from_be_bytes(keccak256(&enc).0);
-    let sh = rpc.snap_hex();
-    let get = |s: U256| ("eth_getStorageAt".to_string(), json!([pool, slot_hex(&s), sh]));
-    let r = rpc.batch(&[get(fifo), get(fifo + U256::from(1))], 50).await?;
-    let first = hex_int(ok(&r[0])?)?;
-    let last = hex_int(ok(&r[1])?)?;
-    let (first, last) = (u64::try_from(&first)?, u64::try_from(&last)?);
-    let mut reqs = vec![];
-    for i in first..last {
-        enc = DynSolValue::Tuple(vec![DynSolValue::Uint(U256::from(i), 256), DynSolValue::Uint(fifo + U256::from(2), 256)])
-            .abi_encode_params();
-        let it = U256::from_be_bytes(keccak256(&enc).0);
-        reqs.push(get(it));
-        reqs.push(get(it + U256::from(1)));
-    }
-    let r = if reqs.is_empty() { vec![] } else { rpc.batch(&reqs, 50).await? };
-    let snap = BigInt::from(rpc.block);
-    let (mut claimable, mut pending) = (BigInt::from(0), BigInt::from(0));
-    for j in (0..r.len()).step_by(2) {
-        let (b, a) = (hex_int(ok(&r[j])?)?, hex_int(ok(&r[j + 1])?)?);
-        if b <= snap {
-            claimable += a;
-        } else {
-            pending += a;
-        }
-    }
-    Ok((claimable, pending))
 }
 
 // ------------------------------------------------------------------ 05
@@ -154,8 +109,6 @@ struct Row {
 struct PoolOut {
     summary: J,
     rows: Vec<Row>,
-    problems: Vec<String>,
-    frozen: Vec<(String, String)>,
     line: String,
 }
 
@@ -184,8 +137,6 @@ async fn one_pool(rpc: &Rpc, pool: &str, logs: &LogIdx) -> Result<PoolOut> {
     let (staked, unstaked, claimed, rewardpaid) =
         (t("Staked(address,uint256,bytes)"), t("Unstaked(address,uint256,bytes)"), t("Claimed(address,uint256,bytes)"), t("RewardPaid(address,uint256)"));
     let (newset, replaced, transfer) = (t("NewAddressSet(address,address)"), t("OldAddressReplaced(address,address)"), t("Transfer(address,address,uint256)"));
-    let mut problems = vec![];
-    let mut frozen = vec![];
     let mut s = J::obj();
     let balance = hex_int(ok(&rpc.call("eth_getBalance", json!([pool, rpc.snap_hex()])).await)?)?;
     s.push("balance", bi(&balance));
@@ -306,33 +257,18 @@ async fn one_pool(rpc: &Rpc, pool: &str, logs: &LogIdx) -> Result<PoolOut> {
     let e18 = BigInt::from(10u64.pow(18));
     for (i, d) in cand.iter().enumerate() {
         let r = &res[i * k..(i + 1) * k];
-        let errs: Vec<&RpcError> = r.iter().filter_map(|x| x.as_ref().err()).collect();
-        let mut storage = None;
-        if let Some(e0) = errs.first() {
-            if liquid && errs.iter().all(|e| e.to_string().contains("nonce overflow")) && r[2].is_ok() {
-                let sc = queue_claims(rpc, pool, d).await?;
-                problems.push(format!("{pool} {d}: {e0} -> withdrawal queue read from storage ({}, {})", sc.0, sc.1));
-                frozen.push((pool.to_string(), d.clone()));
-                storage = Some(sc);
-            } else {
-                if !liquid && r[3].is_err() && r[2].is_ok() {
-                    let steps = one(rpc, pool, "getAdditionalSteps()", &["uint64"], Some(d)).await?;
-                    bail!("{pool} {d}: {e0}; getAdditionalSteps={}", steps_repr(&steps)?);
-                }
-                bail!("{pool} {d}: {e0}; position could not be read");
+        if let Some(e0) = r.iter().find_map(|x| x.as_ref().err()) {
+            if !liquid && r[3].is_err() && r[2].is_ok() {
+                let steps = one(rpc, pool, "getAdditionalSteps()", &["uint64"], Some(d)).await?;
+                bail!("{pool} {d}: {e0}; getAdditionalSteps={}", steps_repr(&steps)?);
             }
+            bail!("{pool} {d}: {e0}; position could not be read");
         }
-        let (claimable, pending) = match storage {
-            Some(sc) => sc,
-            None => {
-                let cl = as_uint(&dec(&["uint256"], ok(&r[0])?)?[0])?;
-                let mut p = z.clone();
-                for x in as_seq(&dec(&["uint256[2][]"], ok(&r[1])?)?[0])? {
-                    p += as_uint(&as_seq(x)?[1])?;
-                }
-                (cl, p)
-            }
-        };
+        let claimable = as_uint(&dec(&["uint256"], ok(&r[0])?)?[0])?;
+        let mut pending = z.clone();
+        for x in as_seq(&dec(&["uint256[2][]"], ok(&r[1])?)?[0])? {
+            pending += as_uint(&as_seq(x)?[1])?;
+        }
         let (stake, rew, lstv);
         if liquid {
             let bal = as_uint(&dec(&["uint256"], ok(&r[2])?)?[0])?;
@@ -406,7 +342,7 @@ async fn one_pool(rpc: &Rpc, pool: &str, logs: &LogIdx) -> Result<PoolOut> {
         zf(&(&t_claim + &t_pend)),
         zf(&unpaid)
     );
-    Ok(PoolOut { summary: s.build(), rows, problems, frozen, line })
+    Ok(PoolOut { summary: s.build(), rows, line })
 }
 
 pub async fn run(rpc: &Rpc, out: &Path, log_files: &[PathBuf]) -> Result<()> {
@@ -428,15 +364,12 @@ pub async fn run(rpc: &Rpc, out: &Path, log_files: &[PathBuf]) -> Result<()> {
     let outs: Vec<Result<PoolOut>> =
         stream::iter(pools.iter().map(|p| one_pool(rpc, p, idx))).buffered(rpc.concurrency).collect().await;
     let mut summary = J::obj();
-    let (mut problems, mut frozen) = (vec![], vec![]);
     let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("pool_positions.tsv"))?);
     writeln!(f, "address\tpool\tstake\tunbonding\trewards\tcommission\tlst_value\tclaimable\tpending")?;
     for (p, o) in pools.iter().zip(outs) {
         let o = o?;
         println!("{}", o.line);
         summary.push(p, o.summary);
-        problems.extend(o.problems);
-        frozen.extend(o.frozen);
         for r in o.rows {
             writeln!(
                 f,
@@ -446,14 +379,11 @@ pub async fn run(rpc: &Rpc, out: &Path, log_files: &[PathBuf]) -> Result<()> {
         }
     }
     f.flush()?;
-    let n_problems = problems.len();
     let js = J::obj()
         .kv("pools", summary.build())
-        .kv("problems", J::Arr(problems.into_iter().map(J::Str).collect()))
-        .kv("frozen_callers", J::Arr(frozen.into_iter().map(|(a, b)| J::Arr(vec![J::Str(a), J::Str(b)])).collect()))
         .kv("rpc", rpc.stats_json())
         .build();
     std::fs::write(out.join("pool_summary.json"), js.dump_indent())?;
-    println!("{n_problems} problems; rpc {}", rpc.stats_str());
+    println!("rpc {}", rpc.stats_str());
     Ok(())
 }

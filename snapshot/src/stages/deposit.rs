@@ -1,7 +1,7 @@
 //! Deposit contract at the snapshot: every BLS key ever staked, its future-committee
 //! stake and withdrawal queue; split into pool-controlled keys (beneficiaries computed by `pools`) and direct
 //! keys (beneficiary = control address); explain balance - getTotalStake().
-//! Keys = keys sampled by `validators` ∪ StakerAdded keys from deposit logs (optional log files).
+//! Keys = the committee at the snapshot block (`validators`) ∪ StakerAdded keys from deposit logs.
 //! Out: direct_stake.tsv, pools.txt, deposit_summary.json
 use crate::abi::{as_addr, as_bytes, as_seq, as_uint, calldata, dec, hex, topic, unhex};
 use crate::logs;
@@ -35,8 +35,8 @@ pub async fn run(rpc: &Rpc, out: &Path, log_files: &[PathBuf]) -> Result<()> {
     let snap = BigInt::from(rpc.block);
     let added = topic("StakerAdded(bytes,uint256,uint256)");
     let vk: serde_json::Map<String, Value> = serde_json::from_str(&std::fs::read_to_string(out.join("validator_keys.json"))?)?;
-    let sampled: BTreeSet<String> = vk.keys().cloned().collect();
-    let n_sampled = sampled.len();
+    let committee: BTreeSet<String> = vk.keys().cloned().collect();
+    let n_committee = committee.len();
     let mut from_logs = BTreeSet::new();
     for f in log_files {
         let mut err = None;
@@ -54,7 +54,7 @@ pub async fn run(rpc: &Rpc, out: &Path, log_files: &[PathBuf]) -> Result<()> {
             return Err(e);
         }
     }
-    let keys: Vec<String> = sampled.union(&from_logs).cloned().collect(); // sorted
+    let keys: Vec<String> = committee.union(&from_logs).cloned().collect(); // sorted
     let mut reqs = vec![];
     for k in &keys {
         let kb = DynSolValue::Bytes(unhex(k)?);
@@ -135,7 +135,7 @@ pub async fn run(rpc: &Rpc, out: &Path, log_files: &[PathBuf]) -> Result<()> {
     let gap = &bal - &sum_future - &sum_w;
     ensure!(sum_future == future, "discovered future stake {sum_future} differs from getFutureTotalStake {future}");
     ensure!(gap == zero, "deposit has {gap} wei of unexplained balance");
-    let only_in_logs = from_logs.difference(&sampled).count();
+    let only_in_logs = from_logs.difference(&committee).count();
     let mut npc = J::obj();
     for a in ctl.iter().filter(|a| !is_pool[*a]) {
         npc.push(a, J::obj().kv("has_code", J::Bool(has_code[a])).build());
@@ -155,7 +155,7 @@ pub async fn run(rpc: &Rpc, out: &Path, log_files: &[PathBuf]) -> Result<()> {
         );
     }
     let s = J::obj()
-        .kv("keys_sampled", J::int(n_sampled as u64))
+        .kv("keys_committee", J::int(n_committee as u64))
         .kv("keys_from_StakerAdded", J::int(from_logs.len() as u64))
         .kv("keys_total", J::int(keys.len() as u64))
         .kv("keys_only_in_logs", J::int(only_in_logs as u64))
@@ -175,7 +175,7 @@ pub async fn run(rpc: &Rpc, out: &Path, log_files: &[PathBuf]) -> Result<()> {
         .build();
     std::fs::write(out.join("deposit_summary.json"), s.dump_indent())?;
     let z = |x: &BigInt| format!("{:>16}", commas(x.div_floor(&BigInt::from(10u64.pow(18)))));
-    println!("keys: sampled {n_sampled}, StakerAdded {}, union {}; pools {}", from_logs.len(), keys.len(), pools.len());
+    println!("keys: committee {n_committee}, StakerAdded {}, union {}; pools {}", from_logs.len(), keys.len(), pools.len());
     println!("balance                {}\ngetTotalStake          {}\ngetFutureTotalStake    {}", z(&bal), z(&total), z(&future));
     println!("sum futureStake(keys)  {}\nsum withdrawals        {} (ready {})", z(&sum_future), z(&sum_w), z(&sum_w_ready));
     println!("unexplained            {gap} wei");

@@ -10,10 +10,12 @@ curl -fLO https://raw.githubusercontent.com/Zilliqa/zq2/98a74f8642da502fec1e2088
 DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAKED_ZILS_FILE=staked_zils_001.bin ./compile.sh   # -> out/snapshot.csv; prints its SHA-256 and the checkpoint's
 ```
 
-It needs Rust (`cargo`), and no network: the state comes from the checkpoint and the blocks and logs from a zq2
-node's SQLite database. The checkpoint, and so the snapshot block, is an input: the final list is
-compiled from the checkpoint of Zilliqa 2's last block, and any earlier checkpoint compiles a list of that block's
-state. Results stay in `out/`, so later runs of the same checkpoint reuse them; `FORCE=1 ./compile.sh` compiles again.
+It needs Rust (`cargo`; the first build downloads crates) and, once the inputs are downloaded, no network: the state
+comes from the checkpoint and the blocks and logs from a zq2 node's SQLite database. The checkpoint, and so the
+snapshot block, is an input: the final list is compiled from the checkpoint of Zilliqa 2's last block, and any earlier
+checkpoint compiles a list of that block's state. Results stay in `out/`, so later runs of the same checkpoint reuse
+them; `FORCE=1 ./compile.sh` compiles again and scans the logs again, unless `REUSE_LOGS=1`, which uses the log files
+already in `out/`.
 
 ## Inputs
 
@@ -22,10 +24,13 @@ state. Results stay in `out/`, so later runs of the same checkpoint reuse them; 
 | Account balances at the snapshot block | a Zilliqa 2 checkpoint file (`CHECKPOINT_FILE` or `--checkpoint-file`; mainnet's are published as `https://storage.googleapis.com/zq2-mainnet-checkpoint/previous/<N>.ckpt`, ~550 MB) | its SHA-256, printed and recorded in `out/CHECKPOINT`, to publish with the list |
 | Zilliqa 1 staking payout of the `invalidate_zq1_staking_contract` hard fork | `staked_zils_001.bin` (`STAKED_ZILS_FILE` or `--staked-zils-file`) from the zq2 repository: `https://raw.githubusercontent.com/Zilliqa/zq2/98a74f8642da502fec1e2088c8edb55f0c7be37b/blocked_recipients/staked_zils_001.bin` | SHA-256 `f7431f69e9488602af1c9be35bfe404aacc9590354058dae90a3679589322d18`, as documented in zq2's `blocked_recipients/README.md`; the tool refuses another file |
 | Contract state at the snapshot block (deposit contract, delegation pools, liquid staking tokens, Zilliqa 2 escrow) | the checkpoint: contract calls are executed with revm over its state | as the checkpoint |
-| Blocks and event logs of the Zilliqa 2 escrow, the deposit contract and the delegation pools and liquid staking tokens | a zq2 node's SQLite database (`DB` or `--db`, opened read-only), its canonical blocks and receipts | its canonical blocks must be contiguous and include the snapshot block |
+| Blocks and event logs of the Zilliqa 2 escrow, the deposit contract and the delegation pools and liquid staking tokens | a zq2 mainnet node's SQLite database (`DB` or `--db`, opened read-only; ~27 GB), its canonical blocks and receipts, from block 4,770,088, mainnet's first | its canonical blocks must be contiguous from 4,770,088 (or earlier) through the snapshot block, and its snapshot block's hash must be the checkpoint's |
 
 A checkpoint `<N>.ckpt` holds the state of block N − 3,600, the snapshot block (`SNAPSHOT_BLOCK` or `--block`); the
 tool refuses a checkpoint whose block is not the snapshot block or whose hash differs from the database's block.
+That check binds the checkpoint's block (`epoch_parent.bincode`), not its state (`state.bincode`): the checkpoint's
+SHA-256, published with the list, is what identifies the state. The database's earlier blocks and logs are not
+authenticated either; a missing position would fail the escrow's, the deposit contract's or the pools' balance checks.
 
 **Event logs.** The logs are only used to find the addresses that hold positions; every amount is read from contract
 state at the snapshot block. They are read from the database's receipts (escrow: from block 36,383,378, the escrow's
@@ -49,7 +54,7 @@ target/release/zil-snapshot --out out --db db.sqlite3 --checkpoint-file 04017600
 | Stage | Computes | Output |
 |---|---|---|
 | `checkpoint` | records the checkpoint file with its SHA-256 and decodes every account of its state (`state.bincode`: key = `keccak256(address)`, nonce, balance, kind: EOA, EVM contract or Scilla contract) | `accounts.tsv`, `CHECKPOINT` |
-| `ckpt-block` | the block whose state matches the checkpoint (probe accounts: deposit contract, escrow, zero address, four pools) | |
+| `ckpt-block` | checks that `accounts.tsv` is the checkpoint's state: the balances of probe accounts (deposit contract, escrow, zero address, four pools) at the snapshot block | |
 | `validators` | the validator keys of the deposit contract's committee at the snapshot block | `validator_keys.json` |
 | `staked-zils` | the entries of `staked_zils_001.bin` (after checking its SHA-256): source, destination, amount, payout block (the fork pays 100 entries per block from block 39,257,675) | `staked_zils.tsv` |
 | `escrow` | the Zilliqa 2 escrow's balance (`balanceOf`) of every address ever credited: `Deposited` senders, `Released` legacy addresses and the staking payout's sources whose destination is the escrow (the fork credited them without an event) | `escrow_balances.tsv` |

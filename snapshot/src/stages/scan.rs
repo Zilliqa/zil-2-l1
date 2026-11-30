@@ -1,17 +1,15 @@
 //! Log scanner: all logs emitted by a set of addresses over a block range.
-//! eth_getLogs over `window`-block windows, in batches of `windows_per_req` windows, `workers` batches in flight.
+//! eth_getLogs over `window`-block windows, in batches of `windows_per_req` windows.
 //! Resumable:
 use crate::fmtjson::dumps_value;
 use crate::rpc::{Rpc, ok};
 use alloy::primitives::Address;
 use alloy::rpc::types::Filter;
 use anyhow::{Context, Result, ensure};
-use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::Ordering::Relaxed;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub fn read_addr_file(p: &Path) -> Result<Vec<String>> {
     Ok(std::fs::read_to_string(p)?
@@ -24,7 +22,6 @@ pub fn read_addr_file(p: &Path) -> Result<Vec<String>> {
 pub struct ScanCfg {
     pub window: u64,
     pub windows_per_req: u64,
-    pub workers: usize,
 }
 
 async fn fetch_span(rpc: &Rpc, addrs: &[Address], s: u64, e: u64, win: u64) -> Result<Vec<serde_json::Value>> {
@@ -35,35 +32,10 @@ async fn fetch_span(rpc: &Rpc, addrs: &[Address], s: u64, e: u64, win: u64) -> R
             ("eth_getLogs".to_string(), serde_json::json!([f]))
         })
         .collect();
-    let mut res: Vec<Option<serde_json::Value>> = vec![None; reqs.len()];
-    let mut pend: Vec<usize> = (0..reqs.len()).collect();
-    let mut d = 2.0f64;
-    while !pend.is_empty() {
-        let sub: Vec<_> = pend.iter().map(|&i| reqs[i].clone()).collect();
-        let got = rpc.batch_with(&sub, sub.len(), 1).await?;
-        let mut nxt = vec![];
-        for (i, r) in pend.iter().zip(got) {
-            match r {
-                Ok(v) => res[*i] = Some(v),
-                Err(err) => {
-                    if d >= 32.0 {
-                        eprintln!("  getLogs {s}: {err}");
-                    }
-                    nxt.push(*i)
-                }
-            }
-        }
-        if !nxt.is_empty() {
-            rpc.stats.retries.fetch_add(1, Relaxed);
-            tokio::time::sleep(Duration::from_secs_f64(d)).await;
-            d = (d * 2.0).min(60.0);
-        }
-        pend = nxt;
-    }
     let mut logs = vec![];
-    for r in res {
-        match r.unwrap() {
-            serde_json::Value::Array(a) => logs.extend(a),
+    for r in rpc.batch(&reqs, reqs.len()).await? {
+        match ok(&r).with_context(|| format!("eth_getLogs {s}..={e}"))? {
+            serde_json::Value::Array(a) => logs.extend(a.iter().cloned()),
             o => anyhow::bail!("unexpected eth_getLogs result {o}"),
         }
     }
@@ -169,13 +141,8 @@ pub async fn run(rpc: &Rpc, lo: u64, hi: u64, addr_file: &Path, out_path: &Path,
     save_cache(out_path, &cache)?;
     let t0 = Instant::now();
     let (mut cnt, mut nlogs) = (0usize, 0usize);
-    let addrs = &addrs;
-    let mut st = stream::iter(todo.into_iter().map(|(s, e)| async move {
-        fetch_span(rpc, addrs, s, e, cfg.window).await.map(|l| (s, e, l))
-    }))
-    .buffer_unordered(cfg.workers.max(1));
-    while let Some(r) = st.next().await {
-        let (s, e, logs) = r?;
+    for (s, e) in todo {
+        let logs = fetch_span(rpc, &addrs, s, e, cfg.window).await?;
         let mut buf = String::new();
         for l in &logs {
             buf.push_str(&dumps_value(l));
