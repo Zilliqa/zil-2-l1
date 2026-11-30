@@ -14,8 +14,7 @@
 #      pauses the claims at once, and unpausing waits for the timelock's delay
 #   6. the relayer (its default 1000 ZIL minimum) against the same chain: claims wait while the base fee is above
 #      the gas ceiling, then while the escrow is paused, and go out together once it is unpaused (one Multicall3
-#      batch where the chain has it); a second claim of the same account is refused while the first is pending, and
-#      so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
+#      batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
 #      request of an account within 24 h
 #   7. the two-step ownership transfer: the timelock names a new owner, who must accept
 #   8. a gas report
@@ -259,7 +258,7 @@ gov schedule unpause
 gov execute unpause 2>/dev/null && fail "unpaused before the delay"
 warp 3600   # executable now; executed in 6, while the relayer's claims wait
 
-step "6. relayer: pause and gas ceiling, local Merkle check, one pending claim and one request a day per account"
+step "6. relayer: pause and gas ceiling, local Merkle check, one request a day per account"
 (cd "$ROOT/relayer" && cargo build --locked -q)
 # rust-rapidsnark links librapidsnark.so dynamically; the build leaves it under target/
 RAPIDSNARK=$(find "$ROOT/relayer/target/debug/build" -name librapidsnark.so | head -1)
@@ -282,7 +281,7 @@ submit() {   # <account> <calldata> -> the relayer's JSON-RPC answer
 SOON=$(( $(cast block --rpc-url "$RPC" -f timestamp latest) + 3600 ))
 RELAYED_CLAIM=$(claim712 $RELAYED_KEY $A_RELAYED $SOON)
 R=$(submit "$RELAYED" "$RELAYED_CLAIM"); echo "$R" | jq -e .result >/dev/null || fail "the relayer refused a valid claim: $R"
-submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32003' >/dev/null || fail "a second pending claim was accepted"
+submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"
 R=$(submit "$RELAYED2" "$(claim712 $RELAYED2_KEY $A_RELAYED2 $SOON)"); echo "$R" | jq -e .result >/dev/null || fail "second claim refused: $R"
 submit "$SMALL" "$(claim712 $SMALL_KEY $A_SMALL $SOON)" | jq -e '.error.message | test("below the relayer.s minimum")' >/dev/null \
   || fail "an entitlement below the minimum was accepted"
@@ -310,8 +309,7 @@ for _ in $(seq 30); do [ "$(balance "$RELAYED2")" = $A_RELAYED2 ] && break; slee
 BATCHES=$(relayer_log | grep -c "claim batch mined")
 echo "both paid once unpaused, in $BATCHES transaction(s)"
 [ "$(cast code --rpc-url "$RPC" $MULTICALL3)" = 0x ] || [ "$BATCHES" = 1 ] || fail "the queued claims were not batched"
-# once paid and released, a second request of the account within 24 h is refused before any RPC call
-for _ in $(seq 10); do submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null && break; sleep 1; done
+# once paid, a second request of the account within 24 h is still refused before any RPC call
 submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"
 GAS+=("relayer: last transaction ($([ "$BATCHES" = 1 ] && echo "2 claims batched" || echo "1 claim"))|$(relayer_log | grep -o 'gas_used=[0-9]*' | tail -1 | cut -d= -f2)")
 

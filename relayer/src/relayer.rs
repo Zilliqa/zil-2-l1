@@ -3,7 +3,6 @@ use std::{fmt::Display, sync::Arc, time::Duration};
 mod claim_format;
 mod eip712;
 mod groth16;
-mod pending;
 mod worker;
 
 use alloy::{
@@ -34,10 +33,9 @@ use tracing::{error, info, warn};
 
 use crate::{
     claim_format::{ClaimFormat, Leaf, Rules},
-    pending::{PendingClaims, PendingGuard},
 };
 
-/// Maximum queued claims, one per account at most (`PendingClaims`). Claims wait in the queue while the escrow is
+/// Maximum queued claims (one request per account a day, `RATE_LIMIT_WINDOW`). Claims wait in the queue while the escrow is
 /// paused or gas is above the ceiling; the bound keeps a flood of requests from growing the relayer's memory without
 /// limit. Once the queue is full, requests are refused (-32000) until it drains, before they use the account's 24 h
 /// allowance.
@@ -62,7 +60,6 @@ const RPC_INTERNAL_ERROR: i32 = -32603;
 const RPC_QUEUE_CLOSED: i32 = -32000;
 /// Rate limited: one request per account per 24 hours.
 const RPC_RATE_LIMITED: i32 = -32002;
-const RPC_CLAIM_PENDING: i32 = -32003;
 
 #[derive(Debug, Parser)]
 #[command(about = "Relays authorized claims to L1Escrow")]
@@ -138,20 +135,12 @@ struct ValidatedClaim {
     leaf: Leaf,
 }
 
-/// A claim in the queue; it holds its claimant's key while the worker handles it.
-struct QueuedClaim {
-    claim: ValidatedClaim,
-    /// Released when the claim is dropped.
-    _guard: PendingGuard,
-}
-
 #[derive(Clone)]
 struct Relayer {
-    pending: PendingClaims,
     limiter: Arc<FixedRateLimiter<B256>>,
     upstream: DynProvider,
     rules: Rules,
-    queue: Sender<QueuedClaim>,
+    queue: Sender<ValidatedClaim>,
 }
 
 impl Relayer {
@@ -198,14 +187,8 @@ impl Relayer {
         Ok(())
     }
 
-    /// Reserves the claimant: one pending claim per key.
-    fn acquire_pending(&self, claimant: B256) -> anyhow::Result<PendingGuard> {
-        PendingGuard::new(&self.pending, claimant)
-            .context("a claim of this account is already pending")
-    }
-
     /// Reserves a place in the queue, without waiting: a full queue refuses the request.
-    fn reserve_queue_slot(&self) -> anyhow::Result<Permit<'_, QueuedClaim>> {
+    fn reserve_queue_slot(&self) -> anyhow::Result<Permit<'_, ValidatedClaim>> {
         self.queue.try_reserve().map_err(|err| match err {
             TrySendError::Full(()) => anyhow::anyhow!("the relayer's queue is full; retry later"),
             TrySendError::Closed(()) => anyhow::anyhow!("claim processing queue is closed"),
@@ -213,17 +196,10 @@ impl Relayer {
     }
 
     /// Enqueues a validated claim into its reserved place and returns its hash.
-    fn enqueue_claim(
-        permit: Permit<'_, QueuedClaim>,
-        claim: ValidatedClaim,
-        guard: PendingGuard,
-    ) -> String {
+    fn enqueue_claim(permit: Permit<'_, ValidatedClaim>, claim: ValidatedClaim) -> String {
         let sender = claim.sender;
         let accepted_hash = claim.accepted_hash;
-        permit.send(QueuedClaim {
-            claim,
-            _guard: guard,
-        });
+        permit.send(claim);
         info!(%sender, %accepted_hash, "accepted claim into relayer queue");
         accepted_hash.to_string()
     }
@@ -289,10 +265,6 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
     let claim = validate_send_transaction(tx, &relayer.rules)
         .map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
 
-    let guard = relayer
-        .acquire_pending(claim.claimant)
-        .map_err(|e| rpc_error(RPC_CLAIM_PENDING, e))?;
-
     // before the rate limit, so a full queue does not use the account's 24 h allowance
     let permit = relayer
         .reserve_queue_slot()
@@ -311,7 +283,7 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
         .check_entitlement(amount)
         .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
 
-    Ok(Relayer::enqueue_claim(permit, claim, guard))
+    Ok(Relayer::enqueue_claim(permit, claim))
 }
 
 type RpcResult = Result<String, ErrorObjectOwned>;
@@ -448,7 +420,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
     );
 
     let relayer = Relayer {
-        pending: PendingClaims::default(),
         limiter,
         upstream,
         rules,

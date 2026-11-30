@@ -3,13 +3,13 @@
 //! `allowFailure`, so a claim that reverts does not sink the others) as a type-2 transaction whose `maxFeePerGas` is
 //! the ceiling. The claims' outcomes are not checked: a claimant whose claim failed retries the next day.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use alloy::{
     consensus::{SignableTransaction, TxEip1559},
     eips::{BlockNumberOrTag, eip2718::Encodable2718},
     network::TxSigner,
-    primitives::{Address, Bytes, TxKind, U256},
+    primitives::{Address, B256, Bytes, TxKind, U256},
     providers::{DynProvider, Provider},
     rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
@@ -20,7 +20,7 @@ use anyhow::Context as _;
 use tokio::{sync::mpsc::Receiver, task::JoinHandle, time::sleep};
 use tracing::{error, info, warn};
 
-use crate::QueuedClaim;
+use crate::ValidatedClaim;
 
 /// Multicall3's address on Ethereum mainnet, Sepolia and most other chains.
 pub const MULTICALL3: Address =
@@ -86,7 +86,7 @@ pub fn batch_call(
 }
 
 pub fn spawn_worker(
-    mut receiver: Receiver<QueuedClaim>,
+    mut receiver: Receiver<ValidatedClaim>,
     upstream: DynProvider,
     chain_id: u64,
     escrow: Address,
@@ -104,14 +104,7 @@ pub fn spawn_worker(
                 error!(error = ?err, "could not read the pause or the base fee; dropping the claim");
                 continue;
             }
-            // the claims that queued up meanwhile, e.g. while the base fee was above the ceiling, join the batch
-            let mut batch = vec![first];
-            while batch.len() < batch_size {
-                match receiver.try_recv() {
-                    Ok(claim) => batch.push(claim),
-                    Err(_) => break,
-                }
-            }
+            let batch = collect_batch(first, &mut receiver, batch_size);
             // simulate after the wait: a claim may have been paid meanwhile, or its signature expired
             let (ready, gas) = simulate(&upstream, escrow, signer.address(), batch).await;
             if ready.is_empty() {
@@ -125,9 +118,30 @@ pub fn spawn_worker(
             {
                 error!(error = ?err, claims = ready.len(), "batch failed or unconfirmed; releasing its claims");
             }
-            // dropping `ready` releases its claimants
         }
     })
+}
+
+/// The batch: `first` and the claims that queued up meanwhile, e.g. while the base fee was above the ceiling, up to
+/// `batch_size` accounts. One claim per account: a later claim of an account replaces its earlier one, which would
+/// pass its own simulation but revert inside the batch once the other is paid.
+fn collect_batch(
+    first: ValidatedClaim,
+    receiver: &mut Receiver<ValidatedClaim>,
+    batch_size: usize,
+) -> Vec<ValidatedClaim> {
+    let mut batch = HashMap::<B256, ValidatedClaim>::from([(first.claimant, first)]);
+    while batch.len() < batch_size {
+        let Ok(claim) = receiver.try_recv() else { break };
+        if let Some(earlier) = batch.insert(claim.claimant, claim) {
+            info!(
+                sender = %earlier.sender,
+                accepted_hash = %earlier.accepted_hash,
+                "a later claim of the account replaces this one in the batch"
+            );
+        }
+    }
+    batch.into_values().collect()
 }
 
 /// Returns once the escrow is not paused and the latest block's base fee is at or below the ceiling, both read in the
@@ -187,23 +201,23 @@ async fn simulate(
     upstream: &DynProvider,
     escrow: Address,
     from: Address,
-    claims: Vec<QueuedClaim>,
-) -> (Vec<QueuedClaim>, u64) {
+    claims: Vec<ValidatedClaim>,
+) -> (Vec<ValidatedClaim>, u64) {
     let (mut ready, mut gas) = (Vec::with_capacity(claims.len()), 0);
-    for queued in claims {
+    for claim in claims {
         let call = TransactionRequest::default()
             .from(from)
             .to(escrow)
-            .input(queued.claim.calldata.clone().into());
+            .input(claim.calldata.clone().into());
         match upstream.estimate_gas(call).await {
             Ok(estimate) => {
                 gas += estimate;
-                ready.push(queued);
+                ready.push(claim);
             }
             Err(err) => {
                 warn!(
-                    sender = %queued.claim.sender,
-                    accepted_hash = %queued.claim.accepted_hash,
+                    sender = %claim.sender,
+                    accepted_hash = %claim.accepted_hash,
                     error = %err,
                     "claim simulation failed; dropping claim"
                 );
@@ -220,9 +234,9 @@ async fn send_batch(
     signer: &PrivateKeySigner,
     config: &BatchConfig,
     gas_limit: u64,
-    claims: &[QueuedClaim],
+    claims: &[ValidatedClaim],
 ) -> anyhow::Result<()> {
-    let calldata: Vec<Bytes> = claims.iter().map(|q| q.claim.calldata.clone()).collect();
+    let calldata: Vec<Bytes> = claims.iter().map(|c| c.calldata.clone()).collect();
     let (to, input) = batch_call(escrow, config.multicall, &calldata);
     let nonce = upstream
         .get_transaction_count(signer.address())
@@ -262,7 +276,7 @@ async fn send_batch(
         })?;
     let accepted: Vec<String> = claims
         .iter()
-        .map(|q| q.claim.accepted_hash.to_string())
+        .map(|c| c.accepted_hash.to_string())
         .collect();
     info!(
         %tx_hash,
@@ -309,4 +323,31 @@ mod tests {
             (a, b)
         );
     }
+
+    fn claim(claimant: u8, calldata: u8) -> ValidatedClaim {
+        ValidatedClaim {
+            sender: Address::repeat_byte(claimant),
+            claimant: B256::repeat_byte(claimant),
+            calldata: Bytes::from(vec![calldata]),
+            accepted_hash: B256::repeat_byte(calldata),
+            leaf: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_later_claim_of_an_account_replaces_the_earlier_in_the_batch() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        for queued in [claim(2, 20), claim(1, 11), claim(3, 30), claim(4, 40)] {
+            sender.try_send(queued).unwrap();
+        }
+        let mut batch = collect_batch(claim(1, 10), &mut receiver, 3);
+        batch.sort_by_key(|c| c.claimant);
+        let calldata: Vec<_> = batch.iter().map(|c| c.calldata[0]).collect();
+        assert_eq!(calldata, [11, 20, 30]);
+        // the claim beyond the batch's size waits for the next batch
+        assert_eq!(receiver.try_recv().unwrap().calldata[0], 40);
+        // without Multicall3 (size 0), a batch is the first claim alone
+        assert_eq!(collect_batch(claim(5, 50), &mut receiver, 0).len(), 1);
+    }
+
 }
