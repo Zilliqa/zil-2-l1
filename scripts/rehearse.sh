@@ -268,7 +268,7 @@ RELAYER_PORT=$((PORT + 1)) CEILING=10000000000   # 10 gwei
 base_fee() { cast rpc --rpc-url "$RPC" anvil_setNextBlockBaseFeePerGas "$1" >/dev/null; cast rpc --rpc-url "$RPC" evm_mine >/dev/null; }
 base_fee 50000000000   # 50 gwei: above the ceiling
 JSONRPC=$RPC PRIVATE_KEY=$RELAYER_KEY ESCROW_ADDRESS=$ESCROW MAX_FEE_PER_GAS=$CEILING \
-  MAX_PRIORITY_FEE_PER_GAS=1000000000 GAS_POLL_SECS=1 LISTEN=127.0.0.1:$RELAYER_PORT FLUTTER_HTDOCS=$WORK \
+  MAX_PRIORITY_FEE_PER_GAS=1000000000 GAS_POLL_SECS=1 LISTEN=127.0.0.1:$RELAYER_PORT \
   RUST_LOG=info "$ROOT/relayer/target/debug/relayer" > "$WORK/relayer.log" 2>&1 & RELAYER_PID=$!
 relayer_log() { sed 's/\x1b\[[0-9;]*m//g' "$WORK/relayer.log"; }   # without the colours
 for _ in $(seq 30); do curl -sf "http://127.0.0.1:$RELAYER_PORT/health" >/dev/null 2>&1 && break; sleep 1; done

@@ -25,7 +25,7 @@ The worker (`worker::spawn_worker`):
 
 ## JSON-RPC API
 
-The server answers `POST /rpc` (JSON-RPC), `GET /health` and serves the claim app from `--flutter-htdocs`. Single method: `zil_sendTransaction`. It accepts an `eth_sendTransaction`-shaped object (`from`, `to`, `data`/`input`). Request bodies are capped at 4 KiB: a claim carries its leaf and Merkle proof (~22 hashes; the limit fits up to ~40).
+The server answers JSON-RPC over HTTP `POST` (on any path; the app uses `/rpc`) and `GET /health`, which is proxied to the `system_health` method and answers `"ok"`. It does not serve the claim app. Single claim method: `zil_sendTransaction`; batch requests are refused. It accepts an `eth_sendTransaction`-shaped object (`from`, `to`, `data`/`input`). Request bodies are capped at 4 KiB: a claim carries its leaf and Merkle proof (~22 hashes; the limit fits up to ~40).
 
 Error codes:
 
@@ -48,7 +48,6 @@ All flags can also be supplied via environment variables.
 | `--escrow-address` | `ESCROW_ADDRESS` | The only escrow contract the relayer will call |
 | `--listen` | `LISTEN` | Local bind address (default `127.0.0.1:8546`) |
 | `--min-entitlement` | `MIN_ENTITLEMENT` | The smallest entitlement in wei the relayer sponsors (default `1000000000000000000000`, 1000 ZIL) |
-| `--flutter-htdocs` | `FLUTTER_HTDOCS` | The claim app's build, served at `/` (required) |
 | `--max-fee-per-gas` | `MAX_FEE_PER_GAS` | the gas ceiling in wei; required |
 | `--max-priority-fee-per-gas` | `MAX_PRIORITY_FEE_PER_GAS` | the tip in wei, capped at the ceiling (default 1 gwei) |
 | `--batch-size` | `BATCH_SIZE` | claims per transaction (default 20) |

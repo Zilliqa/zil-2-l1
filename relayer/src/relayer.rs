@@ -1,6 +1,5 @@
 use std::{
     fmt::Display,
-    path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -20,24 +19,21 @@ use alloy::{
     transports::http::reqwest::Url,
 };
 use anyhow::{Context, bail, ensure};
-use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, State},
-    routing::{get, post},
-};
 use clap::Parser;
-use http::HeaderValue;
+use jsonrpsee::{
+    RpcModule,
+    server::{
+        BatchRequestConfig, Server, ServerConfig, ServerHandle,
+        middleware::http::ProxyGetRequestLayer,
+    },
+    types::{ErrorObjectOwned, Params},
+};
 use pacekeeper::{common::Decision, fixed::FixedRateLimiter};
-use serde::Deserialize;
-use serde_json::{Value, json};
 use tokio::{
-    net::TcpListener,
     sync::mpsc::{self, Permit, Sender, error::TrySendError},
-    task::JoinHandle,
     time::{sleep, timeout},
 };
-use tower::limit::GlobalConcurrencyLimitLayer;
-use tower_http::{cors::CorsLayer, services::ServeDir, set_header::SetResponseHeaderLayer};
+use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
 
 use crate::{
@@ -65,8 +61,8 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The largest request body: a ZK claim with its leaf and Merkle proof (~22 hashes) is ~2.6 KB with its JSON, and
 /// 4 KiB leaves room for proofs of up to ~40 hashes.
-const MAX_RPC_BODY_BYTES: usize = 4_096;
-const MAX_RPC_CONNECTIONS: usize = 1_024;
+const MAX_RPC_BODY_BYTES: u32 = 4_096;
+const MAX_RPC_CONNECTIONS: u32 = 1_024;
 
 // JSON-RPC error codes.
 const RPC_INVALID_PARAMS: i32 = -32602;
@@ -81,7 +77,11 @@ const RPC_CLAIM_PENDING: i32 = -32003;
 struct Args {
     /// The smallest entitlement (wei) the relayer sponsors, 1000 ZIL by default; smaller ones are claimed directly.
     /// The claim's leaf amount is checked first, locally; then what the claimant can claim now, on-chain.
-    #[arg(long, env = "MIN_ENTITLEMENT", default_value = "1000000000000000000000")]
+    #[arg(
+        long,
+        env = "MIN_ENTITLEMENT",
+        default_value = "1000000000000000000000"
+    )]
     min_entitlement: U256,
 
     /// The gas ceiling in wei, the batches' maxFeePerGas; claims wait while the base fee is above it.
@@ -89,7 +89,11 @@ struct Args {
     max_fee_per_gas: u128,
 
     /// The tip in wei, capped at the ceiling.
-    #[arg(long, env = "MAX_PRIORITY_FEE_PER_GAS", default_value_t = 1_000_000_000)]
+    #[arg(
+        long,
+        env = "MAX_PRIORITY_FEE_PER_GAS",
+        default_value_t = 1_000_000_000
+    )]
     max_priority_fee_per_gas: u128,
 
     /// Claims per transaction (through Multicall3).
@@ -119,10 +123,6 @@ struct Args {
     /// Local JSON-RPC listen address.
     #[arg(long, env = "LISTEN", default_value = "127.0.0.1:8546")]
     listen: String,
-
-    /// Path to the claims app.
-    #[arg(long, env = "FLUTTER_HTDOCS")]
-    flutter_htdocs: PathBuf,
 }
 
 sol! {
@@ -223,7 +223,11 @@ impl Relayer {
     }
 
     /// Enqueues a validated claim into its reserved place and returns its hash.
-    fn enqueue_claim(permit: Permit<'_, QueuedClaim>, claim: ValidatedClaim, guard: PendingGuard) -> String {
+    fn enqueue_claim(
+        permit: Permit<'_, QueuedClaim>,
+        claim: ValidatedClaim,
+        guard: PendingGuard,
+    ) -> String {
         let sender = claim.sender;
         let accepted_hash = claim.accepted_hash;
         permit.send(QueuedClaim { claim, guard });
@@ -290,28 +294,12 @@ fn validate_send_transaction(
     })
 }
 
-async fn rpc(State(relayer): State<Arc<Relayer>>, Json(req): Json<RpcRequest>) -> Json<Value> {
-    let result = match req.method.as_str() {
-        "zil_sendTransaction" => send_transaction(&relayer, req.params).await,
-        _ => Err(rpc_error(-32601, "method not found")),
-    };
-
-    Json(match result {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
-        Err((code, message)) => json!({
-            "jsonrpc": "2.0",
-            "id": req.id,
-            "error": { "code": code, "message": message }
-        }),
-    })
-}
-
-async fn send_transaction(relayer: &Relayer, params: Value) -> RpcResult {
+async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResult {
     // params must be a one-element array: [<TransactionRequest>]
-    let (tx,) = serde_json::from_value::<(TransactionRequest,)>(params)
-        .map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
+    let (tx,) = params.parse::<(TransactionRequest,)>()?;
 
-    let claim = validate_send_transaction(tx, &relayer.rules).map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
+    let claim = validate_send_transaction(tx, &relayer.rules)
+        .map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
 
     let mut guard = relayer
         .acquire_pending(claim.claimant)
@@ -338,51 +326,43 @@ async fn send_transaction(relayer: &Relayer, params: Value) -> RpcResult {
         return Err(rpc_error(RPC_INTERNAL_ERROR, e));
     }
 
-    Ok(Value::String(Relayer::enqueue_claim(permit, claim, guard)))
+    Ok(Relayer::enqueue_claim(permit, claim, guard))
 }
 
-type RpcResult = Result<Value, (i32, String)>;
+type RpcResult = Result<String, ErrorObjectOwned>;
 
-fn rpc_error(code: i32, err: impl Display) -> (i32, String) {
-    (code, err.to_string())
+fn rpc_error(code: i32, err: impl Display) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(code, err.to_string(), None::<()>)
 }
 
-#[derive(Deserialize)]
-struct RpcRequest {
-    method: String,
-    #[serde(default)]
-    params: Value,
-    #[serde(default)]
-    id: Value,
-}
+/// Serves JSON-RPC over HTTP (`zil_sendTransaction`, on any path) and `GET /health`, proxied to [`HEALTH_METHOD`].
+async fn start_server(relayer: Relayer, listen: &str) -> anyhow::Result<ServerHandle> {
+    let mut module = RpcModule::new(relayer);
+    module.register_async_method("zil_sendTransaction", |params, relayer, _| async move {
+        send_transaction(&relayer, params).await
+    })?;
+    module.register_method("system_health", |_, _, _| "ok")?;
 
-/// Serves `GET /health`, `POST /rpc` JSON-RPC (`zil_sendTransaction`), and the claim app's files from `htdocs`.
-async fn start_server(
-    relayer: Relayer,
-    listen: &str,
-    htdocs: &PathBuf,
-) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
-    let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route("/rpc", post(rpc))
-        .fallback_service(ServeDir::new(htdocs))
-        .with_state(Arc::new(relayer))
-        .layer(DefaultBodyLimit::max(MAX_RPC_BODY_BYTES))
-        .layer(GlobalConcurrencyLimitLayer::new(MAX_RPC_CONNECTIONS))
-        .layer(SetResponseHeaderLayer::overriding(
-            http::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        ))
-        .layer(CorsLayer::permissive());
+    let config = ServerConfig::builder()
+        .http_only()
+        .max_response_body_size(MAX_RPC_BODY_BYTES)
+        .max_request_body_size(MAX_RPC_BODY_BYTES)
+        .max_connections(MAX_RPC_CONNECTIONS)
+        .max_subscriptions_per_connection(0)
+        .set_batch_request_config(BatchRequestConfig::Disabled)
+        .build();
+    let http_middleware = tower::ServiceBuilder::new()
+        .layer(CorsLayer::permissive())
+        .layer(ProxyGetRequestLayer::new([("/health", "system_health")])?);
 
-    let listener = TcpListener::bind(listen)
+    let server = Server::builder()
+        .set_config(config)
+        .set_http_middleware(http_middleware)
+        .build(listen)
         .await
         .with_context(|| format!("failed to bind server on {listen}"))?;
 
-    Ok(tokio::spawn(async move {
-        axum::serve(listener, app).await?;
-        Ok(())
-    }))
+    Ok(server.start(module))
 }
 
 #[cfg(unix)]
@@ -417,20 +397,40 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let signer = Arc::new(args.private_key.with_chain_id(Some(chain_id)));
     // the root is fixed once set: read once, so checking a claim's leaf needs no RPC call
     let escrow = IL1Escrow::new(args.escrow_address, &upstream);
-    let root = escrow.root().call().await.context("failed to read the escrow's root")?;
-    ensure!(!root.is_zero(), "the escrow has no root yet: start the relayer once claims open");
+    let root = escrow
+        .root()
+        .call()
+        .await
+        .context("failed to read the escrow's root")?;
+    ensure!(
+        !root.is_zero(),
+        "the escrow has no root yet: start the relayer once claims open"
+    );
     let limiter = Arc::new(FixedRateLimiter::<B256>::new(1, RATE_LIMIT_WINDOW)?);
     let rules = Rules {
         root,
         min_entitlement: args.min_entitlement,
         chain_id,
         escrow: args.escrow_address,
-        claim_window: escrow.CLAIM_WINDOW().call().await.context("failed to read the escrow's CLAIM_WINDOW")?,
-        zk_domain: escrow.DOMAIN().call().await.context("failed to read the escrow's DOMAIN")?,
+        claim_window: escrow
+            .CLAIM_WINDOW()
+            .call()
+            .await
+            .context("failed to read the escrow's CLAIM_WINDOW")?,
+        zk_domain: escrow
+            .DOMAIN()
+            .call()
+            .await
+            .context("failed to read the escrow's DOMAIN")?,
     };
 
     let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
-    let has_multicall = upstream.get_code_at(args.multicall).await.context("failed to read Multicall3's code")?.len() > 0;
+    let has_multicall = upstream
+        .get_code_at(args.multicall)
+        .await
+        .context("failed to read Multicall3's code")?
+        .len()
+        > 0;
     if !has_multicall {
         warn!(multicall = %args.multicall, "no Multicall3 on this chain: every claim goes out alone");
     }
@@ -442,7 +442,14 @@ async fn run(args: Args) -> anyhow::Result<()> {
         poll: Duration::from_secs(args.gas_poll_secs),
     };
     info!(?config, "batching");
-    let mut worker = worker::spawn_worker(receiver, upstream.clone(), chain_id, args.escrow_address, signer.clone(), config);
+    let mut worker = worker::spawn_worker(
+        receiver,
+        upstream.clone(),
+        chain_id,
+        args.escrow_address,
+        signer.clone(),
+        config,
+    );
 
     info!(
         chain_id,
@@ -463,7 +470,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         queue,
     };
 
-    let mut handle = start_server(relayer.clone(), &args.listen, &args.flutter_htdocs).await?;
+    let handle = start_server(relayer.clone(), &args.listen).await?;
     info!(listen = %args.listen, "relayer JSON-RPC server listening");
 
     tokio::select! {
@@ -474,17 +481,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 Err(err) => error!(error = %err, "claim worker panicked"),
             }
         }
-        result = &mut handle => {
-            match result {
-                Ok(Ok(())) => warn!("JSON-RPC server exited unexpectedly"),
-                Ok(Err(err)) => error!(error = %err, "JSON-RPC server failed"),
-                Err(err) => error!(error = %err, "JSON-RPC server task panicked"),
-            }
-        }
+        _ = handle.clone().stopped() => warn!("JSON-RPC server exited unexpectedly"),
     }
 
     // Shutdown the server
-    handle.abort();
+    let _ = handle.stop();
+    handle.stopped().await;
     // Drop the remaining queue sender so the worker drains pending claims and exits.
     drop(relayer);
     if timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut worker).await.is_err() {
