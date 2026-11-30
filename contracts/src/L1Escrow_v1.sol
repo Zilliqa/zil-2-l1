@@ -31,8 +31,8 @@ import {Groth16Verifier} from "./verifier.sol";
 /// @dev UUPS proxy (ERC-1967), owned by a TimelockController whose proposer, executor and canceller is a Safe; the Safe
 ///      is also the guardian. The token is an
 ///      immutable of the implementation. Leaves use OpenZeppelin's standard double hash,
-///      keccak256(bytes.concat(keccak256(abi.encode(key, amount)))), and proofs its sorted-pair hashing. DOMAIN and
-///      CLAIM_WINDOW are immutables, part of the implementation's code, not of the proxy's storage.
+///      keccak256(bytes.concat(keccak256(abi.encode(key, amount)))), and proofs its sorted-pair hashing. CLAIM_WINDOW
+///      is an immutable, part of the implementation's code, not of the proxy's storage.
 contract L1Escrow is
     Initializable,
     UUPSUpgradeable,
@@ -48,8 +48,11 @@ contract L1Escrow is
     /// @notice The migrated ZIL.
     IERC20 public immutable TOKEN;
 
-    /// @notice The `domain` public input a ZKP-app proof must carry.
-    uint256 public immutable DOMAIN;
+    /// @notice The `domain` public input a ZKP-app proof must carry: this chain's ID, so a proof made for another chain,
+    ///         such as one already used on Zilliqa 2, is refused here.
+    function DOMAIN() public view returns (uint256) {
+        return block.chainid;
+    }
 
     /// @notice How far in the future an EIP-712 claim's deadline may lie.
     uint64 public immutable CLAIM_WINDOW;
@@ -119,18 +122,15 @@ contract L1Escrow is
     error NotGuardian();
 
     /// @param token The migrated ZIL (ZilToken), whose whole supply is minted to the proxy.
-    /// @param domain The `domain` a ZKP-app proof must carry.
     /// @param claimWindow How far in the future an EIP-712 claim's deadline may lie, in seconds (e.g. 7 days), so a
     ///        signed claim outlives the relayer's queue while gas is above its ceiling.
     /// @custom:oz-upgrades-unsafe-allow constructor state-variable-immutable
     constructor(
         IERC20 token,
-        uint256 domain,
         uint64 claimWindow
     ) {
         require(address(token) != address(0), ZeroAddress());
         TOKEN = token;
-        DOMAIN = domain;
         CLAIM_WINDOW = claimWindow;
         _disableInitializers();
     }
@@ -354,7 +354,7 @@ contract L1Escrow is
         uint256[2] calldata pC,
         uint256[4] calldata pubSignals
     ) private view returns (address account, address recipient) {
-        require(pubSignals[2] == DOMAIN, InvalidDomain(pubSignals[2]));
+        require(pubSignals[2] == DOMAIN(), InvalidDomain(pubSignals[2]));
         account = address(uint160(pubSignals[0]));
         recipient = address(uint160(pubSignals[1]));
         require(

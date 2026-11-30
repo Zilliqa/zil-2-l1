@@ -67,6 +67,9 @@ CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAKED_ZILS_FILE=staked_zils_
 - The relayer links a prebuilt rapidsnark that needs glibc 2.38 or later (Debian trixie, Ubuntu 24.04; not bookworm).
   `cargo run` and `cargo test` find `librapidsnark.so` themselves; a binary started directly needs
   `LD_LIBRARY_PATH` set to its directory under `relayer/target/<profile>/build/rust-rapidsnark-*/out/`.
+- The escrow's ZK domain is the chain ID (`DOMAIN()` returns `block.chainid`), so a ZKP-app proof is only valid on the
+  chain it was made for. The fixture proof carries domain 1: the contract tests run on chain ID 1 and `rehearse.sh`
+  starts anvil with `--chain-id 1`.
 - The relayer reads the escrow's root, `DOMAIN` and `CLAIM_WINDOW` only at startup: restart it after an executed
   upgrade. Its queue, pending accounts and 24 h allowances are in memory.
 - `CLAIM_WINDOW` must be at least the app's 6-day claim lifetime (`EscrowConfig.claimLifetime`); `deploy.sh`

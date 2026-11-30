@@ -6,7 +6,6 @@ class LegacyClaimCalldata {
   });
 
   static const selector = 'cf1c9461';
-  static const expectedChainId = 32769;
   static const _argumentWordCount = 12;
 
   final String sourceAddress;

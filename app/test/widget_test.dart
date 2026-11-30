@@ -258,12 +258,15 @@ void main() {
       _legacyCalldata(chainId: 1, destination: _validLegacyDestination),
     );
     await tester.pumpAndSettle();
-    expect(find.text('The calldata chain-id must be 32769.'), findsOneWidget);
+    expect(
+      find.text('The calldata chain-id must be ${EscrowConfig.chainId} (${EscrowConfig.chainName}).'),
+      findsOneWidget,
+    );
     expect(tester.widget<FilledButton>(continueButton).onPressed, isNull);
 
     await tester.enterText(
       calldataField,
-      _legacyCalldata(chainId: 32769, destination: _connectedWallet),
+      _legacyCalldata(chainId: EscrowConfig.chainId, destination: _connectedWallet),
     );
     await tester.pumpAndSettle();
     expect(

@@ -58,10 +58,10 @@ SMALL=$(cast wallet address --private-key $SMALL_KEY)
 SAFE=$(cast wallet address --private-key $SAFE_KEY)
 SIGNER=$(cast wallet address --private-key $SIGNER_KEY)
 DIRECT=$(cast wallet address --private-key $DIRECT_KEY)
-# the ZKP-app proof of the contract tests: SOURCE's seed phrase holder sends to DESTINATION, domain 32769
-SOURCE=0x4D69CbF7cdA2e4e47513Afe79A19F4dD3949Fa13
+# the ZKP-app proof of the contract tests: SOURCE's seed phrase holder sends to DESTINATION, domain 1 (Ethereum)
+SOURCE=0x6d71564D78b96419c5322B6bc4079d09f1b6cBdD
 DESTINATION=0x38467F10a56226E8147bD5C8977CeFC61A027B07
-ZK_CALLDATA=$(cast sig 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4])')$(grep -o 'hex"[0-9a-f]\{768\}"' "$ROOT/contracts/test/L1Escrow.t.sol" | tr -d '"' | cut -c4-)
+ZK_CALLDATA=$(cast sig 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4])')$(grep -o 'hex"[0-9a-f]\{768\}"' "$ROOT/contracts/test/L1Escrow.t.sol" | head -1 | tr -d '"' | cut -c4-)
 MULTICALL3=0xcA11bde05977b3631167028862bE2a173976CA11
 # wei amounts as strings: they overflow bash's 64-bit arithmetic
 A_SIGNER=1000000000000000000000 A_DIRECT=2000000000000000000000 A_SOURCE=3000000000000000000000
@@ -78,7 +78,8 @@ ZS=$SNAPSHOT/target/release/zil-snapshot
 proof() { "$ZS" proof "$1" "$WORK/list.csv"; }
 
 step "2. anvil${FORK_URL:+ (fork of mainnet${FORK_BLOCK:+ at $FORK_BLOCK})} and deployment"
-ANVIL_ARGS=(--port "$PORT" --silent)
+# chain ID 1 on a fresh chain too: the escrow's ZK domain is the chain ID, and the fixture's proof is for mainnet
+ANVIL_ARGS=(--port "$PORT" --silent --chain-id 1)
 [ -n "${FORK_URL:-}" ] && ANVIL_ARGS+=(--fork-url "$FORK_URL" ${FORK_BLOCK:+--fork-block-number "$FORK_BLOCK"})
 anvil "${ANVIL_ARGS[@]}" & ANVIL_PID=$!
 for _ in $(seq 60); do cast chain-id --rpc-url "$RPC" >/dev/null 2>&1 && break; sleep 1; done
@@ -155,7 +156,7 @@ SOURCE_KEY=$(cast keccak "$SOURCE")
 SOURCE_PROOF=$(proof "$SOURCE" | jq -c .proof)
 SALT=0x$(printf '%064x' 1) gov schedule set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF $A_SOURCE "$SOURCE_PROOF"
 
-step "4d. ZK claim (the ZKP app's proof, domain 32769), its calldata from zil-snapshot proof --zkp-calldata"
+step "4d. ZK claim (the ZKP app's proof, domain 1), its calldata from zil-snapshot proof --zkp-calldata"
 # one argument per line; cast annotates large numbers ("123 [1.2e2]"), which calldata does not take
 mapfile -t ZK < <(cast calldata-decode 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4])' "$ZK_CALLDATA" \
   | sed -E 's/ \[[0-9.e]+\]//g; s/ //g')

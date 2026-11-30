@@ -12,7 +12,6 @@
 #   DEPLOYER_KEY   private key of the deployer (pays the gas; has no role afterwards)
 #   SAFE           the Safe: the timelock's proposer, executor and canceller
 #   MIN_DELAY      the timelock's minimum delay in seconds [3600]
-#   ZK_DOMAIN      the `domain` a ZKP-app proof must carry [32769, the Zilliqa 2 chain ID]
 #   CLAIM_WINDOW   how far ahead an EIP-712 claim's deadline may lie, in seconds [604800, 7 days]; at least the
 #                  claim app's 6-day claim lifetime (EscrowConfig.claimLifetime in app/lib/config.dart), or its claims would revert
 #   OUT            where to write the addresses [deployment.json]
@@ -23,7 +22,6 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 CONTRACTS=$(cd "$HERE/../contracts" && pwd)
 : "${RPC:?RPC is required}" "${DEPLOYER_KEY:?DEPLOYER_KEY is required}" "${SAFE:?SAFE is required}"
 MIN_DELAY=${MIN_DELAY:-3600}
-ZK_DOMAIN=${ZK_DOMAIN:-32769}
 CLAIM_WINDOW=${CLAIM_WINDOW:-604800}
 OUT=${OUT:-deployment.json}
 fail() { echo "CHECK FAILED: $*" >&2; exit 1; }
@@ -49,7 +47,7 @@ NONCE=$(cast nonce --rpc-url "$RPC" "$DEPLOYER")
 at() { cast compute-address "$DEPLOYER" --nonce "$1" | awk '{print $NF}'; }
 IMPL_AT=$(at "$NONCE"); PROXY_AT=$(at $((NONCE + 1))); TOKEN_AT=$(at $((NONCE + 2)))
 
-IMPL=$(create src/L1Escrow_v1.sol:L1Escrow "$TOKEN_AT" "$ZK_DOMAIN" "$CLAIM_WINDOW")
+IMPL=$(create src/L1Escrow_v1.sol:L1Escrow "$TOKEN_AT" "$CLAIM_WINDOW")
 PROXY=$(create lib/openzeppelin-contracts/contracts/proxy/ERC1967/ERC1967Proxy.sol:ERC1967Proxy \
   "$IMPL" "$(cast calldata 'initialize(address,address)' "$TIMELOCK" "$SAFE")")
 TOKEN=$(create src/ZilToken.sol:ZilToken "$PROXY")
@@ -62,7 +60,7 @@ call() { cast call --rpc-url "$RPC" "$@" | cut -d' ' -f1; }
 [ "$(call "$PROXY" 'guardian()(address)' | lower)" = "$(echo "$SAFE" | lower)" ] || fail "escrow guardian"
 [ "$(call "$PROXY" 'paused()(bool)')" = false ] || fail "escrow paused"
 [ "$(call "$PROXY" 'TOKEN()(address)' | lower)" = "$(echo "$TOKEN" | lower)" ] || fail "escrow token"
-[ "$(call "$PROXY" 'DOMAIN()(uint256)')" = "$ZK_DOMAIN" ] || fail "ZK domain"
+[ "$(call "$PROXY" 'DOMAIN()(uint256)')" = "$(cast chain-id --rpc-url "$RPC")" ] || fail "ZK domain"
 [ "$(call "$PROXY" 'CLAIM_WINDOW()(uint64)')" = "$CLAIM_WINDOW" ] || fail "claim window"
 [ "$(call "$PROXY" 'root()(bytes32)')" = 0x0000000000000000000000000000000000000000000000000000000000000000 ] || fail "root is set"
 [ "$(call "$TOKEN" 'balanceOf(address)(uint256)' "$PROXY")" = "$(call "$TOKEN" 'totalSupply()(uint256)')" ] || fail "escrow holds the supply"
@@ -81,7 +79,7 @@ cast send -q --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$IMPL" 'initialize(
   && fail "implementation can be initialized"
 
 jq -n --arg timelock "$TIMELOCK" --arg escrow "$PROXY" --arg impl "$IMPL" --arg token "$TOKEN" --arg safe "$SAFE" \
-  --argjson minDelay "$MIN_DELAY" --argjson domain "$ZK_DOMAIN" --argjson window "$CLAIM_WINDOW" \
+  --argjson minDelay "$MIN_DELAY" --argjson window "$CLAIM_WINDOW" \
   --argjson chainId "$(cast chain-id --rpc-url "$RPC")" \
   '{chainId: $chainId, escrow: $escrow, implementation: $impl, token: $token, timelock: $timelock, safe: $safe,
-    minDelay: $minDelay, zkDomain: $domain, claimWindow: $window}' | tee "$OUT"
+    minDelay: $minDelay, zkDomain: $chainId, claimWindow: $window}' | tee "$OUT"

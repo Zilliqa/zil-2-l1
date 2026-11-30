@@ -78,10 +78,11 @@ contract L1EscrowTest {
     address private constant GUARDIAN = address(0x5AFE);
     address private constant RELAYER = address(0xBEEF);
     address private constant STRANGER = address(0xCAFE);
-    // the ZKP-app fixture: a proof that SOURCE's seed phrase holder sends to DESTINATION, domain 32769
-    address private constant SOURCE = 0x4D69CbF7cdA2e4e47513Afe79A19F4dD3949Fa13;
+    // the ZKP-app fixture: a proof that SOURCE's seed phrase holder sends to DESTINATION on Ethereum mainnet (domain 1),
+    // made with the ZKP app's prover and production proving key for a throwaway seed phrase
+    address private constant SOURCE = 0x6d71564D78b96419c5322B6bc4079d09f1b6cBdD;
     address private constant DESTINATION = 0x38467F10a56226E8147bD5C8977CeFC61A027B07;
-    uint256 private constant ZK_DOMAIN = 0x8001;
+    uint256 private constant ZQ2_CHAIN_ID = 32769;
     uint64 private constant WINDOW = 7 days;
 
     uint256 private constant A_ACCOUNT = 1_000 ether; // the signing account, index 0
@@ -100,8 +101,9 @@ contract L1EscrowTest {
     bytes32[] private leaves;
 
     function setUp() public {
+        vm.chainId(1); // Ethereum mainnet
         account = vm.addr(ACCOUNT_PRIVATE_KEY);
-        escrow = _deploy(ZK_DOMAIN);
+        escrow = _deploy();
         token = ZilToken(address(escrow.TOKEN()));
 
         leaves.push(escrow.leaf(_key(account), A_ACCOUNT));
@@ -113,10 +115,10 @@ contract L1EscrowTest {
 
     /// Deploys like the deployment script: implementation, proxy, then the token minting to the proxy, with the
     /// token's address predicted from the deployer's nonce.
-    function _deploy(uint256 domain) private returns (L1Escrow) {
+    function _deploy() private returns (L1Escrow) {
         uint64 nonce = vm.getNonce(address(this));
         address predictedToken = _create(address(this), nonce + 2);
-        L1Escrow implementation = new L1Escrow(IERC20(predictedToken), domain, WINDOW);
+        L1Escrow implementation = new L1Escrow(IERC20(predictedToken), WINDOW);
         ERC1967Proxy proxy = new ERC1967Proxy(
             address(implementation),
             abi.encodeCall(L1Escrow.initialize, (OWNER, GUARDIAN))
@@ -148,7 +150,7 @@ contract L1EscrowTest {
     }
 
     function test_settingsAndTypedDataDomain() public view {
-        require(escrow.DOMAIN() == ZK_DOMAIN, "ZK domain");
+        require(escrow.DOMAIN() == 1, "ZK domain");
         require(escrow.CLAIM_WINDOW() == WINDOW, "claim window");
         (, string memory name, string memory version, uint256 chainId, address verifying, , ) = escrow.eip712Domain();
         require(keccak256(bytes(name)) == keccak256("L1Escrow"), "EIP-712 name");
@@ -161,13 +163,13 @@ contract L1EscrowTest {
         vm.expectRevert(Initializable.InvalidInitialization.selector);
         escrow.initialize(STRANGER, STRANGER);
 
-        L1Escrow implementation = new L1Escrow(IERC20(address(token)), ZK_DOMAIN, WINDOW);
+        L1Escrow implementation = new L1Escrow(IERC20(address(token)), WINDOW);
         vm.expectRevert(Initializable.InvalidInitialization.selector);
         implementation.initialize(STRANGER, STRANGER);
     }
 
     function test_upgradeRequiresOwner() public {
-        L1Escrow next = new L1Escrow(IERC20(address(token)), ZK_DOMAIN, WINDOW);
+        L1Escrow next = new L1Escrow(IERC20(address(token)), WINDOW);
         vm.prank(STRANGER);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
         escrow.upgradeToAndCall(address(next), "");
@@ -343,13 +345,23 @@ contract L1EscrowTest {
         _claimZk(escrow, A_SOURCE, TestTree.proof(leaves, 1));
     }
 
-    function test_claimWithZkProofRequiresTheEscrowsDomain() public {
-        L1Escrow otherDomain = _deploy(1);
-        vm.prank(OWNER);
-        otherDomain.setRoot(TestTree.root(leaves), TOTAL);
+    function test_claimWithZkProofRequiresThisChainsId() public {
+        _setRoot();
+        // a proof already used on Zilliqa 2 (domain 32769) cannot be replayed here
+        (
+            uint256[2] memory pA,
+            uint256[2][2] memory pB,
+            uint256[2] memory pC,
+            uint256[4] memory pubSignals
+        ) = abi.decode(_zq2Fixture(), (uint256[2], uint256[2][2], uint256[2], uint256[4]));
+        vm.expectRevert(abi.encodeWithSelector(L1Escrow.InvalidDomain.selector, ZQ2_CHAIN_ID));
+        escrow.claim(pA, pB, pC, pubSignals, A_SOURCE, TestTree.proof(leaves, 1));
 
-        vm.expectRevert(abi.encodeWithSelector(L1Escrow.InvalidDomain.selector, ZK_DOMAIN));
-        _claimZk(otherDomain, A_SOURCE, TestTree.proof(leaves, 1));
+        // the domain is the chain's ID, so this escrow's proofs are refused on any other chain
+        vm.chainId(ZQ2_CHAIN_ID);
+        require(escrow.DOMAIN() == ZQ2_CHAIN_ID, "domain follows the chain ID");
+        vm.expectRevert(abi.encodeWithSelector(L1Escrow.InvalidDomain.selector, 1));
+        _claimZk(escrow, A_SOURCE, TestTree.proof(leaves, 1));
     }
 
     function test_claimWithZkProofRejectsATamperedSourceDestinationOrHardenedFlag() public {
@@ -490,7 +502,7 @@ contract L1EscrowTest {
         require(!escrow.paused(), "paused at start");
 
         uint64 nonce = vm.getNonce(address(this));
-        L1Escrow implementation = new L1Escrow(IERC20(_create(address(this), nonce + 2)), ZK_DOMAIN, WINDOW);
+        L1Escrow implementation = new L1Escrow(IERC20(_create(address(this), nonce + 2)), WINDOW);
         vm.expectRevert(L1Escrow.ZeroAddress.selector);
         new ERC1967Proxy(address(implementation), abi.encodeCall(L1Escrow.initialize, (OWNER, address(0))));
 
@@ -566,7 +578,7 @@ contract L1EscrowTest {
         escrow.setEntitlement(_key(direct), A_DIRECT, 1 ether, A_DIRECT, TestTree.proof(leaves, 2));
         vm.prank(OWNER);
         escrow.sweepUnallocated(STRANGER, 1 ether);
-        L1Escrow next = new L1Escrow(IERC20(address(token)), ZK_DOMAIN, WINDOW);
+        L1Escrow next = new L1Escrow(IERC20(address(token)), WINDOW);
         vm.prank(OWNER);
         escrow.upgradeToAndCall(address(next), "");
 
@@ -609,7 +621,7 @@ contract L1EscrowTest {
     /// the proofs of the two-level sharded tree, including the 12 hashes above the shard and zero (empty) shard roots.
     function test_acceptsTheProofsOfTheSnapshotTool() public {
         string memory json = vm.readFile(string.concat(vm.projectRoot(), "/test/fixtures/merkle.json"));
-        L1Escrow e = _deploy(ZK_DOMAIN);
+        L1Escrow e = _deploy();
         vm.prank(OWNER);
         e.setRoot(vm.parseJsonBytes32(json, ".root"), vm.parseUint(vm.parseJsonString(json, ".total")));
 
@@ -656,8 +668,14 @@ contract L1EscrowTest {
         return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xd6), bytes1(0x94), deployer, uint8(nonce))))));
     }
 
-    /// A proof of the ZKP app (SOURCE -> DESTINATION, domain 32769), its claim calldata without the selector.
+    /// A proof of the ZKP app (SOURCE -> DESTINATION, domain 1), its claim calldata without the selector.
     function _zkFixture() private pure returns (bytes memory) {
+        return
+            hex"061978267854fd5325cb049d3350a89407fa6eb3b0f085f4d02eaff69e9432752ea37e7f6c9482b4c5d9f9f418877a91317373d9463343c8977dfefaea0525322c6a1707bdecb736eb42c417530cee7ffe99031af3ada3062a0fca20edd978d00b7ab28a16ee975230713060c73cbc711f97ad1686aba61b6f87f8b6ff03286905dd0df2d25ebfa71f94ef4278321f7af496a436ea6328a691737611a48f2e532711b32a702e67a9eb2a98680c79eba9d14bfc221a857b0e7baf8f3a7b969b58076fb6417e498e78c376a1e9cbe21a81a26fbd021edfc067939c31ac35f15a9d2ed3f7980b5855b81d716b2619362796dcf589ef0830a6799429aa4dd6a2f4790000000000000000000000006d71564d78b96419c5322b6bc4079d09f1b6cbdd00000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b0700000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000";
+    }
+
+    /// A proof of the ZKP app made for Zilliqa 2 (domain 32769), its claim calldata without the selector.
+    function _zq2Fixture() private pure returns (bytes memory) {
         return
             hex"1e8b379dcd92526ee5767559eb18f482301b6a452181580444666c4f203cae582751a05cd8a7b18e32de7f7966e87e22bd05f8d10ad3a57205a3516a6141aaea183bec4c43763668c7b0534ab3e41a2b05f0bc2edf34bcdb267b76f41ee254050c03797d6dbb4b2a62c985010e0509d7b13032d956092cc5ec068e2a682ad4f112028efa8be2e1537a79ea1de92e1abdb0e44a0c61804b4a296f2e4852eba046086bea21af1019b8952ba49f3d7fdef859266a91fab11d750b72c6e8e79252671d22394c2d7511eb60ff7f58f73665278d971f093fa847ee09a5a4af5a01e4ab131e567bc398131d10f912f1fd12561ea8ed8dd14854ebbba58b05119e8800d20000000000000000000000004d69cbf7cda2e4e47513afe79a19f4dd3949fa1300000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b0700000000000000000000000000000000000000000000000000000000000080010000000000000000000000000000000000000000000000000000000000000001";
     }

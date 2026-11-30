@@ -23,8 +23,8 @@ holds the public RPC endpoints, which are free and rate-limited; replace them wh
 - **Call Data:** an individual claim reads the account's leaf and Merkle proof, then asks the wallet for an EIP-712
   signature of `Claim(address account,uint64 deadline)` in the `L1Escrow` domain, with a deadline 6 days ahead, so a
   claim outlives the relayer's queue while gas is above its ceiling. A legacy claim takes the ZKP app's calldata
-  (`claim(uint256[2],uint256[2][2],uint256[2],uint256[4])`) and checks its selector, its domain (32769) and that its
-  destination is the linked wallet.
+  (`claim(uint256[2],uint256[2][2],uint256[2],uint256[4])`) and checks its selector, its domain (the app's chain ID, as the
+  escrow requires) and that its destination is the linked wallet.
 - **Confirmation:** the source and destination accounts, the entitlement and the claim calldata.
 - **Submission:** the calldata and the escrow's address to copy; **Submit on Ethereum** sends the claim from the
   linked wallet, which pays the gas (enabled when the account holds ETH and claims are not paused); **Gasless
