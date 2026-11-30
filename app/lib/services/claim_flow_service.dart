@@ -117,8 +117,8 @@ class ClaimFlowService extends ChangeNotifier {
     if (calldata == null) {
       return 'Enter the complete claim(uint256[2],uint256[2][2],uint256[2],uint256[4]) calldata.';
     }
-    if (calldata.chainId != BigInt.from(LegacyClaimCalldata.expectedChainId)) {
-      return 'The calldata chain-id must be 32769.';
+    if (calldata.chainId != BigInt.from(EscrowConfig.chainId)) {
+      return 'The calldata chain-id must be ${EscrowConfig.chainId} (${EscrowConfig.chainName}).';
     }
     if (_walletAddress == null ||
         calldata.destinationAddress.toLowerCase() !=

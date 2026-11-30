@@ -258,12 +258,15 @@ void main() {
       _legacyCalldata(chainId: 1, destination: _validLegacyDestination),
     );
     await tester.pumpAndSettle();
-    expect(find.text('The calldata chain-id must be 32769.'), findsOneWidget);
+    expect(
+      find.text('The calldata chain-id must be ${EscrowConfig.chainId} (${EscrowConfig.chainName}).'),
+      findsOneWidget,
+    );
     expect(tester.widget<FilledButton>(continueButton).onPressed, isNull);
 
     await tester.enterText(
       calldataField,
-      _legacyCalldata(chainId: 32769, destination: _connectedWallet),
+      _legacyCalldata(chainId: EscrowConfig.chainId, destination: _connectedWallet),
     );
     await tester.pumpAndSettle();
     expect(
@@ -274,7 +277,7 @@ void main() {
     );
     expect(tester.widget<FilledButton>(continueButton).onPressed, isNull);
 
-    await tester.enterText(calldataField, _validLegacyCalldata);
+    await tester.enterText(calldataField, _validLegacyCalldataForTheAppsChain());
     await tester.pumpAndSettle();
     expect(
       find.text('Calldata is valid and targets your linked wallet.'),
@@ -297,7 +300,7 @@ void main() {
     expect(entitlements.accounts.single, _validLegacySource);
     // the ZKP app's proof with the legacy account's leaf
     expect(
-      find.text(ClaimCalldata.encodeZk(zkpAppCalldata: _validLegacyCalldata, leaf: _leaf)),
+      find.text(ClaimCalldata.encodeZk(zkpAppCalldata: _validLegacyCalldataForTheAppsChain(), leaf: _leaf)),
       findsOneWidget,
     );
 
@@ -418,6 +421,12 @@ const _validLegacyCalldata =
     '0000000000000000000000000ca4cc82200c60da9da0ddef4e7c58b1b9464fd7'
     '0000000000000000000000000000000000000000000000000000000000008001'
     '0000000000000000000000000000000000000000000000000000000000000001';
+
+/// The valid calldata with its domain set to the app's chain, which the app requires.
+String _validLegacyCalldataForTheAppsChain() => _validLegacyCalldata.replaceFirst(
+  '0000000000000000000000000000000000000000000000000000000000008001',
+  EscrowConfig.chainId.toRadixString(16).padLeft(64, '0'),
+);
 
 String _legacyCalldata({required int chainId, required String destination}) {
   final words = [
