@@ -6,9 +6,12 @@ claim's input, review a summary, and submit. The web theme follows the Zilliqa s
 near-black, and a red-orange accent.
 
 ```sh
-flutter run -d chrome \
-  --dart-define=ESCROW_ADDRESS=0x... \
-  --dart-define=MIGRATION_LIST_URL=https://files.example/migration-list
+# the migration list's Merkle files, bundled as assets (generated, not committed)
+zil-snapshot merkle <list.csv> merkle
+# or, for testing, a mock list of the ten well-known anvil accounts (tool/anvil.csv)
+tool/mock_merkle.sh
+
+flutter run -d chrome --dart-define=ESCROW_ADDRESS=0x...
 ```
 
 Debug and profile builds use Ethereum Sepolia (chain ID 11155111), release builds Ethereum mainnet (chain ID 1). `lib/config.dart`
@@ -33,8 +36,8 @@ holds the public RPC endpoints, which are free and rate-limited; replace them wh
   ceiling.
 
 Every claim carries the account's leaf and Merkle proof. The app computes them from the account's shard and the top
-file that `zil-snapshot merkle` publishes under `MIGRATION_LIST_URL` (`shards/<prefix>.csv`, `top.txt`), and refuses
-files that do not lead to the escrow's root. The claim carries the leaf even when the key has an override (the escrow
+file of `zil-snapshot merkle`, bundled as assets in the directory it writes (`merkle/shards/<prefix>.csv`, `merkle/top.txt`)
+and read with `rootBundle`, and refuses files that do not lead to the escrow's root. The claim carries the leaf even when the key has an override (the escrow
 then ignores it), because the relayer only accepts claims whose leaf is in the list. A legacy account's ZKP-app
 calldata is submitted with the source account's leaf appended.
 

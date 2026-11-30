@@ -1,0 +1,6 @@
+# zil-snapshot merkle <list.csv> merkle: the list files bundled with the app (generated, not committed)
+/*
+!/.gitignore
+!/shards/
+/shards/*
+!/shards/.gitkeep

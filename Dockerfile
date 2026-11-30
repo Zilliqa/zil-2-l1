@@ -1,10 +1,12 @@
 # The relayer and the claim app it serves, in one image.
 # librapidsnark requires >= trixie (will not link with bookworm)
 #
+# The app bundles the migration list's Merkle files, which are not committed: write them into app/merkle first:
+#   zil-snapshot merkle <list.csv> app/merkle
+#
 # Usage, from the repository root:
-#   docker build --build-arg ESCROW_ADDRESS=0x... --build-arg MIGRATION_LIST_URL=https://... -t relayer .
-#   docker build --build-arg BUILD_PROFILE=release --build-arg ESCROW_ADDRESS=0x... \
-#     --build-arg MIGRATION_LIST_URL=https://... -t relayer:release .
+#   docker build --build-arg ESCROW_ADDRESS=0x... -t relayer .
+#   docker build --build-arg BUILD_PROFILE=release --build-arg ESCROW_ADDRESS=0x... -t relayer:release .
 
 ARG BUILD_PROFILE=debug
 
@@ -24,17 +26,17 @@ RUN if [ "$BUILD_PROFILE" = "release" ]; then \
 FROM forthecommunity/flutter:3.50.0 AS flutter-build
 ARG BUILD_PROFILE
 ARG ESCROW_ADDRESS
-ARG MIGRATION_LIST_URL
 WORKDIR /src/app
 COPY app/pubspec.* ./
 COPY app/web ./web
 COPY app/lib ./lib
+COPY app/merkle ./merkle
 # `flutter build web` has no --debug mode (only --release/--profile), so debug maps to --profile
-RUN test -n "$ESCROW_ADDRESS" && test -n "$MIGRATION_LIST_URL" && \
+RUN test -n "$ESCROW_ADDRESS" && \
+    test -f merkle/top.txt && test "$(ls merkle/shards/*.csv | wc -l)" = 4096 && \
     flutter pub get && \
     if [ "$BUILD_PROFILE" = "release" ]; then mode=--release; else mode=--profile; fi && \
-    flutter build web "$mode" --dart-define=ESCROW_ADDRESS="$ESCROW_ADDRESS" \
-        --dart-define=MIGRATION_LIST_URL="$MIGRATION_LIST_URL"
+    flutter build web "$mode" --dart-define=ESCROW_ADDRESS="$ESCROW_ADDRESS"
 
 FROM debian:trixie-slim
 ARG BUILD_PROFILE

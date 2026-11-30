@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 
-/// The escrow the app claims from (L1Escrow): its chain, its address, where the list files are published, its EIP-712
-/// settings and the relayer. Debug and profile builds use Ethereum Sepolia, release builds Ethereum mainnet.
+/// The escrow the app claims from (L1Escrow): its chain, its address, its EIP-712 settings and the relayer. Debug and
+/// profile builds use Ethereum Sepolia, release builds Ethereum mainnet.
 class EscrowConfig {
   EscrowConfig._();
 
@@ -10,11 +10,6 @@ class EscrowConfig {
     defaultValue: '0x5555555555555555555555555555555555555555',
   );
 
-  /// Where `shards/<prefix>.csv` and `top.txt` of `zil-snapshot merkle` are published.
-  static const listUrl = String.fromEnvironment(
-    'MIGRATION_LIST_URL',
-    defaultValue: 'http://127.0.0.1:8080',
-  );
   static const eip712Name = 'L1Escrow';
 
   /// A signed claim's lifetime: within the escrow's CLAIM_WINDOW (7 days), long enough to outlive the relayer's

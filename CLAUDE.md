@@ -32,7 +32,7 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
 | `contracts/` | `L1Escrow_v1.sol`, `ZilToken.sol`, the Groth16 verifier; tests and the shared Merkle fixture (`test/fixtures/merkle.json`); OpenZeppelin v5.7 as submodules in `lib/` | Foundry (GPL-3.0) |
 | `scripts/` | `deploy.sh`, `verify.sh` (Etherscan and Sourcify, after a bytecode check), `governance.sh` (schedule, execute or cancel the Safe's timelock calls; pause; accept ownership), `rehearse.sh` (end to end on anvil or a mainnet fork) | Bash, cast |
 | `relayer/` | the relayer: `zil_sendTransaction` on `/rpc`, local checks (Merkle proof, minimum, signature or proof), one pending claim and one request a day per account, batches through Multicall3 under a gas ceiling; serves the app | Rust (axum, alloy) |
-| `app/` | the claim app: wallet linking, EIP-712 signing, the ZKP app's calldata, Merkle proofs from the published shards, submission with the wallet or the relayer | Flutter (web) |
+| `app/` | the claim app: wallet linking, EIP-712 signing, the ZKP app's calldata, Merkle proofs from the shards bundled as assets, submission with the wallet or the relayer | Flutter (web) |
 | `snapshot/` | `zil-snapshot`: compiles the list from a Zilliqa 2 checkpoint and a zq2 node's database, `merkle` writes the published files; holders' tools: `fetch`, `verify`, `proof` (also a legacy account's ZK claim) | Rust |
 | `Dockerfile` | the relayer and the app it serves, in one image | Docker |
 | `.github/workflows/ci.yaml` | forge tests, the Rust crates, the Flutter tests, `bash -n` on scripts | GitHub Actions |
@@ -74,6 +74,9 @@ DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAK
   starts anvil with `--chain-id 1`.
 - The relayer reads the escrow's root, `DOMAIN` and `CLAIM_WINDOW` only at startup: restart it after an executed
   upgrade. Its queue, pending accounts and 24 h allowances are in memory.
+- The app bundles the list's Merkle files as assets (`app/merkle/shards/<prefix>.csv`, `app/merkle/top.txt`;
+  generated, not committed): run `zil-snapshot merkle <list.csv> app/merkle` before `flutter build web` or
+  `docker build`. An app built with another list's files refuses every lookup (the root does not match).
 - `CLAIM_WINDOW` must be at least the app's 6-day claim lifetime (`EscrowConfig.claimLifetime`); `deploy.sh`
   refuses shorter windows.
 - `governance.sh schedule set-entitlement` refuses a correction that does not match the key's entitlement as it is
