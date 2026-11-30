@@ -43,7 +43,7 @@ the claim, and that a holder whose ZIL does not arrive can check the account on 
 while it is still claimable; the relayer's reply is a hash of the calldata, not a transaction hash, so the app does
 not show it.
 
-The landing page's check shows an address's entitlement without a wallet or the relayer. While the escrow's guardian
+The landing page's check shows an address's entitlement without a wallet or the relayer; it takes an EVM `0x…` address or a legacy `zil1…` address, which it converts. While the escrow's guardian
 has paused the claims, the check and the flow say so, and submitting with the wallet is disabled; a Gasless
 Submission waits in the relayer's queue.
 

@@ -36,6 +36,35 @@ class ZilliqaAddress {
         '1${[...data, ...checksum].map((value) => _charset[value]).join()}';
   }
 
+  /// The 20-byte hex address (lowercase `0x…`) of a bech32 `zil1…` address. Throws a [FormatException] for anything
+  /// else: another prefix, mixed case, a character outside the bech32 alphabet, a wrong length or a bad checksum.
+  static String toHex(String address) {
+    if (address != address.toLowerCase() && address != address.toUpperCase()) {
+      throw FormatException('A bech32 address is all lowercase or all uppercase.');
+    }
+    final lower = address.toLowerCase();
+    const prefix = '${_humanReadablePart}1';
+    // 20 bytes = 32 five-bit values, plus a 6-value checksum
+    if (!lower.startsWith(prefix) || lower.length != prefix.length + 32 + 6) {
+      throw FormatException('Expected a zil1… address.');
+    }
+    final values = [
+      for (final char in lower.substring(prefix.length).split(''))
+        _charset.contains(char) ? _charset.indexOf(char) : throw FormatException('Not a bech32 character: $char.'),
+    ];
+    final expandedHrp = [
+      for (final codeUnit in _humanReadablePart.codeUnits) codeUnit >> 5,
+      0,
+      for (final codeUnit in _humanReadablePart.codeUnits) codeUnit & 31,
+    ];
+    if (_polymod([...expandedHrp, ...values]) != 1) {
+      throw FormatException('The zil1… address has a bad checksum.');
+    }
+    // 32 values carry 160 bits exactly: no padding to drop
+    final bytes = _convertBits(values.sublist(0, 32), 5, 8);
+    return '0x${bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join()}';
+  }
+
   static List<int> _convertBits(List<int> values, int from, int to) {
     var accumulator = 0;
     var bits = 0;
