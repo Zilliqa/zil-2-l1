@@ -300,7 +300,7 @@ void main() {
     expect(entitlements.accounts.single, _validLegacySource);
     // the ZKP app's proof with the legacy account's leaf
     expect(
-      find.text(ClaimCalldata.encodeZk(zkpAppCalldata: _validLegacyCalldata, leaf: _leaf)),
+      find.text(ClaimCalldata.encodeZk(zkpAppCalldata: _validLegacyCalldataForTheAppsChain(), leaf: _leaf)),
       findsOneWidget,
     );
 
