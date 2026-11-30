@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../models/network_balance.dart';
+import '../models/zilliqa_address.dart';
 import '../services/entitlement_service.dart';
 import 'claim_theme.dart';
 
@@ -52,7 +53,18 @@ class _EntitlementCheckerState extends State<EntitlementChecker> {
   bool _checking = false;
   int _request = 0;
 
-  bool get _valid => RegExp(r'^0x[0-9a-fA-F]{40}$').hasMatch(_controller.text.trim());
+  /// The entered address as `0x…`: an EVM address as typed, a legacy `zil1…` address converted; null if neither.
+  String? get _address {
+    final text = _controller.text.trim();
+    if (RegExp(r'^0x[0-9a-fA-F]{40}$').hasMatch(text)) return text;
+    try {
+      return ZilliqaAddress.toHex(text);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  bool get _valid => _address != null;
 
   Future<void> _check() async {
     final request = ++_request;
@@ -62,7 +74,7 @@ class _EntitlementCheckerState extends State<EntitlementChecker> {
     });
     String result;
     try {
-      result = await widget.lookup(_controller.text.trim());
+      result = await widget.lookup(_address!);
     } on Object catch (error) {
       result = 'Could not check the entitlement: $error';
     }
@@ -100,7 +112,7 @@ class _EntitlementCheckerState extends State<EntitlementChecker> {
               child: TextField(
                 key: const Key('entitlement-check-address'),
                 controller: _controller,
-                decoration: const InputDecoration(hintText: '0x… EVM address'),
+                decoration: const InputDecoration(hintText: '0x… or zil1… address'),
                 onChanged: (_) => setState(() {}),
                 onSubmitted: (_) => _valid && !_checking ? _check() : null,
               ),

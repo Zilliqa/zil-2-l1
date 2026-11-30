@@ -50,6 +50,20 @@ void main() {
     );
   });
 
+  test('decodes a Zilliqa bech32 address back to hex and refuses malformed ones', () {
+    expect(ZilliqaAddress.toHex('zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9z'), _validLegacySource);
+    expect(ZilliqaAddress.toHex('ZIL1DQ8L46EL346QWTG6YQK40TYDLRAD5H7LU9DQ9Z'), _validLegacySource);
+    for (final bad in [
+      'zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9q', // checksum
+      'zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9Z', // mixed case
+      'zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9', // length
+      'zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dqbz', // 'b' is not in the bech32 alphabet
+      'bc1qdq8l46el346qwtg6yqk40tydlrad5h7lu9dq9z', // prefix
+    ]) {
+      expect(() => ZilliqaAddress.toHex(bad), throwsFormatException, reason: bad);
+    }
+  });
+
   test('web theme matches the Zilliqa site palette', () {
     final theme = buildClaimTheme();
 

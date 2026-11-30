@@ -41,6 +41,26 @@ void main() {
       expect(find.text('Claimable: 5 ZIL.'), findsOneWidget);
     });
 
+    testWidgets('converts a zil1 address and refuses one with a bad checksum', (tester) async {
+      final looked = <String>[];
+      await _pump(tester, (address) async {
+        looked.add(address);
+        return 'Claimable: 5 ZIL.';
+      });
+
+      // the last character changed: the checksum fails
+      await tester.enterText(_field, 'zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9q');
+      await tester.pump();
+      expect(_enabled(tester), isFalse);
+
+      await tester.enterText(_field, ' ZIL1DQ8L46EL346QWTG6YQK40TYDLRAD5H7LU9DQ9Z ');
+      await tester.pump();
+      expect(_enabled(tester), isTrue);
+      await tester.tap(_button);
+      await tester.pumpAndSettle();
+      expect(looked, ['0x680ffaeb3f8d74072d1a202d57ac8df8fada5fdf']);
+    });
+
     testWidgets('a lookup that fails is shown as an error', (tester) async {
       await _pump(tester, (_) async => throw StateError('rpc down'));
       await tester.enterText(_field, _address);
