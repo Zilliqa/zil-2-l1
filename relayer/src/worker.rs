@@ -13,8 +13,7 @@ use alloy::{
     rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
     sol,
-    sol_types::{SolCall, SolError},
-    transports::TransportError,
+    sol_types::SolCall,
 };
 use anyhow::Context as _;
 use tokio::{sync::mpsc::Receiver, task::JoinHandle, time::sleep};
@@ -46,11 +45,6 @@ sol! {
     function aggregate3(Call3[] calldata calls) external payable returns (Result3[] memory returnData);
 
     function paused() external view returns (bool);
-
-    /// The reverts that are the relayer's delay or the escrow's state, not the claim's: L1Escrow's and OpenZeppelin
-    /// Pausable's.
-    error SignatureExpired();
-    error EnforcedPause();
 }
 
 #[derive(Debug, Clone)]
@@ -129,7 +123,7 @@ pub fn spawn_worker(
                     }
                 }
             }
-            // dropping `ready` releases its claimants and gives the unsettled ones their allowance back
+            // dropping `ready` releases its claimants
         }
     })
 }
@@ -166,30 +160,10 @@ async fn wait_until_open(upstream: &DynProvider, escrow: Address, config: &Batch
     }
 }
 
-/// After a failed simulation: settles the claim (its allowance stays used) if it reverted for a reason of its own,
-/// e.g. nothing left to claim. It stays unsettled, so dropping it gives the allowance back, if the RPC failed, the
-/// escrow is paused, or its signature expired in the queue although it was long-lived when accepted.
-fn settle_failed_simulation(queued: &mut QueuedClaim, err: &TransportError) {
-    // a node's revert: code 3 (geth and its kin) or a message that says so, in any case
-    let Some(payload) = err
-        .as_error_resp()
-        .filter(|payload| payload.code == 3 || payload.message.to_lowercase().contains("revert"))
-    else {
-        return;
-    };
-    let selector = payload.as_revert_data().and_then(|data| data.get(..4).map(|s| [s[0], s[1], s[2], s[3]]));
-    let relayers_reason = selector == Some(EnforcedPause::SELECTOR)
-        || (selector == Some(SignatureExpired::SELECTOR) && queued.claim.long_lived);
-    if !relayers_reason {
-        queued.guard.settle();
-    }
-}
-
-/// Simulates each claim with `eth_call`; returns those that succeed now and drops the others, settling those that
-/// reverted for a reason of their own.
+/// Simulates each claim with `eth_call`; returns those that succeed now and drops the others.
 async fn simulate(upstream: &DynProvider, escrow: Address, from: Address, claims: Vec<QueuedClaim>) -> Vec<QueuedClaim> {
     let mut ready = Vec::with_capacity(claims.len());
-    for mut queued in claims {
+    for queued in claims {
         let call = TransactionRequest::default().from(from).to(escrow).input(queued.claim.calldata.clone().into());
         match upstream.call(call).await {
             Ok(_) => ready.push(queued),
@@ -200,7 +174,6 @@ async fn simulate(upstream: &DynProvider, escrow: Address, from: Address, claims
                     error = %err,
                     "claim simulation failed; dropping claim"
                 );
-                settle_failed_simulation(&mut queued, &err);
             }
         }
     }
@@ -245,7 +218,7 @@ async fn send_batch(
     signer: &PrivateKeySigner,
     config: &BatchConfig,
     gas_limit: u64,
-    claims: &mut [QueuedClaim],
+    claims: &[QueuedClaim],
 ) -> anyhow::Result<()> {
     let calldata: Vec<Bytes> = claims.iter().map(|q| q.claim.calldata.clone()).collect();
     let (to, input) = batch_call(escrow, config.multicall, &calldata, true);
@@ -278,18 +251,13 @@ async fn send_batch(
         .await
         .with_context(|| format!("batch {tx_hash} not mined within 30 min; it may still mine (nonce {nonce})"))?;
     let accepted: Vec<String> = claims.iter().map(|q| q.claim.accepted_hash.to_string()).collect();
-    // the escrow emits one ClaimEvent per claim paid; a claim that failed inside the batch emitted none, and stays
-    // unsettled: its allowance is given back (if it failed for a reason of its own, a resubmission is refused then)
+    // the escrow emits one ClaimEvent per claim paid; a claim that failed inside the batch emitted none
     let paid_accounts = paid_accounts(receipt.inner.logs().iter().map(|log| &log.inner), escrow);
-    let mut paid = 0;
-    for queued in claims.iter_mut().filter(|q| paid_accounts.contains(&q.claim.sender)) {
-        queued.guard.settle();
-        paid += 1;
-    }
+    let paid = claims.iter().filter(|q| paid_accounts.contains(&q.claim.sender)).count();
     if !receipt.status() {
-        warn!(%tx_hash, claims = claims.len(), "the batch transaction reverted; its claimants can resubmit");
+        warn!(%tx_hash, claims = claims.len(), "the batch transaction reverted; its claimants can resubmit the next day");
     } else if paid < claims.len() {
-        warn!(%tx_hash, paid, claims = claims.len(), "some claims of the batch failed; their claimants can resubmit");
+        warn!(%tx_hash, paid, claims = claims.len(), "some claims of the batch failed; their claimants can resubmit the next day");
     }
     info!(
         %tx_hash,
@@ -347,75 +315,4 @@ mod tests {
         assert_eq!(paid_accounts(&logs, escrow), HashSet::from([zk, signed]));
     }
 
-    mod allowance {
-        use alloy::{
-            hex,
-            transports::{TransportError, TransportErrorKind},
-        };
-        use pacekeeper::{common::Decision, fixed::FixedRateLimiter};
-        use serde_json::{Value, json};
-
-        use super::super::*;
-        use alloy::primitives::B256;
-        use crate::{RATE_LIMIT_WINDOW, ValidatedClaim, claim_format::Leaf, pending::{PendingClaims, PendingGuard}};
-
-        const CLAIMANT: B256 = B256::repeat_byte(1);
-
-        /// A node's error reply, as JSON.
-        fn error_reply(reply: Value) -> TransportError {
-            TransportError::ErrorResp(serde_json::from_value(reply).unwrap())
-        }
-
-        fn revert(data: Option<String>) -> TransportError {
-            match data {
-                Some(data) => error_reply(json!({"code": 3, "message": "execution reverted", "data": data})),
-                None => error_reply(json!({"code": 3, "message": "execution reverted"})),
-            }
-        }
-
-        fn reverts_with(selector: [u8; 4]) -> TransportError {
-            revert(Some(hex::encode_prefixed(selector)))
-        }
-
-        /// Whether dropping a queued claim after its simulation failed with `err` gives its allowance back.
-        fn given_back(long_lived: bool, err: TransportError) -> bool {
-            let limiter = Arc::new(FixedRateLimiter::<B256>::new(1, RATE_LIMIT_WINDOW).unwrap());
-            let mut guard = PendingGuard::new(&PendingClaims::default(), CLAIMANT).unwrap();
-            assert!(matches!(limiter.try_acquire(&CLAIMANT).unwrap(), Decision::Allowed { .. }));
-            guard.hold_allowance(limiter.clone());
-            let claim = ValidatedClaim {
-                sender: Address::ZERO,
-                claimant: CLAIMANT,
-                calldata: Bytes::new(),
-                accepted_hash: B256::ZERO,
-                leaf: Leaf::default(),
-                long_lived,
-            };
-            let mut queued = QueuedClaim { claim, guard };
-            settle_failed_simulation(&mut queued, &err);
-            drop(queued);
-            matches!(limiter.try_acquire(&CLAIMANT).unwrap(), Decision::Allowed { .. })
-        }
-
-        #[test]
-        fn the_claims_own_reverts_keep_the_allowance_used() {
-            // NothingToClaim(): paid meanwhile, e.g. claimed directly
-            assert!(!given_back(true, revert(Some("0x969bf728".into()))));
-            // a revert without data
-            assert!(!given_back(true, revert(None)));
-            // a revert another node words differently
-            assert!(!given_back(true, error_reply(json!({"code": -32000, "message": "Reverted", "data": "0x969bf728"}))));
-            assert!(!given_back(true, error_reply(json!({"code": 3, "message": "execution failed", "data": "0x969bf728"}))));
-            // a signature that was short-lived when accepted
-            assert!(!given_back(false, reverts_with(SignatureExpired::SELECTOR)));
-        }
-
-        #[test]
-        fn the_relayers_reasons_give_the_allowance_back() {
-            assert!(given_back(true, reverts_with(SignatureExpired::SELECTOR)));
-            assert!(given_back(false, reverts_with(EnforcedPause::SELECTOR)));
-            assert!(given_back(true, TransportErrorKind::backend_gone()));
-            assert!(given_back(true, error_reply(json!({"code": -32005, "message": "limit exceeded"}))));
-        }
-    }
 }

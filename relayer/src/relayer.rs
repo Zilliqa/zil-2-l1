@@ -1,8 +1,4 @@
-use std::{
-    fmt::Display,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{fmt::Display, sync::Arc, time::Duration};
 
 mod claim_format;
 mod eip712;
@@ -46,15 +42,11 @@ use crate::{
 /// limit. Once the queue is full, requests are refused (-32000) until it drains, before they use the account's 24 h
 /// allowance.
 const QUEUE_CAPACITY: usize = 86_400;
-/// One request per claimant per window: with the Merkle check, it bounds the RPC calls the requests can cause to one
-/// per listed key per day. A claim the relayer drops for a reason of its own gives the allowance back (`PendingGuard`).
-const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
-/// An EIP-712 claim whose signature expires in the queue gets its allowance back only if it had at least this long
-/// left when accepted: well below the app's 6-day signatures, so a claim that expires in a long queue gets it back,
-/// while a claim requeued by short deadlines can expire at most once a day.
-const MIN_REFUNDED_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
-/// The on-chain check of a request is tried this often, a short pause apart, before an RPC error refuses the request;
-/// the allowance then stays used, so an upstream that keeps failing cannot be called again and again.
+/// One request per claimant per window, whatever becomes of it: the allowance is never given back, and a claim that
+/// fails is resubmitted the next day. With the Merkle check, it bounds the RPC calls the requests can cause to one
+/// claim's worth per listed key per day.
+const RATE_LIMIT_WINDOW: Duration = Duration::from_hours(24);
+/// The on-chain check of a request is tried this often, a short pause apart, before an RPC error refuses the request.
 const CHECK_ATTEMPTS: u32 = 3;
 const CHECK_RETRY_PAUSE: Duration = Duration::from_millis(500);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -144,15 +136,13 @@ struct ValidatedClaim {
     accepted_hash: B256,
     /// The leaf the claim carries.
     leaf: Leaf,
-    /// An EIP-712 claim with at least `MIN_REFUNDED_LIFETIME` left when accepted.
-    long_lived: bool,
 }
 
-/// A claim in the queue; it holds its claimant's key, and the account's allowance until settled, while the worker
-/// handles it.
+/// A claim in the queue; it holds its claimant's key while the worker handles it.
 struct QueuedClaim {
     claim: ValidatedClaim,
-    guard: PendingGuard,
+    /// Released when the claim is dropped.
+    _guard: PendingGuard,
 }
 
 #[derive(Clone)]
@@ -230,7 +220,10 @@ impl Relayer {
     ) -> String {
         let sender = claim.sender;
         let accepted_hash = claim.accepted_hash;
-        permit.send(QueuedClaim { claim, guard });
+        permit.send(QueuedClaim {
+            claim,
+            _guard: guard,
+        });
         info!(%sender, %accepted_hash, "accepted claim into relayer queue");
         accepted_hash.to_string()
     }
@@ -279,10 +272,6 @@ fn validate_send_transaction(
 
     format.validate_calldata(&calldata, rules)?;
 
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let long_lived = format
-        .deadline(&calldata)?
-        .is_some_and(|deadline| deadline >= now.saturating_add(MIN_REFUNDED_LIFETIME.as_secs()));
     let accepted_hash = keccak256(&calldata);
     Ok(ValidatedClaim {
         sender,
@@ -290,7 +279,6 @@ fn validate_send_transaction(
         calldata,
         accepted_hash,
         leaf,
-        long_lived,
     })
 }
 
@@ -301,7 +289,7 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
     let claim = validate_send_transaction(tx, &relayer.rules)
         .map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
 
-    let mut guard = relayer
+    let guard = relayer
         .acquire_pending(claim.claimant)
         .map_err(|e| rpc_error(RPC_CLAIM_PENDING, e))?;
 
@@ -314,17 +302,14 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
         .acquire_rate_limit(&claim.claimant)
         .map_err(|e| rpc_error(RPC_RATE_LIMITED, e))?;
 
-    // an RPC error that outlasts the retries keeps the allowance used: requests cannot keep a failing upstream busy
+    // from here the account's allowance is used, whatever becomes of the claim
     let amount = relayer
         .claimable_now(&claim)
         .await
         .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
-    // from here the claim holds the account's allowance: a refusal settles it, a drop by the relayer gives it back
-    guard.hold_allowance(relayer.limiter.clone());
-    if let Err(e) = relayer.check_entitlement(amount) {
-        guard.settle();
-        return Err(rpc_error(RPC_INTERNAL_ERROR, e));
-    }
+    relayer
+        .check_entitlement(amount)
+        .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
 
     Ok(Relayer::enqueue_claim(permit, claim, guard))
 }

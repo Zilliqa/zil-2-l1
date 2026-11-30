@@ -74,14 +74,6 @@ impl ClaimFormat {
         }
     }
 
-    /// An EIP-712 claim's deadline; a ZK proof has none.
-    pub fn deadline(self, data: &[u8]) -> anyhow::Result<Option<u64>> {
-        match self {
-            Self::Eip712 => eip712::extract_deadline(data).map(Some),
-            Self::Groth16 => Ok(None),
-        }
-    }
-
     pub fn extract_leaf(self, data: &[u8]) -> anyhow::Result<Leaf> {
         match self {
             Self::Eip712 => eip712::extract_leaf(data),
