@@ -19,9 +19,9 @@ The worker (`worker::spawn_worker`):
 
 1. **Waits** — while the escrow is paused (`paused()`) or the latest base fee is above `--max-fee-per-gas` (the ceiling), claims stay in the queue; both are read every `--gas-poll-secs`.
 2. **Batches** — up to `--batch-size` queued claims, including those that arrived during the wait.
-3. **Simulates** each claim; a failure drops it.
-4. **Sends** one type-2 transaction: the claim itself if it is alone, else Multicall3's `aggregate3` with `allowFailure`, so a claim that reverts does not sink the others. `maxFeePerGas` is the ceiling, the tip `--max-priority-fee-per-gas`. The gas is estimated for the batch *without* `allowFailure`: an estimate that allows failures settles on a limit at which a claim runs out of gas inside a batch that still succeeds.
-5. **Waits for the receipt** (up to 30 minutes) and logs how many claims it paid (the escrow's `ClaimEvent`s, which name each claiming account); the paid claims settle, and the batch's accounts are then released.
+3. **Simulates** each claim with `eth_estimateGas`; a failure drops it.
+4. **Sends** one type-2 transaction: the claim itself if it is alone, else Multicall3's `aggregate3` with `allowFailure`, so a claim that reverts does not sink the others. `maxFeePerGas` is the ceiling, the tip `--max-priority-fee-per-gas`. The gas limit is the sum of the claims' estimates plus 20%, so no claim runs out of gas inside the batch.
+5. **Waits for the receipt** (up to 30 minutes), logs the transaction's status, then releases the batch's accounts. It does not check each claim's outcome: a claimant whose claim failed checks their balance and retries the next day.
 
 ## JSON-RPC API
 
