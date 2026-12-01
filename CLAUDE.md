@@ -74,4 +74,8 @@ DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAK
   upgrade. Its queue, pending accounts and 24 h allowances are in memory.
 - `CLAIM_WINDOW` must be at least the app's 6-day claim lifetime (`EscrowConfig.claimLifetime`); `deploy.sh`
   refuses shorter windows.
+- `governance.sh schedule set-entitlement` refuses a correction that does not match the key's entitlement as it is
+  now: `<expected>` must be its unclaimed amount, and a key without an override is passed without a leaf only if it
+  is not in the list. That lookup needs `LIST` (the published files or `snapshot.csv`) and the built `zil-snapshot`;
+  the escrow itself cannot tell such a key from a listed one.
 - Licensing: MIT OR Apache-2.0, except the escrow contract and the verifier (GPL-3.0). Keep SPDX headers.
