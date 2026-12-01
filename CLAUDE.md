@@ -21,7 +21,9 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
    The relayer pays the gas of relayed claims (at least 1,000 ZIL by default), batching them through Multicall3 while
    the base fee is under its ceiling; the Flutter app is the UI.
 5. **Corrections:** governance overrides a key's entitlement (`setEntitlement` with the expected current amount);
-   an override replaces the leaf, and a claim writes one with amount 0.
+   an override replaces the leaf, and a claim writes one with amount 0. The guardian can freeze one key's claims at
+   once for `FREEZE_WINDOW`, so that a correction that lowers its entitlement waits for the timelock's delay without
+   the key claiming first.
 
 ## Layout
 
@@ -78,4 +80,8 @@ DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAK
   now: `<expected>` must be its unclaimed amount, and a key without an override is passed without a leaf only if it
   is not in the list. That lookup needs `LIST` (the published files or `snapshot.csv`) and the built `zil-snapshot`;
   the escrow itself cannot tell such a key from a listed one.
+- `FREEZE_WINDOW` must be longer than the timelock's delay, or a frozen key's correction cannot execute before the
+  freeze ends; `deploy.sh` refuses otherwise. It is an immutable of the implementation: raising the delay beyond it
+  (`update-delay`) needs an upgrade too. A freeze has no counterpart that ends it: it runs out, or the key's
+  correction ends it.
 - Licensing: MIT OR Apache-2.0, except the escrow contract and the verifier (GPL-3.0). Keep SPDX headers.

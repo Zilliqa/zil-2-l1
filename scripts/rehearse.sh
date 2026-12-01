@@ -10,7 +10,8 @@
 #      and a correction raced by the ZK claim, which must revert and is then cancelled
 #   5. corrections: up after a claim, down for an unclaimed key of the real list, and an entitlement for a key that is
 #      not in the list; governance.sh refuses to schedule a correction that does not match the key's entitlement; the
-#      Safe pauses the claims at once, and unpausing waits for the timelock's delay
+#      Safe freezes one key at once, which cannot claim until its correction down has waited for the delay; the Safe
+#      pauses the claims at once, and unpausing waits for the timelock's delay
 #   6. the relayer (its default 1000 ZIL minimum) against the same chain: claims wait while the base fee is above
 #      the gas ceiling, then while the escrow is paused, and go out together once it is unpaused (one Multicall3
 #      batch where the chain has it); a second claim of the same account is refused while the first is pending, and
@@ -85,7 +86,7 @@ ANVIL_ARGS=(--port "$PORT" --silent --chain-id 1)
 anvil "${ANVIL_ARGS[@]}" & ANVIL_PID=$!
 for _ in $(seq 60); do cast chain-id --rpc-url "$RPC" >/dev/null 2>&1 && break; sleep 1; done
 export DEPLOYMENT=$WORK/deployment.json
-RPC=$RPC DEPLOYER_KEY=$DEPLOYER_KEY SAFE=$SAFE MIN_DELAY=3600 OUT=$DEPLOYMENT "$HERE/deploy.sh" >/dev/null
+RPC=$RPC DEPLOYER_KEY=$DEPLOYER_KEY SAFE=$SAFE MIN_DELAY=3600 FREEZE_WINDOW=10800 OUT=$DEPLOYMENT "$HERE/deploy.sh" >/dev/null
 ESCROW=$(jq -r .escrow "$DEPLOYMENT") TOKEN=$(jq -r .token "$DEPLOYMENT")
 echo "escrow $ESCROW, token $TOKEN, timelock $(jq -r .timelock "$DEPLOYMENT")"
 
@@ -230,7 +231,26 @@ REFUSAL=$(env -u LIST SEND_KEY=$SAFE_KEY "$HERE/governance.sh" schedule set-enti
 echo "$REFUSAL" | grep -q "LIST is needed" || fail "a correction without the list was refused for another reason: $REFUSAL"
 echo "the added key is paid; a listed key's correction is refused without its leaf, with 0 as expected and with another leaf"
 
-step "5d. the Safe pauses the claims at once (guardian); they resume only through the timelock, in 6"
+step "5d. the Safe freezes one key at once (guardian): it cannot claim before its correction down has waited for the delay"
+# SMALL is in the list and has not claimed; without the freeze it could claim its leaf during the correction's delay
+SMALL_KEYHASH=$(cast keccak "$SMALL") SMALL_PROOF=$(proof "$SMALL" | jq -c .proof) A_SMALL_LOWERED=1000000000000000000
+SMALL_CLAIM=$(proof "$SMALL" | jq -r .directClaimCalldata)
+gov freeze "$SMALL_KEYHASH"
+[ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$SMALL_KEYHASH")" = $(( $(cast block --rpc-url "$RPC" -f timestamp latest) + 10800 )) ] \
+  || fail "the key is not frozen for the freeze window"
+SALT=0x$(printf '%064x' 3) gov schedule set-entitlement "$SMALL_KEYHASH" $A_SMALL $A_SMALL_LOWERED $A_SMALL "$SMALL_PROOF"
+FROZEN=$(cast call --rpc-url "$RPC" --from "$SMALL" "$ESCROW" "$SMALL_CLAIM" 2>&1) && fail "a frozen key's claim would go through"
+echo "$FROZEN" | grep -q "$(cast sig 'KeyFrozen(uint64)')" || fail "the frozen key's claim reverted for another reason: $FROZEN"
+gov freeze "$SMALL_KEYHASH" 2>/dev/null && fail "the key was frozen a second time"
+warp 3600
+SALT=0x$(printf '%064x' 3) gov execute set-entitlement "$SMALL_KEYHASH" $A_SMALL $A_SMALL_LOWERED $A_SMALL "$SMALL_PROOF"
+[ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$SMALL_KEYHASH")" = 0 ] || fail "the correction did not end the freeze"
+cast send -q --rpc-url "$RPC" --private-key $SMALL_KEY "$ESCROW" 'claim(uint256,bytes32[])' 0 '[]' >/dev/null \
+  || fail "the corrected key's claim reverted"
+[ "$(balance "$SMALL")" = $A_SMALL_LOWERED ] || fail "the frozen key was paid $(balance "$SMALL"), not the corrected amount"
+echo "the frozen key cannot claim its leaf; after the delay its correction executes, ends the freeze, and it is paid the lowered amount"
+
+step "5e. the Safe pauses the claims at once (guardian); they resume only through the timelock, in 6"
 gov pause
 [ "$(call "$ESCROW" 'paused()(bool)')" = true ] || fail "not paused"
 cast send -q --rpc-url "$RPC" --private-key $RELAYED2_KEY "$ESCROW" "$(proof "$RELAYED2" | jq -r .directClaimCalldata)" 2>/dev/null \

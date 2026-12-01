@@ -4,10 +4,17 @@
 #
 #   governance.sh schedule|execute|cancel <action> [args]
 #   governance.sh pause
+#   governance.sh freeze <key>
 #   governance.sh accept-ownership
 #
 # pause is the Safe's call to the escrow itself, as its guardian: it stops all claims at once, without the timelock.
 # Claims resume only through the timelock (unpause).
+#
+# freeze is the guardian's call too: it stops the claims of one key at once, for the escrow's FREEZE_WINDOW, while
+# every other key keeps claiming. It is for a correction that lowers the key's entitlement: scheduled in public, the
+# correction would otherwise be outrun by a claim. Send the freeze and the correction's schedule in one Safe
+# transaction. No call ends a freeze: it runs out, or the key's correction ends it when it executes, and only a
+# correction lets the guardian freeze the key again.
 #
 # Ownership moves in two steps (Ownable2Step): the timelock schedules and executes transfer-ownership <new owner>,
 # which only names the pending owner; the timelock stays the owner until the new owner calls acceptOwnership() on the
@@ -62,12 +69,13 @@ ESCROW=$(jq -r .escrow "$DEPLOYMENT")
 TIMELOCK=$(jq -r .timelock "$DEPLOYMENT")
 SAFE=$(jq -r .safe "$DEPLOYMENT")
 
-escrow_call() { cast call --rpc-url "$RPC" "$ESCROW" "$1" | cut -d' ' -f1; }
+escrow_call() { cast call --rpc-url "$RPC" "$ESCROW" "$@" | cut -d' ' -f1; }
+is_key() { [[ $1 =~ ^0x[0-9a-fA-F]{64}$ ]] || die "<key> is keccak256(address), 32 bytes (cast keccak <address>), not $1"; }
 word() { cast abi-encode 'f(uint256)' "$1"; }   # an amount as cast reads it (decimal, hex, 1e21), as one 32-byte word
 check_correction() {   # <key> <expected> <amount> [<leafAmount> <proof>]: see "schedule set-entitlement" above
   local key=$1 expected=$2 leaf=${4:-0} proof override current listed
   proof=$(echo "${5:-[]}" | jq -c . | tr -d '"')
-  [[ $key =~ ^0x[0-9a-fA-F]{64}$ ]] || die "<key> is keccak256(address), 32 bytes (cast keccak <address>), not $key"
+  is_key "$key"
   [ "$(escrow_call 'root()(bytes32)')" != 0x0000000000000000000000000000000000000000000000000000000000000000 ] \
     || die "the escrow has no root yet: corrections are scheduled once it is set"
   override=$(cast call --rpc-url "$RPC" "$ESCROW" 'overrideOf(bytes32)(uint256,bool)' "$key")
@@ -103,6 +111,12 @@ case $1 in
     [ $# = 1 ] || usage
     direct "$SAFE" "$(cast calldata 'pause()')"
     echo "pause: paused=$(escrow_call 'paused()(bool)')"
+    exit 0 ;;
+  freeze)   # the Safe as guardian
+    [ $# = 2 ] || usage
+    is_key "$2"
+    direct "$SAFE" "$(cast calldata 'freeze(bytes32)' "$2")"
+    echo "freeze: $2 frozen until $(date -u -d "@$(escrow_call 'frozenUntil(bytes32)(uint64)' "$2")" '+%Y-%m-%d %H:%M UTC')"
     exit 0 ;;
   accept-ownership)   # the pending owner
     [ $# = 1 ] || usage

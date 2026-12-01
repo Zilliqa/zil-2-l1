@@ -8,8 +8,8 @@ A relayer pays the gas of relayed claims; direct claims pay their own.
 
 | Path | Contents |
 |---|---|
-| [`contracts/`](contracts/) | `L1Escrow_v1.sol`, the escrow (UUPS proxy, owned by a timelock whose proposer, executor and canceller is a Safe; the Safe is also the guardian, who can pause the claims at once), `ZilToken.sol` and the Groth16 verifier, with their Foundry tests |
-| [`scripts/`](scripts/) | `deploy.sh` (timelock, escrow and token), `governance.sh` (the Safe's timelock calls: the root, corrections, unpausing, upgrades), `rehearse.sh` (everything end to end on anvil or a mainnet fork) |
+| [`contracts/`](contracts/) | `L1Escrow_v1.sol`, the escrow (UUPS proxy, owned by a timelock whose proposer, executor and canceller is a Safe; the Safe is also the guardian, who can pause the claims, or freeze one key's for a time, at once), `ZilToken.sol` and the Groth16 verifier, with their Foundry tests |
+| [`scripts/`](scripts/) | `deploy.sh` (timelock, escrow and token), `governance.sh` (the Safe's timelock calls: the root, corrections, unpausing, upgrades; and its calls as guardian: pausing, freezing one key), `rehearse.sh` (everything end to end on anvil or a mainnet fork) |
 | [`relayer/`](relayer/README.md) | the relayer: validates claims, queues them while gas is above its ceiling, and sends them in batches through Multicall3; it also serves the claim app |
 | [`app/`](app/README.md) | the Flutter claim app |
 | [`snapshot/`](snapshot/README.md) | `zil-snapshot`: compiles the migration list from a Zilliqa 2 checkpoint and a zq2 node's database, builds the escrow's Merkle tree, and lets holders fetch, verify and prove from the published files |
