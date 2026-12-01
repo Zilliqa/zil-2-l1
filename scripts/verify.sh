@@ -3,9 +3,11 @@
 # implementation (with the Groth16 verifier it inherits), the escrow's ERC1967 proxy and ZilToken. Run it from the
 # commit that was deployed, so the build matches the deployed bytecode.
 #
-# Before submitting anything, `forge verify-bytecode` compares each contract's creation and runtime bytecode with
-# this build; a contract that does not match exactly stops the script, so nothing is published as a partial match.
-# A contract that a verifier already has is skipped there.
+# Before submitting anything, it compiles each contract from the exact input it would submit (forge's standard JSON
+# input, with solc as foundry.toml pins it) and compares the result plus the constructor arguments, byte for byte,
+# with the contract's deployment transaction (found through Etherscan). The bytecode ends with the compiler's metadata
+# hash, which covers the exact sources and settings, so an exact match is what Etherscan needs for an exact match and
+# Sourcify for a full one; any difference stops the script before anything is published.
 #
 # Environment:
 #   RPC                Ethereum JSON-RPC endpoint of the chain the deployment is on (mainnet or Sepolia)
@@ -18,7 +20,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 CONTRACTS=$(cd "$HERE/../contracts" && pwd)
 : "${RPC:?RPC is required}" "${ETHERSCAN_API_KEY:?ETHERSCAN_API_KEY is required}"
 DEPLOYMENT=$(realpath "${DEPLOYMENT:-deployment.json}")
-VERIFIERS=${VERIFIERS:-etherscan sourcify}
+VERIFIERS=${VERIFIERS-etherscan sourcify}
 fail() { echo "VERIFY FAILED: $*" >&2; exit 1; }
 
 CHAIN=$(cast chain-id --rpc-url "$RPC")
@@ -43,25 +45,67 @@ CONTRACT_LIST=(
 
 cd "$CONTRACTS"
 forge build -q
+SOLC_VERSION=$(sed -n 's/^solc_version = "\(.*\)"/\1/p' foundry.toml)
+SOLC=
+for d in "$HOME/.local/share/svm" "$HOME/.svm"; do
+  [ -x "$d/$SOLC_VERSION/solc-$SOLC_VERSION" ] && { SOLC=$d/$SOLC_VERSION/solc-$SOLC_VERSION; break; }
+done
+[ -n "$SOLC" ] || fail "solc $SOLC_VERSION not found (forge build installs it)"
 export ETHERSCAN_API_KEY
 
-echo "== checking the deployed bytecode against this build (nothing is published yet)"
+creation_tx() {   # <address> -> its creation transaction's hash, from Etherscan
+  curl -fsS "https://api.etherscan.io/v2/api?chainid=$CHAIN&module=contract&action=getcontractcreation&contractaddresses=$1&apikey=$ETHERSCAN_API_KEY" \
+    | jq -er '.result[0].txHash'
+}
+
+echo "== compiling what would be submitted and comparing it with the deployments (nothing is published yet)"
+lower() { tr 'A-F' 'a-f'; }
 for c in "${CONTRACT_LIST[@]}"; do
   IFS='|' read -r addr name args <<< "$c"
-  report=$(forge verify-bytecode "$addr" "$name" --rpc-url "$RPC" --constructor-args "$args" \
-    --etherscan-api-key "$ETHERSCAN_API_KEY" --json) || fail "$name at $addr: forge verify-bytecode failed"
-  # one result per bytecode type (creation, runtime); each must be a full match
-  echo "$report" | jq -e 'all(.[]; .match_type == "full")' > /dev/null \
-    || fail "$name at $addr does not fully match this build: $(echo "$report" | jq -c '[.[] | {bytecode_type, match_type}]')"
-  echo "$name at $addr: full match"
+  file=${name%%:*} contract=${name##*:}
+  input_json=$(forge verify-contract --show-standard-json-input "$addr" "$name" --chain "$CHAIN") \
+    || fail "$name: forge could not build its verification input"
+  built=$(echo "$input_json" | jq '.settings.outputSelection = {"*": {"*": ["evm.bytecode.object"]}}' | "$SOLC" --standard-json \
+    | jq -er --arg f "$file" --arg c "$contract" '.contracts[$f][$c].evm.bytecode.object') || fail "$name: solc failed"
+  tx=$(creation_tx "$addr") || fail "$name at $addr: Etherscan does not know its creation transaction yet; try again in a minute"
+  [ "$(cast tx --rpc-url "$RPC" "$tx" input | lower)" = "0x$(echo "$built${args#0x}" | lower)" ] \
+    || fail "$name at $addr: its deployment ($tx) is not what the submitted source compiles to with these arguments"
+  echo "$name at $addr: the submitted source compiles to its deployment ($tx)"
 done
+
+SOLC_LONG=$("$SOLC" --version | sed -n 's/^Version: \([0-9.]*+commit\.[0-9a-f]*\).*/\1/p')
+# Sourcify through its v2 API (forge 1.2's client uses the retired one), with the same standard JSON input as the
+# check above; an exact match is required, a partial one fails the script
+sourcify() {   # <address> <path:Contract>
+  local addr=$1 name=$2 req job status match
+  req=$(forge verify-contract --show-standard-json-input "$addr" "$name" --chain "$CHAIN" \
+    | jq --arg v "$SOLC_LONG" --arg c "$name" --arg tx "$(creation_tx "$addr")" \
+      '{stdJsonInput: ., compilerVersion: $v, contractIdentifier: $c, creationTransactionHash: $tx}')
+  # through stdin: the escrow's input (~280 KB) is longer than a single command-line argument may be
+  job=$(echo "$req" | curl -fsS -X POST -H 'content-type: application/json' --data-binary @- \
+    "https://sourcify.dev/server/v2/verify/$CHAIN/$addr" | jq -er .verificationId) || fail "$name at $addr: Sourcify refused the submission"
+  for _ in $(seq 60); do
+    status=$(curl -fsS "https://sourcify.dev/server/v2/verify/$job")
+    [ "$(echo "$status" | jq -r .isJobCompleted)" = true ] && break
+    sleep 5
+  done
+  match=$(echo "$status" | jq -r '.contract.match // empty')
+  [ "$match" = exact_match ] \
+    || fail "$name at $addr on Sourcify: ${match:-no match} $(echo "$status" | jq -c '.error // empty')"
+  echo "$name at $addr: exact match on Sourcify"
+}
 
 for v in $VERIFIERS; do
   echo "== publishing on $v"
   for c in "${CONTRACT_LIST[@]}"; do
     IFS='|' read -r addr name args <<< "$c"
-    forge verify-contract "$addr" "$name" --chain "$CHAIN" --verifier "$v" --constructor-args "$args" \
-      --watch --retries 10 --delay 15 || fail "$name at $addr on $v"
+    case "$v" in
+      etherscan)
+        forge verify-contract "$addr" "$name" --chain "$CHAIN" --verifier etherscan --constructor-args "$args" \
+          --watch --retries 10 --delay 15 || fail "$name at $addr on Etherscan" ;;
+      sourcify) sourcify "$addr" "$name" ;;
+      *) fail "unknown verifier $v" ;;
+    esac
   done
 done
-echo "published on: $VERIFIERS. On Etherscan, mark $PROXY as a proxy (\"Is this a proxy?\") to show the escrow's functions."
+[ -n "$VERIFIERS" ] && echo "published on: $VERIFIERS. On Etherscan, mark $PROXY as a proxy (\"Is this a proxy?\") to show the escrow's functions."
