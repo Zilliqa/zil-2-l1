@@ -201,6 +201,29 @@ contract L1EscrowTest {
         escrow.sweepUnallocated(OWNER, 1);
     }
 
+    /// Without an owner nobody could set the root, correct an entitlement, upgrade or lift a pause, which the
+    /// guardian could still start.
+    function test_ownershipCannotBeRenounced() public {
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.OwnerRequired.selector);
+        escrow.renounceOwnership();
+
+        vm.prank(STRANGER);
+        vm.expectRevert(L1Escrow.OwnerRequired.selector);
+        escrow.renounceOwnership();
+
+        _setRoot();
+        vm.prank(GUARDIAN);
+        escrow.pause();
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.OwnerRequired.selector);
+        escrow.renounceOwnership();
+
+        require(escrow.owner() == OWNER, "the owner changed");
+        vm.prank(OWNER);
+        escrow.unpause();
+    }
+
     // --- root ---
 
     function test_setRootOnceByOwnerAndBackedByBalance() public {

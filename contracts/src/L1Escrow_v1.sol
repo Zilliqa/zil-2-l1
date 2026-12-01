@@ -120,6 +120,7 @@ contract L1Escrow is
     error ExceedsCap(uint256 unallocated);
     error BalanceChanged(uint256 current);
     error NotGuardian();
+    error OwnerRequired();
 
     /// @param token The migrated ZIL (ZilToken), whose whole supply is minted to the proxy.
     /// @param claimWindow How far in the future an EIP-712 claim's deadline may lie, in seconds (e.g. 7 days), so a
@@ -240,6 +241,13 @@ contract L1Escrow is
         L1EscrowStorage storage $ = _s();
         emit GuardianSet($.guardian, guardian_);
         $.guardian = guardian_;
+    }
+
+    /// @notice Always reverts: the escrow needs an owner. Only the owner sets the root, corrects entitlements,
+    ///         releases unallocated ZIL, upgrades and resumes the claims, which the guardian could still pause.
+    ///         Ownership moves to a new owner in two steps (`transferOwnership`, `acceptOwnership`).
+    function renounceOwnership() public pure override {
+        revert OwnerRequired();
     }
 
     /// @notice Commits the migration list. Once only: corrections go through `setEntitlement`, so no published
