@@ -151,24 +151,15 @@ void main() {
     expect(wallet.chainId, '0x${EscrowConfig.chainId.toRadixString(16)}');
   });
 
-  test('an EVM account signs for the Ethereum escrow and its calldata carries the leaf', () async {
+  test('an EVM account claims directly from its wallet: no signature, and the calldata carries the leaf', () async {
     final (flow, wallet, entitlements, balances) = await _connected(_signer);
     flow.continueFlow(); // account type: individual
-    flow.continueFlow(); // calldata: reads the leaf, then signs
+    flow.continueFlow(); // calldata: reads the leaf
     await _settle();
 
-    final domain = wallet.typedData!['domain']! as Map<String, Object?>;
-    expect(domain['name'], 'L1Escrow');
-    expect(domain['chainId'], EscrowConfig.chainId);
-    expect(domain['verifyingContract'], EscrowConfig.address);
-    final deadline = (wallet.typedData!['message']! as Map<String, Object?>)['deadline']! as int;
-    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    expect(deadline - now, closeTo(EscrowConfig.claimLifetime.inSeconds, 5));
+    expect(wallet.typedData, isNull);
     expect(entitlements.accounts, [_signer]);
-    expect(
-      flow.individualCalldata,
-      ClaimCalldata.encodeSigned(account: _signer, deadline: deadline, signature: _Wallet.signature, leaf: _leaf),
-    );
+    expect(flow.individualCalldata, ClaimCalldata.encodeDirect(leaf: _leaf));
 
     flow.continueFlow(); // confirmation: the entitlement from the list files
     await _settle();
@@ -178,7 +169,41 @@ void main() {
     await _settle();
     await flow.submitWithWallet();
     expect(wallet.sentTo, EscrowConfig.address);
-    expect(wallet.sentData, flow.individualCalldata);
+    expect(wallet.sentData, ClaimCalldata.encodeDirect(leaf: _leaf));
+    expect(wallet.typedData, isNull);
+  });
+
+  test('an EVM account\'s Gasless Submission signs a claim for the Ethereum escrow and sends it to the relayer', () async {
+    Map<String, dynamic>? sent;
+    final relayer = ManualSubmissionService(
+      client: MockClient((request) async {
+        sent = ((jsonDecode(request.body) as Map<String, dynamic>)['params'] as List)[0] as Map<String, dynamic>;
+        return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
+      }),
+    );
+    final (flow, wallet, _, _) = await _connected(_signer, relayer: relayer);
+    flow.continueFlow(); // account type: individual
+    flow.continueFlow(); // calldata
+    await _settle();
+    flow.continueFlow(); // confirmation
+    await _settle();
+    flow.continueFlow(); // submission
+    await _settle();
+    await flow.submitManually();
+
+    final domain = wallet.typedData!['domain']! as Map<String, Object?>;
+    expect(domain['name'], 'L1Escrow');
+    expect(domain['chainId'], EscrowConfig.chainId);
+    expect(domain['verifyingContract'], EscrowConfig.address);
+    final deadline = (wallet.typedData!['message']! as Map<String, Object?>)['deadline']! as int;
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    expect(deadline - now, closeTo(EscrowConfig.claimLifetime.inSeconds, 5));
+    expect(flow.claimDeadline, deadline);
+    expect(sent, {
+      'from': _signer,
+      'to': _signer,
+      'data': ClaimCalldata.encodeSigned(account: _signer, deadline: deadline, signature: _Wallet.signature, leaf: _leaf),
+    });
   });
 
   test('a legacy account submits the ZKP app proof with its source account\'s leaf', () async {
