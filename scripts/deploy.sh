@@ -4,8 +4,9 @@
 # the claims without the delay), and ZilToken, which mints the whole supply to the proxy. No root is set: claims open when the Safe schedules the first root through the timelock and
 # executes it after the delay (scripts/governance.sh).
 #
-# The implementation, the proxy and the token are created from one deployer in that nonce order, so their addresses
-# are known before any of them exists: the implementation needs the token's address, the token the proxy's.
+# The timelock, the implementation, the proxy and the token are created from one deployer in that nonce order, so
+# their addresses are known before any of them exists: the implementation needs the token's address, the token the
+# proxy's.
 #
 # Environment:
 #   RPC            Ethereum JSON-RPC endpoint
@@ -15,6 +16,8 @@
 #   CLAIM_WINDOW   how far ahead an EIP-712 claim's deadline may lie, in seconds [604800, 7 days]; at least the
 #                  claim app's 6-day claim lifetime (EscrowConfig.claimLifetime in app/lib/config.dart), or its claims would revert
 #   OUT            where to write the addresses [deployment.json]
+#   VERIFY         1: publish the source code on Etherscan and Sourcify afterwards (scripts/verify.sh, which needs
+#                  ETHERSCAN_API_KEY; mainnet and Sepolia only) [0]
 # Prints the addresses and writes them to OUT as JSON.
 set -euo pipefail
 
@@ -32,25 +35,36 @@ lower() { tr 'A-F' 'a-f'; }
 DEPLOYER=$(cast wallet address --private-key "$DEPLOYER_KEY")
 [ "$(cast code --rpc-url "$RPC" "$SAFE")" != 0x ] || echo "warning: $SAFE has no code (not a Safe)" >&2
 
-create() {   # <contract path:name> [constructor args...] -> address
-  local what=$1; shift
+create() {   # <nonce> <contract path:name> [constructor args...] -> address
+  local nonce=$1 what=$2; shift 2
   local args=()
   [ $# -gt 0 ] && args=(--constructor-args "$@")
-  (cd "$CONTRACTS" && forge create --broadcast --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" --json "$what" "${args[@]}") \
-    | jq -r .deployedTo
+  # the nonce is given, not fetched: a load-balanced RPC can return a stale one, which would resend a used nonce
+  local addr
+  addr=$(cd "$CONTRACTS" && forge create --broadcast --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" --nonce "$nonce" \
+    --json "$what" "${args[@]}" | jq -r .deployedTo)
+  # the next deployment's gas estimate must see this contract: wait until the RPC (possibly load-balanced) has its code
+  local seen=0
+  for _ in $(seq 60); do [ "$(cast code --rpc-url "$RPC" "$addr")" != 0x ] && { seen=1; break; }; sleep 2; done
+  [ $seen = 1 ] || fail "no code at $addr on $RPC"
+  echo "$addr"
 }
 
-TIMELOCK=$(create lib/openzeppelin-contracts/contracts/governance/TimelockController.sol:TimelockController \
-  "$MIN_DELAY" "[$SAFE]" "[$SAFE]" 0x0000000000000000000000000000000000000000)
-
-NONCE=$(cast nonce --rpc-url "$RPC" "$DEPLOYER")
+# the nonce is read once, before the first transaction: a load-balanced RPC can answer a later read from a node that
+# has not seen the last transaction yet, which would shift every predicted address
+NONCE=$(cast nonce --block pending --rpc-url "$RPC" "$DEPLOYER")
 at() { cast compute-address "$DEPLOYER" --nonce "$1" | awk '{print $NF}'; }
-IMPL_AT=$(at "$NONCE"); PROXY_AT=$(at $((NONCE + 1))); TOKEN_AT=$(at $((NONCE + 2)))
+TIMELOCK_AT=$(at "$NONCE"); IMPL_AT=$(at $((NONCE + 1))); PROXY_AT=$(at $((NONCE + 2))); TOKEN_AT=$(at $((NONCE + 3)))
 
-IMPL=$(create src/L1Escrow_v1.sol:L1Escrow "$TOKEN_AT" "$CLAIM_WINDOW")
-PROXY=$(create lib/openzeppelin-contracts/contracts/proxy/ERC1967/ERC1967Proxy.sol:ERC1967Proxy \
+TIMELOCK=$(create "$NONCE" lib/openzeppelin-contracts/contracts/governance/TimelockController.sol:TimelockController \
+  "$MIN_DELAY" "[$SAFE]" "[$SAFE]" 0x0000000000000000000000000000000000000000)
+[ "$(echo "$TIMELOCK" | lower)" = "$(echo "$TIMELOCK_AT" | lower)" ] \
+  || fail "timelock at $TIMELOCK, expected $TIMELOCK_AT (another transaction from the deployer?)"
+
+IMPL=$(create $((NONCE + 1)) src/L1Escrow_v1.sol:L1Escrow "$TOKEN_AT" "$CLAIM_WINDOW")
+PROXY=$(create $((NONCE + 2)) lib/openzeppelin-contracts/contracts/proxy/ERC1967/ERC1967Proxy.sol:ERC1967Proxy \
   "$IMPL" "$(cast calldata 'initialize(address,address)' "$TIMELOCK" "$SAFE")")
-TOKEN=$(create src/ZilToken.sol:ZilToken "$PROXY")
+TOKEN=$(create $((NONCE + 3)) src/ZilToken.sol:ZilToken "$PROXY")
 [ "$(echo "$IMPL $PROXY $TOKEN" | lower)" = "$(echo "$IMPL_AT $PROXY_AT $TOKEN_AT" | lower)" ] \
   || fail "addresses $IMPL $PROXY $TOKEN, expected $IMPL_AT $PROXY_AT $TOKEN_AT (another transaction from the deployer?)"
 
@@ -83,3 +97,7 @@ jq -n --arg timelock "$TIMELOCK" --arg escrow "$PROXY" --arg impl "$IMPL" --arg 
   --argjson chainId "$(cast chain-id --rpc-url "$RPC")" \
   '{chainId: $chainId, escrow: $escrow, implementation: $impl, token: $token, timelock: $timelock, safe: $safe,
     minDelay: $minDelay, zkDomain: $chainId, claimWindow: $window}' | tee "$OUT"
+
+if [ "${VERIFY:-0}" = 1 ]; then
+  RPC=$RPC DEPLOYMENT=$OUT "$HERE/verify.sh"
+fi

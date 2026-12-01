@@ -28,7 +28,7 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
 | Path | What | Language / tooling |
 |---|---|---|
 | `contracts/` | `L1Escrow_v1.sol`, `ZilToken.sol`, the Groth16 verifier; tests and the shared Merkle fixture (`test/fixtures/merkle.json`); OpenZeppelin v5.7 as submodules in `lib/` | Foundry (GPL-3.0) |
-| `scripts/` | `deploy.sh`, `governance.sh` (schedule, execute or cancel the Safe's timelock calls; pause; accept ownership), `rehearse.sh` (end to end on anvil or a mainnet fork) | Bash, cast |
+| `scripts/` | `deploy.sh`, `verify.sh` (Etherscan and Sourcify, after a bytecode check), `governance.sh` (schedule, execute or cancel the Safe's timelock calls; pause; accept ownership), `rehearse.sh` (end to end on anvil or a mainnet fork) | Bash, cast |
 | `relayer/` | the relayer: `zil_sendTransaction` on `/rpc`, local checks (Merkle proof, minimum, signature or proof), one pending claim and one request a day per account, batches through Multicall3 under a gas ceiling; serves the app | Rust (axum, alloy) |
 | `app/` | the claim app: wallet linking, EIP-712 signing, the ZKP app's calldata, Merkle proofs from the published shards, submission with the wallet or the relayer | Flutter (web) |
 | `snapshot/` | `zil-snapshot`: compiles the list from a Zilliqa 2 checkpoint and a zq2 node's database, `merkle` writes the published files; holders' tools: `fetch`, `verify`, `proof` (also a legacy account's ZK claim) | Rust |
