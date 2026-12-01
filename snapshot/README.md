@@ -106,8 +106,9 @@ Holders check the published list with the same binary, which needs neither a che
 - `verify <dir>`, offline: reads every shard (each must hold only 32-byte keys of its own prefix, in ascending
   order, with non-zero amounts), recomputes the shard roots and the root, and compares them with `top.txt`, which the
   claim app proves against, and with `root.json`'s root, total and entries. `--escrow <address> --eth-rpc <url>`
-  also compares the root with the escrow's; it is the only online option. It fails on any difference and takes about
-  2 s for the test compilation.
+  also compares the root with the escrow's, and the total with the one that root was set with (the escrow's `RootSet`
+  event; its `outstanding` moves with every claim); it is the only online option. It fails on any difference and
+  takes about 2 s for the test compilation.
 - `proof <address|key> <dir|snapshot.csv>`, offline: rebuilds the tree from the fetched files or from the list itself
   and prints the root, the total, the account's key, entitlement and proof, and the calldata of a direct claim
   (`claim(uint256,bytes32[])`), which pays the account that sends it. The output is JSON, for `jq`. With the list
