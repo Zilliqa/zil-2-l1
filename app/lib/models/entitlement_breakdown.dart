@@ -13,7 +13,7 @@ class EntitlementBreakdown {
     'Unclaimed staking rewards',
     'Unpaid validator commission',
     'Liquid staking tokens, valued in ZIL',
-    'Held for the account in the Zilliqa 2 escrow',
+    'Moved to the Zilliqa 2 escrow: the legacy account\'s balance and its Zilliqa 1 stake, pending withdrawals, unclaimed rewards and validator commissions',
   ];
 
   final List<BigInt> amounts;

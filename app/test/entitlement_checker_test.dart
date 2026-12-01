@@ -136,7 +136,7 @@ void main() {
       );
       expect(text, contains('Where it comes from:'));
       expect(text, contains('• Wallet balance: 2 ZIL'));
-      expect(text, contains('• Held for the account in the Zilliqa 2 escrow: 3 ZIL'));
+      expect(text, contains('• Moved to the Zilliqa 2 escrow: the legacy account\'s balance and its Zilliqa 1 stake, pending withdrawals, unclaimed rewards and validator commissions: 3 ZIL'));
       expect(text, isNot(contains('Staked')));
       expect(
         describeEntitlement(Entitlement(claimable: BigInt.zero, leaf: leaf, overridden: true, breakdown: breakdown)),
