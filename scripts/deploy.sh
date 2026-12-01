@@ -12,7 +12,7 @@
 #   RPC            Ethereum JSON-RPC endpoint
 #   DEPLOYER_KEY   private key of the deployer (pays the gas; has no role afterwards)
 #   SAFE           the Safe: the timelock's proposer, executor and canceller
-#   MIN_DELAY      the timelock's minimum delay in seconds [3600]
+#   MIN_DELAY      the timelock's minimum delay in seconds [172800, 48 h]
 #   CLAIM_WINDOW   how far ahead an EIP-712 claim's deadline may lie, in seconds [604800, 7 days]; at least the
 #                  claim app's 6-day claim lifetime (EscrowConfig.claimLifetime in app/lib/config.dart), or its claims would revert
 #   FREEZE_WINDOW  how long the guardian's freeze stops the claims of one key, in seconds [604800, 7 days]; longer than
@@ -26,7 +26,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 CONTRACTS=$(cd "$HERE/../contracts" && pwd)
 : "${RPC:?RPC is required}" "${DEPLOYER_KEY:?DEPLOYER_KEY is required}" "${SAFE:?SAFE is required}"
-MIN_DELAY=${MIN_DELAY:-3600}
+MIN_DELAY=${MIN_DELAY:-172800}
 CLAIM_WINDOW=${CLAIM_WINDOW:-604800}
 FREEZE_WINDOW=${FREEZE_WINDOW:-604800}
 OUT=${OUT:-deployment.json}
