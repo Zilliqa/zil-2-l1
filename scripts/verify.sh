@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Publishes the source code of a deployment (deploy.sh's JSON) on Etherscan and Sourcify: the timelock, the L1Escrow
-# implementation (with the Groth16 verifier it inherits), the escrow's ERC1967 proxy and ZilToken. Run it from the
-# commit that was deployed, so the build matches the deployed bytecode.
+# implementation (with the Groth16 verifier it inherits), the escrow's ERC1967 proxy and ZilToken, and on Etherscan
+# links the proxy to the implementation. Run it from the commit that was deployed, so the build matches the deployed
+# bytecode.
 #
 # Before submitting anything, it compiles each contract from the exact input it would submit (forge's standard JSON
 # input, with solc as foundry.toml pins it) and compares the result plus the constructor arguments, byte for byte,
@@ -108,4 +109,18 @@ for v in $VERIFIERS; do
     esac
   done
 done
-[ -n "$VERIFIERS" ] && echo "published on: $VERIFIERS. On Etherscan, mark $PROXY as a proxy (\"Is this a proxy?\") to show the escrow's functions."
+if [[ " $VERIFIERS " == *" etherscan "* ]]; then
+  # link the proxy to its implementation, so its page offers "Read as Proxy" / "Write as Proxy" with the escrow's ABI
+  guid=$(curl -fsS -X POST "https://api.etherscan.io/v2/api?chainid=$CHAIN&module=contract&action=verifyproxycontract&apikey=$ETHERSCAN_API_KEY" \
+    --data-urlencode "address=$PROXY" --data-urlencode "expectedimplementation=$IMPL" | jq -er .result) \
+    || fail "Etherscan refused to link the proxy $PROXY"
+  result=
+  for _ in $(seq 20); do
+    sleep 5
+    result=$(curl -fsS "https://api.etherscan.io/v2/api?chainid=$CHAIN&module=contract&action=checkproxyverification&guid=$guid&apikey=$ETHERSCAN_API_KEY" | jq -r .result)
+    [[ "$result" == *"successfully updated"* ]] && break
+  done
+  [[ "$result" == *"successfully updated"* ]] || fail "Etherscan did not link the proxy $PROXY: $result"
+  echo "Etherscan: $PROXY is linked to its implementation (Read/Write as Proxy)"
+fi
+[ -n "$VERIFIERS" ] && echo "published on: $VERIFIERS"
