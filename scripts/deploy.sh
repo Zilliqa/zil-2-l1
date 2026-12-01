@@ -15,6 +15,8 @@
 #   CLAIM_WINDOW   how far ahead an EIP-712 claim's deadline may lie, in seconds [604800, 7 days]; at least the
 #                  claim app's 6-day claim lifetime (EscrowConfig.claimLifetime in app/lib/config.dart), or its claims would revert
 #   OUT            where to write the addresses [deployment.json]
+#   VERIFY         1: publish the source code on Etherscan and Sourcify afterwards (scripts/verify.sh, which needs
+#                  ETHERSCAN_API_KEY; mainnet and Sepolia only) [0]
 # Prints the addresses and writes them to OUT as JSON.
 set -euo pipefail
 
@@ -83,3 +85,7 @@ jq -n --arg timelock "$TIMELOCK" --arg escrow "$PROXY" --arg impl "$IMPL" --arg 
   --argjson chainId "$(cast chain-id --rpc-url "$RPC")" \
   '{chainId: $chainId, escrow: $escrow, implementation: $impl, token: $token, timelock: $timelock, safe: $safe,
     minDelay: $minDelay, zkDomain: $chainId, claimWindow: $window}' | tee "$OUT"
+
+if [ "${VERIFY:-0}" = 1 ]; then
+  RPC=$RPC DEPLOYMENT=$OUT "$HERE/verify.sh"
+fi
