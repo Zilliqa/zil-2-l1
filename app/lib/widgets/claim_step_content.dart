@@ -270,9 +270,9 @@ class _UserInputsStep extends StatelessWidget {
             ),
         ] else if (flow.accountType == ClaimAccountType.individual) ...[
           StepHeading(
-            title: 'Generate your claim calldata',
+            title: 'Your claim',
             description: [
-              'Your connected wallet will sign a time-limited EIP-712 claim authorization. The resulting calldata can be submitted to the Ethereum escrow contract.\nIf the claim does not get processed by the deadline, you may submit another claim at a later time.',
+              'Your claim pays your entitlement to the connected account. Submit it from your wallet, which pays the gas in ETH, or choose Gasless Submission in the last step: your wallet then signs a time-limited authorization, and the relayer submits the claim and pays the gas.',
             ],
           ),
           const SizedBox(height: 20),
@@ -286,7 +286,7 @@ class _UserInputsStep extends StatelessWidget {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 ),
                 SizedBox(width: 10),
-                Text('Waiting for wallet signature...'),
+                Text('Reading your entitlement...'),
               ],
             ),
           ],
@@ -302,7 +302,7 @@ class _UserInputsStep extends StatelessWidget {
                   ? null
                   : flow.generateIndividualClaimCalldata,
               icon: const Icon(Icons.refresh_rounded),
-              label: const Text('Try signing again'),
+              label: const Text('Try again'),
             ),
           ],
           if (flow.individualCalldata case final calldata?) ...[

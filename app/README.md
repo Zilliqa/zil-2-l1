@@ -18,17 +18,19 @@ holds the public RPC endpoints, which are free and rate-limited; replace them wh
 
 - **Link Wallet:** the app discovers EIP-6963 browser wallets, requests account access via EIP-1193, switches the
   wallet to the escrow's chain and follows account changes.
-- **Account Type:** Individual (an EVM account, which signs its own claim) or Legacy (a Zilliqa account with a
+- **Account Type:** Individual (an EVM account, which claims for itself) or Legacy (a Zilliqa account with a
   Schnorr key, which proves ownership with the ZKP app).
-- **Call Data:** an individual claim reads the account's leaf and Merkle proof, then asks the wallet for an EIP-712
-  signature of `Claim(address account,uint64 deadline)` in the `L1Escrow` domain, with a deadline 6 days ahead, so a
-  claim outlives the relayer's queue while gas is above its ceiling. A legacy claim takes the ZKP app's calldata
-  (`claim(uint256[2],uint256[2][2],uint256[2],uint256[4])`) and checks its selector, its domain (the app's chain ID, as the
-  escrow requires) and that its destination is the linked wallet.
+- **Call Data:** an individual claim reads the account's leaf and Merkle proof and builds the direct claim,
+  `claim(leafAmount, proof)`, which pays the account that sends it; nothing is signed. A legacy claim takes the ZKP
+  app's calldata (`claim(uint256[2],uint256[2][2],uint256[2],uint256[4])`) and checks its selector, its domain (the
+  app's chain ID, as the escrow requires) and that its destination is the linked wallet.
 - **Confirmation:** the source and destination accounts, the entitlement and the claim calldata.
 - **Submission:** the calldata and the escrow's address to copy; **Submit on Ethereum** sends the claim from the
   linked wallet, which pays the gas (enabled when the account holds ETH and claims are not paused); **Gasless
   Submission** sends it to the relayer, which submits it and pays the gas, for entitlements of at least 1,000 ZIL.
+  For an individual claim, the wallet then first signs an EIP-712 `Claim(address account,uint64 deadline)` in the
+  `L1Escrow` domain, with a deadline 6 days ahead, so the claim outlives the relayer's queue while gas is above its
+  ceiling.
 
 Every claim carries the account's leaf and Merkle proof. The app computes them from the account's shard and the top
 file that `zil-snapshot merkle` publishes under `MIGRATION_LIST_URL` (`shards/<prefix>.csv`, `top.txt`), and refuses

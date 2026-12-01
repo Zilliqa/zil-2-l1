@@ -6,6 +6,7 @@ import '../config.dart';
 import '../models/claim_account_type.dart';
 import '../models/claim_draft.dart';
 import '../models/legacy_claim_calldata.dart';
+import '../models/merkle_proof.dart';
 import '../models/network_balance.dart';
 import '../models/claim_step.dart';
 import '../models/claim_calldata.dart';
@@ -44,6 +45,7 @@ class ClaimFlowService extends ChangeNotifier {
   String? _individualCalldataError;
   String? _individualCalldata;
   int? _claimDeadline;
+  LeafProof? _individualLeaf;
   /// The entitlement of the claim's source account, with the leaf its claim carries.
   Entitlement? _entitlement;
   String? _entitlementError;
@@ -242,6 +244,7 @@ class ClaimFlowService extends ChangeNotifier {
       _walletName = null;
       _individualCalldataError = null;
       _individualCalldata = null;
+      _individualLeaf = null;
       _claimDeadline = null;
       _invalidateEntitlement();
       _invalidateSubmission();
@@ -267,6 +270,7 @@ class ClaimFlowService extends ChangeNotifier {
       _invalidateEntitlement();
       _isGeneratingIndividualCalldata = false;
       _individualCalldata = null;
+      _individualLeaf = null;
       _claimDeadline = null;
       _individualCalldataError = null;
       _invalidateSubmission();
@@ -276,6 +280,7 @@ class ClaimFlowService extends ChangeNotifier {
       _walletAddress = accounts.first;
       _isGeneratingIndividualCalldata = false;
       _individualCalldata = null;
+      _individualLeaf = null;
       _claimDeadline = null;
       _individualCalldataError = null;
       _walletError = null;
@@ -400,13 +405,16 @@ class ClaimFlowService extends ChangeNotifier {
       return;
     }
 
-    await _runSubmission(toRelayer: true, () {
+    await _runSubmission(toRelayer: true, () async {
       final String from;
       final String to;
+      var data = calldata;
       switch (_accountType) {
         case ClaimAccountType.individual:
           from = account;
           to = account;
+          // the relayer sends the claim, so the account authorizes it with a signature
+          data = await _signedIndividualClaim(account);
         case ClaimAccountType.legacy:
           // the accounts come from the ZKP app's calldata; `calldata` is its re-encoding with the leaf
           final legacyCalldata = LegacyClaimCalldata.tryParse(_legacyCalldata);
@@ -423,9 +431,42 @@ class ClaimFlowService extends ChangeNotifier {
         endpoint: EscrowConfig.relayerUrl,
         from: from,
         to: to,
-        data: calldata,
+        data: data,
       );
     });
+  }
+
+  /// The account's claim for the relayer: an EIP-712 authorization of `Claim(account, deadline)` with a deadline
+  /// [EscrowConfig.claimLifetime] ahead, so the claim outlives the relayer's queue while gas is above its ceiling.
+  Future<String> _signedIndividualClaim(String account) async {
+    final deadline = DateTime.now().millisecondsSinceEpoch ~/ 1000 + EscrowConfig.claimLifetime.inSeconds;
+    final signature = await _walletConnector.signTypedData(
+      account: account,
+      typedData: {
+        'types': {
+          'EIP712Domain': [
+            {'name': 'name', 'type': 'string'},
+            {'name': 'version', 'type': 'string'},
+            {'name': 'chainId', 'type': 'uint256'},
+            {'name': 'verifyingContract', 'type': 'address'},
+          ],
+          'Claim': [
+            {'name': 'account', 'type': 'address'},
+            {'name': 'deadline', 'type': 'uint64'},
+          ],
+        },
+        'primaryType': 'Claim',
+        'domain': {
+          'name': EscrowConfig.eip712Name,
+          'version': '1',
+          'chainId': EscrowConfig.chainId,
+          'verifyingContract': EscrowConfig.address,
+        },
+        'message': {'account': account, 'deadline': deadline},
+      },
+    );
+    _claimDeadline = deadline;
+    return ClaimCalldata.encodeSigned(account: account, deadline: deadline, signature: signature, leaf: _individualLeaf);
   }
 
   Future<void> _runSubmission(Future<String> Function() submit, {bool toRelayer = false}) async {
@@ -521,6 +562,7 @@ class ClaimFlowService extends ChangeNotifier {
     _isGeneratingIndividualCalldata = true;
     _individualCalldataError = null;
     _individualCalldata = null;
+    _individualLeaf = null;
     _claimDeadline = null;
     notifyListeners();
 
@@ -531,48 +573,16 @@ class ClaimFlowService extends ChangeNotifier {
       if (entitlement.claimable == BigInt.zero) {
         throw StateError('This account has nothing to claim.');
       }
-      final deadline = DateTime.now().millisecondsSinceEpoch ~/ 1000 + EscrowConfig.claimLifetime.inSeconds;
-      final signature = await _walletConnector.signTypedData(
-        account: account,
-        typedData: {
-          'types': {
-            'EIP712Domain': [
-              {'name': 'name', 'type': 'string'},
-              {'name': 'version', 'type': 'string'},
-              {'name': 'chainId', 'type': 'uint256'},
-              {'name': 'verifyingContract', 'type': 'address'},
-            ],
-            'Claim': [
-              {'name': 'account', 'type': 'address'},
-              {'name': 'deadline', 'type': 'uint64'},
-            ],
-          },
-          'primaryType': 'Claim',
-          'domain': {
-            'name': EscrowConfig.eip712Name,
-            'version': '1',
-            'chainId': EscrowConfig.chainId,
-            'verifyingContract': EscrowConfig.address,
-          },
-          'message': {'account': account, 'deadline': deadline},
-        },
-      );
-
-      if (_isDisposed || attempt != _claimSigningAttempt) return;
       if (_walletAddress?.toLowerCase() != account.toLowerCase() ||
           _accountType != ClaimAccountType.individual) {
         return;
       }
-      _individualCalldata = ClaimCalldata.encodeSigned(
-        account: account,
-        deadline: deadline,
-        signature: signature,
-        leaf: entitlement.leaf,
-      );
-      _claimDeadline = deadline;
+      // a direct claim pays the account that sends it: no signature; the relayer's claim is signed when it is chosen
+      _individualLeaf = entitlement.leaf;
+      _individualCalldata = ClaimCalldata.encodeDirect(leaf: entitlement.leaf);
     } catch (error) {
       if (_isDisposed || attempt != _claimSigningAttempt) return;
-      _individualCalldataError = 'Could not generate claim calldata: $error';
+      _individualCalldataError = 'Could not read your entitlement: $error';
     } finally {
       if (!_isDisposed && attempt == _claimSigningAttempt) {
         _isGeneratingIndividualCalldata = false;
@@ -597,6 +607,7 @@ class ClaimFlowService extends ChangeNotifier {
     _walletError = null;
     _individualCalldataError = null;
     _individualCalldata = null;
+    _individualLeaf = null;
     _claimDeadline = null;
     _entitlement = null;
     _entitlementError = null;

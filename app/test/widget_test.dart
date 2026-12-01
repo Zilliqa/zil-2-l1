@@ -164,7 +164,7 @@ void main() {
     await tester.ensureVisible(find.text('Continue'));
     await tester.tap(find.text('Continue'));
     await tester.pumpAndSettle();
-    expect(find.text('Generate your claim calldata'), findsOneWidget);
+    expect(find.text('Your claim'), findsOneWidget);
     expect(find.text('Claim account'), findsNothing);
     expect(
       find.text('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'),
@@ -172,30 +172,11 @@ void main() {
     );
     final continueButton = find.widgetWithText(FilledButton, 'Continue');
     expect(tester.widget<FilledButton>(continueButton).onPressed, isNotNull);
-    expect(
-      walletConnector.signedAccount,
-      '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd',
-    );
-    final signedData = walletConnector.signedTypedData!;
-    expect(signedData['primaryType'], 'Claim');
-    expect(signedData['domain'], {
-      'name': 'L1Escrow',
-      'version': '1',
-      'chainId': EscrowConfig.chainId,
-      'verifyingContract': EscrowConfig.address,
-    });
-    final message = signedData['message']! as Map<String, Object?>;
-    expect(message['account'], '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd');
-    expect(
-      message['deadline'],
-      inInclusiveRange(
-        DateTime.now().millisecondsSinceEpoch ~/ 1000 + EscrowConfig.claimLifetime.inSeconds - 1,
-        DateTime.now().millisecondsSinceEpoch ~/ 1000 + EscrowConfig.claimLifetime.inSeconds + 1,
-      ),
-    );
+    // a direct claim: nothing to sign
+    expect(walletConnector.signedTypedData, isNull);
     expect(tester.widget<FilledButton>(continueButton).onPressed, isNotNull);
     expect(find.text('Claim calldata'), findsOneWidget);
-    expect(find.text(walletConnector.signatureCalldata), findsOneWidget);
+    expect(find.text(ClaimCalldata.encodeDirect(leaf: _leaf)), findsOneWidget);
     await tester.ensureVisible(find.text('Continue'));
     await tester.tap(find.text('Continue'));
     await tester.pumpAndSettle();
@@ -209,9 +190,9 @@ void main() {
     expect(find.text('To'), findsOneWidget);
     expect(find.text('Entitlement'), findsOneWidget);
     expect(find.text('1000000000000000000 wei (1 ZIL)'), findsOneWidget);
-    // read when signing (the leaf) and on the confirmation (the entitlement)
+    // read for the claim (the leaf) and on the confirmation (the entitlement)
     expect(entitlements.accounts, everyElement('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'));
-    expect(find.text(walletConnector.signatureCalldata), findsOneWidget);
+    expect(find.text(ClaimCalldata.encodeDirect(leaf: _leaf)), findsOneWidget);
 
     await tester.tap(find.text('Continue'));
     await tester.pumpAndSettle();
@@ -407,7 +388,8 @@ void main() {
     await tester.tap(find.text('Submit on Ethereum'));
     await tester.pumpAndSettle();
     expect(walletConnector.submittedTo, EscrowConfig.address);
-    expect(walletConnector.submittedData, walletConnector.signatureCalldata);
+    expect(walletConnector.submittedData, ClaimCalldata.encodeDirect(leaf: _leaf));
+    expect(walletConnector.signedTypedData, isNull);
     expect(walletConnector.switchedChainId, EscrowConfig.chainId);
     expect(find.textContaining('Transaction submitted.'), findsOneWidget);
 
@@ -472,14 +454,6 @@ class _FakeWalletConnector implements WalletConnector {
   Map<String, Object?>? signedTypedData;
   String? signedAccount;
   static final signature = '0x${List.filled(65, '11').join()}';
-  String get signatureCalldata => ClaimCalldata.encodeSigned(
-    account: signedAccount!,
-    deadline:
-        (signedTypedData!['message']! as Map<String, Object?>)['deadline']!
-            as int,
-    signature: signature,
-    leaf: _leaf,
-  );
 
   void emitAccountsChanged(List<String> accounts) {
     _onAccountsChanged?.call(accounts);
