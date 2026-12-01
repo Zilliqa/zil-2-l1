@@ -12,9 +12,11 @@
 #   RPC            Ethereum JSON-RPC endpoint
 #   DEPLOYER_KEY   private key of the deployer (pays the gas; has no role afterwards)
 #   SAFE           the Safe: the timelock's proposer, executor and canceller
-#   MIN_DELAY      the timelock's minimum delay in seconds [3600]
+#   MIN_DELAY      the timelock's minimum delay in seconds [172800, 48 h]
 #   CLAIM_WINDOW   how far ahead an EIP-712 claim's deadline may lie, in seconds [604800, 7 days]; at least the
 #                  claim app's 6-day claim lifetime (EscrowConfig.claimLifetime in app/lib/config.dart), or its claims would revert
+#   FREEZE_WINDOW  how long the guardian's freeze stops the claims of one key, in seconds [604800, 7 days]; longer than
+#                  MIN_DELAY, so that a correction of the key can be scheduled and executed before the freeze ends
 #   OUT            where to write the addresses [deployment.json]
 #   VERIFY         1: publish the source code on Etherscan and Sourcify afterwards (scripts/verify.sh, which needs
 #                  ETHERSCAN_API_KEY; mainnet and Sepolia only) [0]
@@ -24,12 +26,15 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 CONTRACTS=$(cd "$HERE/../contracts" && pwd)
 : "${RPC:?RPC is required}" "${DEPLOYER_KEY:?DEPLOYER_KEY is required}" "${SAFE:?SAFE is required}"
-MIN_DELAY=${MIN_DELAY:-3600}
+MIN_DELAY=${MIN_DELAY:-172800}
 CLAIM_WINDOW=${CLAIM_WINDOW:-604800}
+FREEZE_WINDOW=${FREEZE_WINDOW:-604800}
 OUT=${OUT:-deployment.json}
 fail() { echo "CHECK FAILED: $*" >&2; exit 1; }
 lower() { tr 'A-F' 'a-f'; }
 [ "$CLAIM_WINDOW" -ge 518400 ] || fail "CLAIM_WINDOW $CLAIM_WINDOW is shorter than the claim app's 6-day claim lifetime"
+[ "$FREEZE_WINDOW" -gt "$MIN_DELAY" ] \
+  || fail "FREEZE_WINDOW $FREEZE_WINDOW is not longer than MIN_DELAY $MIN_DELAY: a frozen key's correction could not be executed in time"
 
 
 DEPLOYER=$(cast wallet address --private-key "$DEPLOYER_KEY")
@@ -61,7 +66,7 @@ TIMELOCK=$(create "$NONCE" lib/openzeppelin-contracts/contracts/governance/Timel
 [ "$(echo "$TIMELOCK" | lower)" = "$(echo "$TIMELOCK_AT" | lower)" ] \
   || fail "timelock at $TIMELOCK, expected $TIMELOCK_AT (another transaction from the deployer?)"
 
-IMPL=$(create $((NONCE + 1)) src/L1Escrow_v1.sol:L1Escrow "$TOKEN_AT" "$CLAIM_WINDOW")
+IMPL=$(create $((NONCE + 1)) src/L1Escrow_v1.sol:L1Escrow "$TOKEN_AT" "$CLAIM_WINDOW" "$FREEZE_WINDOW")
 PROXY=$(create $((NONCE + 2)) lib/openzeppelin-contracts/contracts/proxy/ERC1967/ERC1967Proxy.sol:ERC1967Proxy \
   "$IMPL" "$(cast calldata 'initialize(address,address)' "$TIMELOCK" "$SAFE")")
 TOKEN=$(create $((NONCE + 3)) src/ZilToken.sol:ZilToken "$PROXY")
@@ -76,6 +81,7 @@ call() { cast call --rpc-url "$RPC" "$@" | cut -d' ' -f1; }
 [ "$(call "$PROXY" 'TOKEN()(address)' | lower)" = "$(echo "$TOKEN" | lower)" ] || fail "escrow token"
 [ "$(call "$PROXY" 'DOMAIN()(uint256)')" = "$(cast chain-id --rpc-url "$RPC")" ] || fail "ZK domain"
 [ "$(call "$PROXY" 'CLAIM_WINDOW()(uint64)')" = "$CLAIM_WINDOW" ] || fail "claim window"
+[ "$(call "$PROXY" 'FREEZE_WINDOW()(uint64)')" = "$FREEZE_WINDOW" ] || fail "freeze window"
 [ "$(call "$PROXY" 'root()(bytes32)')" = 0x0000000000000000000000000000000000000000000000000000000000000000 ] || fail "root is set"
 [ "$(call "$TOKEN" 'balanceOf(address)(uint256)' "$PROXY")" = "$(call "$TOKEN" 'totalSupply()(uint256)')" ] || fail "escrow holds the supply"
 [ "$(call "$TIMELOCK" 'getMinDelay()(uint256)')" = "$MIN_DELAY" ] || fail "timelock delay"
@@ -93,10 +99,10 @@ cast send -q --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$IMPL" 'initialize(
   && fail "implementation can be initialized"
 
 jq -n --arg timelock "$TIMELOCK" --arg escrow "$PROXY" --arg impl "$IMPL" --arg token "$TOKEN" --arg safe "$SAFE" \
-  --argjson minDelay "$MIN_DELAY" --argjson window "$CLAIM_WINDOW" \
+  --argjson minDelay "$MIN_DELAY" --argjson window "$CLAIM_WINDOW" --argjson freeze "$FREEZE_WINDOW" \
   --argjson chainId "$(cast chain-id --rpc-url "$RPC")" \
   '{chainId: $chainId, escrow: $escrow, implementation: $impl, token: $token, timelock: $timelock, safe: $safe,
-    minDelay: $minDelay, zkDomain: $chainId, claimWindow: $window}' | tee "$OUT"
+    minDelay: $minDelay, zkDomain: $chainId, claimWindow: $window, freezeWindow: $freeze}' | tee "$OUT"
 
 if [ "${VERIFY:-0}" = 1 ]; then
   RPC=$RPC DEPLOYMENT=$OUT "$HERE/verify.sh"

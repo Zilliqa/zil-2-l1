@@ -27,7 +27,10 @@ import {Groth16Verifier} from "./verifier.sol";
 ///         that nor a correction can take the escrow below what is still owed.
 ///
 ///         In an emergency the guardian pauses the claims at once (`pause`); only the owner, through the timelock's
-///         delay, unpauses them. Governance (the root, corrections, sweeps, upgrades) is not paused.
+///         delay, unpauses them. Governance (the root, corrections, sweeps, upgrades) is not paused. The guardian
+///         can also stop the claims of a single key (`freeze`) for FREEZE_WINDOW, long enough for a correction of
+///         that key to pass the timelock's delay: a reduction scheduled in public could otherwise be outrun by a
+///         claim.
 /// @dev UUPS proxy (ERC-1967), owned by a TimelockController whose proposer, executor and canceller is a Safe; the Safe
 ///      is also the guardian. The token is an
 ///      immutable of the implementation. Leaves use OpenZeppelin's standard double hash,
@@ -57,13 +60,18 @@ contract L1Escrow is
     /// @notice How far in the future an EIP-712 claim's deadline may lie.
     uint64 public immutable CLAIM_WINDOW;
 
+    /// @notice How long the guardian's freeze stops a key's claims.
+    uint64 public immutable FREEZE_WINDOW;
+
     bytes32 public constant CLAIM_TYPEHASH =
         keccak256("Claim(address account,uint64 deadline)");
 
-    /// @notice A key's state once it no longer follows its leaf: a corrected amount, or 0 after a claim.
+    /// @notice A key's state once it no longer follows its leaf: a corrected amount, or 0 after a claim. In the same
+    ///         storage slot, until when the guardian's freeze stops the key's claims.
     struct Override {
         uint128 amount; // unclaimed
         bool set; // replaces the leaf (corrected or claimed)
+        uint64 frozenUntil; // no claim before this time; not 0: the guardian's freeze is used until the next correction
     }
 
     /// @custom:storage-location erc7201:zilliqa.l1escrow.storage
@@ -98,6 +106,7 @@ contract L1Escrow is
         uint256 amount
     );
     event GuardianSet(address previous, address guardian);
+    event Frozen(bytes32 indexed accountKey, uint64 until);
     event EntitlementConfigured(
         address sender,
         uint256 current,
@@ -120,18 +129,25 @@ contract L1Escrow is
     error ExceedsCap(uint256 unallocated);
     error BalanceChanged(uint256 current);
     error NotGuardian();
+    error OwnerRequired();
+    error KeyFrozen(uint64 until);
+    error FreezeUsed();
 
     /// @param token The migrated ZIL (ZilToken), whose whole supply is minted to the proxy.
     /// @param claimWindow How far in the future an EIP-712 claim's deadline may lie, in seconds (e.g. 7 days), so a
     ///        signed claim outlives the relayer's queue while gas is above its ceiling.
+    /// @param freezeWindow How long the guardian's freeze stops a key's claims, in seconds: longer than the timelock's
+    ///        delay, so that a correction of the key can be scheduled and executed before the freeze ends.
     /// @custom:oz-upgrades-unsafe-allow constructor state-variable-immutable
     constructor(
         IERC20 token,
-        uint64 claimWindow
+        uint64 claimWindow,
+        uint64 freezeWindow
     ) {
         require(address(token) != address(0), ZeroAddress());
         TOKEN = token;
         CLAIM_WINDOW = claimWindow;
+        FREEZE_WINDOW = freezeWindow;
         _disableInitializers();
     }
 
@@ -177,6 +193,11 @@ contract L1Escrow is
         return balance > owed ? balance - owed : 0;
     }
 
+    /// @notice Until when the claims of a key are frozen; 0 or a time that has passed: they are not.
+    function frozenUntil(bytes32 accountKey) external view returns (uint64) {
+        return _s().overrides[accountKey].frozenUntil;
+    }
+
     /// @notice A key's override: its unclaimed amount, and whether it replaces the leaf.
     function overrideOf(
         bytes32 accountKey
@@ -186,7 +207,7 @@ contract L1Escrow is
     }
 
     /// @notice What a key can claim now: its override's amount if it has one, otherwise `leafAmount` if the proof
-    ///         shows that leaf, otherwise 0.
+    ///         shows that leaf, otherwise 0. A pause or a freeze of the key (`frozenUntil`) does not change it.
     function claimable(
         bytes32 accountKey,
         uint256 leafAmount,
@@ -242,6 +263,27 @@ contract L1Escrow is
         $.guardian = guardian_;
     }
 
+    /// @notice Stops the claims of one key at once, for FREEZE_WINDOW, so that a correction of the key can wait for the
+    ///         timelock's delay without the key claiming first; every other key keeps claiming. Only the guardian,
+    ///         and once per key: the freeze ends by itself, and only a correction of the key (`setEntitlement`) ends
+    ///         it earlier or allows another.
+    function freeze(bytes32 accountKey) external {
+        L1EscrowStorage storage $ = _s();
+        require(msg.sender == $.guardian, NotGuardian());
+        Override storage o = $.overrides[accountKey];
+        require(o.frozenUntil == 0, FreezeUsed());
+        uint64 until = uint64(block.timestamp) + FREEZE_WINDOW;
+        o.frozenUntil = until;
+        emit Frozen(accountKey, until);
+    }
+
+    /// @notice Always reverts: the escrow needs an owner. Only the owner sets the root, corrects entitlements,
+    ///         releases unallocated ZIL, upgrades and resumes the claims, which the guardian could still pause.
+    ///         Ownership moves to a new owner in two steps (`transferOwnership`, `acceptOwnership`).
+    function renounceOwnership() public pure override {
+        revert OwnerRequired();
+    }
+
     /// @notice Commits the migration list. Once only: corrections go through `setEntitlement`, so no published
     ///         proof ever goes stale. `total` is the list's sum; the escrow must hold at least that much.
     function setRoot(bytes32 root_, uint256 total) external onlyOwner {
@@ -269,7 +311,7 @@ contract L1Escrow is
     ///         one; otherwise `leafAmount`, proven by `proof`, for a key in the list; otherwise 0 (pass leafAmount 0
     ///         and no proof). `expected` must equal it, so a claim that lands first makes the correction revert
     ///         instead of paying twice. An increase must be covered by the unallocated part; a reduction returns
-    ///         the difference to it.
+    ///         the difference to it. A correction ends the key's freeze and lets the guardian freeze the key again.
     /// @dev A key that has a leaf but is corrected as if it had none keeps its leaf amount in `outstanding`, which
     ///      then overstates what is owed: the safe direction.
     function setEntitlement(
@@ -301,6 +343,7 @@ contract L1Escrow is
         $.outstanding = $.outstanding - current + amount;
         o.amount = uint128(amount);
         o.set = true;
+        o.frozenUntil = 0;
         emit EntitlementConfigured(msg.sender, current, amount, accountKey);
     }
 
@@ -404,6 +447,8 @@ contract L1Escrow is
         L1EscrowStorage storage $ = _s();
         bytes32 key = _key(account);
         Override storage o = $.overrides[key];
+        uint64 until = o.frozenUntil;
+        require(block.timestamp >= until, KeyFrozen(until));
         if (o.set) {
             amount = o.amount;
         } else {

@@ -4,10 +4,17 @@
 #
 #   governance.sh schedule|execute|cancel <action> [args]
 #   governance.sh pause
+#   governance.sh freeze <key>
 #   governance.sh accept-ownership
 #
 # pause is the Safe's call to the escrow itself, as its guardian: it stops all claims at once, without the timelock.
 # Claims resume only through the timelock (unpause).
+#
+# freeze is the guardian's call too: it stops the claims of one key at once, for the escrow's FREEZE_WINDOW, while
+# every other key keeps claiming. It is for a correction that lowers the key's entitlement: scheduled in public, the
+# correction would otherwise be outrun by a claim. Send the freeze and the correction's schedule in one Safe
+# transaction. No call ends a freeze: it runs out, or the key's correction ends it when it executes, and only a
+# correction lets the guardian freeze the key again.
 #
 # Ownership moves in two steps (Ownable2Step): the timelock schedules and executes transfer-ownership <new owner>,
 # which only names the pending owner; the timelock stays the owner until the new owner calls acceptOwnership() on the
@@ -32,9 +39,20 @@
 #   set-guardian <address>                      setGuardian(address): who can pause
 #   transfer-ownership <address>                transferOwnership(address): names the pending owner
 #
+# schedule set-entitlement only takes a correction that matches the key's entitlement as it is now. The escrow cannot
+# tell a key that is not in the list from a listed key passed without its leaf: that correction would replace the leaf,
+# leave its amount in `outstanding` for good, and still execute after the key has claimed, paying both. So:
+#   - <expected> must be the key's unclaimed amount now: its override's amount; otherwise its leaf's; otherwise 0.
+#   - A key without an override takes <leafAmount> and <proof> if it is in the list (the escrow checks them), and is
+#     passed without them only if it is not in the list. That is looked up in LIST with zil-snapshot; the list's root
+#     must be the escrow's, so corrections are scheduled once the root is set.
+#
 # Environment: RPC, DEPLOYMENT (deploy.sh's JSON) [deployment.json]; DELAY for schedule [the timelock's minimum
 # delay; the first root is scheduled with DELAY=172800, 48 h]; SALT [0x0…0]: a schedule and its execute must use the
-# same, and repeating an identical call needs a new one.
+# same, and repeating an identical call needs a new one. LIST, for scheduling a correction of a key that has no
+# override and is passed without a leaf: the migration list, as its published files (a directory, as zil-snapshot
+# merkle or fetch writes it) or as the list itself (snapshot.csv); ZIL_SNAPSHOT, the binary that reads it
+# [../snapshot/target/release/zil-snapshot, built with cargo build --release in snapshot/].
 # Without SEND_KEY or UNLOCKED it prints the transaction for the Safe ({to, value, data}); SEND_KEY=<key> sends it from
 # that key and UNLOCKED=1 sends it as the Safe on a node that impersonates it (anvil), both for rehearsals.
 set -euo pipefail
@@ -43,13 +61,41 @@ set -euo pipefail
 DEPLOYMENT=${DEPLOYMENT:-deployment.json}
 SALT=${SALT:-0x0000000000000000000000000000000000000000000000000000000000000000}
 PREDECESSOR=0x0000000000000000000000000000000000000000000000000000000000000000
+ZIL_SNAPSHOT=${ZIL_SNAPSHOT:-$(cd "$(dirname "$0")" && pwd)/../snapshot/target/release/zil-snapshot}
 usage() { sed -n "2,$(( $(grep -n '^set -euo pipefail' "$0" | cut -d: -f1) - 1 ))p" "$0" >&2; exit 2; }
+die() { echo "governance.sh: $*" >&2; exit 1; }
 [ $# -ge 1 ] || usage
 ESCROW=$(jq -r .escrow "$DEPLOYMENT")
 TIMELOCK=$(jq -r .timelock "$DEPLOYMENT")
 SAFE=$(jq -r .safe "$DEPLOYMENT")
 
-escrow_call() { cast call --rpc-url "$RPC" "$ESCROW" "$1" | cut -d' ' -f1; }
+escrow_call() { cast call --rpc-url "$RPC" "$ESCROW" "$@" | cut -d' ' -f1; }
+is_key() { [[ $1 =~ ^0x[0-9a-fA-F]{64}$ ]] || die "<key> is keccak256(address), 32 bytes (cast keccak <address>), not $1"; }
+word() { cast abi-encode 'f(uint256)' "$1"; }   # an amount as cast reads it (decimal, hex, 1e21), as one 32-byte word
+check_correction() {   # <key> <expected> <amount> [<leafAmount> <proof>]: see "schedule set-entitlement" above
+  local key=$1 expected=$2 leaf=${4:-0} proof override current listed
+  proof=$(echo "${5:-[]}" | jq -c . | tr -d '"')
+  is_key "$key"
+  [ "$(escrow_call 'root()(bytes32)')" != 0x0000000000000000000000000000000000000000000000000000000000000000 ] \
+    || die "the escrow has no root yet: corrections are scheduled once it is set"
+  override=$(cast call --rpc-url "$RPC" "$ESCROW" 'overrideOf(bytes32)(uint256,bool)' "$key")
+  if [ "$(echo "$override" | sed -n 2p)" = true ]; then
+    current=$(echo "$override" | sed -n 1p | cut -d' ' -f1)
+  elif [ "$(word "$leaf")" != "$(word 0)" ]; then
+    current=$(cast call --rpc-url "$RPC" "$ESCROW" 'claimable(bytes32,uint256,bytes32[])(uint256)' "$key" "$leaf" "$proof" \
+      | cut -d' ' -f1)
+    [ "$(word "$current")" = "$(word "$leaf")" ] || die "<leafAmount> and <proof> are not the leaf of $key in the escrow's list"
+  else
+    [ -n "${LIST:-}" ] || die "$key has no override: LIST is needed to check that it is not in the list"
+    [ -x "$ZIL_SNAPSHOT" ] || die "no zil-snapshot at $ZIL_SNAPSHOT: build it (cd snapshot && cargo build --release) or set ZIL_SNAPSHOT"
+    listed=$("$ZIL_SNAPSHOT" proof "$key" "$LIST" --escrow "$ESCROW" --eth-rpc "$RPC" | jq -r .amount) \
+      || die "could not look $key up in $LIST: is it the list whose root the escrow holds?"
+    [ "$listed" = 0 ] || die "$key is in the list with $listed: pass that as <leafAmount>, with its <proof> (zil-snapshot proof)"
+    current=0
+  fi
+  [ "$(word "$expected")" = "$(word "$current")" ] \
+    || die "<expected> is $expected, but the unclaimed amount of $key is $current now"
+}
 direct() {   # <sender for UNLOCKED> <calldata>: a call straight to the escrow, not through the timelock
   if [ -n "${SEND_KEY:-}" ]; then
     cast send -q --rpc-url "$RPC" --private-key "$SEND_KEY" "$ESCROW" "$2"
@@ -65,6 +111,12 @@ case $1 in
     [ $# = 1 ] || usage
     direct "$SAFE" "$(cast calldata 'pause()')"
     echo "pause: paused=$(escrow_call 'paused()(bool)')"
+    exit 0 ;;
+  freeze)   # the Safe as guardian
+    [ $# = 2 ] || usage
+    is_key "$2"
+    direct "$SAFE" "$(cast calldata 'freeze(bytes32)' "$2")"
+    echo "freeze: $2 frozen until $(date -u -d "@$(escrow_call 'frozenUntil(bytes32)(uint64)' "$2")" '+%Y-%m-%d %H:%M UTC')"
     exit 0 ;;
   accept-ownership)   # the pending owner
     [ $# = 1 ] || usage
@@ -83,6 +135,7 @@ case $ACTION in
     TARGET=$ESCROW DATA=$(cast calldata 'setRoot(bytes32,uint256)' "$(jq -r .root "$1")" "$(jq -r .total "$1")") ;;
   set-entitlement)
     [ $# = 3 ] || [ $# = 5 ] || usage
+    [ "$PHASE" != schedule ] || check_correction "$@"
     TARGET=$ESCROW
     DATA=$(cast calldata 'setEntitlement(bytes32,uint256,uint256,uint256,bytes32[])' "$1" "$2" "$3" "${4:-0}" \
       "$(echo "${5:-[]}" | jq -c . | tr -d '"')") ;;

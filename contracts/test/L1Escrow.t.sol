@@ -84,6 +84,7 @@ contract L1EscrowTest {
     address private constant DESTINATION = 0x38467F10a56226E8147bD5C8977CeFC61A027B07;
     uint256 private constant ZQ2_CHAIN_ID = 32769;
     uint64 private constant WINDOW = 7 days;
+    uint64 private constant FREEZE = 5 days;
 
     uint256 private constant A_ACCOUNT = 1_000 ether; // the signing account, index 0
     uint256 private constant A_SOURCE = 2_000 ether; // the ZK fixture's account, index 1
@@ -118,7 +119,7 @@ contract L1EscrowTest {
     function _deploy() private returns (L1Escrow) {
         uint64 nonce = vm.getNonce(address(this));
         address predictedToken = _create(address(this), nonce + 2);
-        L1Escrow implementation = new L1Escrow(IERC20(predictedToken), WINDOW);
+        L1Escrow implementation = new L1Escrow(IERC20(predictedToken), WINDOW, FREEZE);
         ERC1967Proxy proxy = new ERC1967Proxy(
             address(implementation),
             abi.encodeCall(L1Escrow.initialize, (OWNER, GUARDIAN))
@@ -152,6 +153,7 @@ contract L1EscrowTest {
     function test_settingsAndTypedDataDomain() public view {
         require(escrow.DOMAIN() == 1, "ZK domain");
         require(escrow.CLAIM_WINDOW() == WINDOW, "claim window");
+        require(escrow.FREEZE_WINDOW() == FREEZE, "freeze window");
         (, string memory name, string memory version, uint256 chainId, address verifying, , ) = escrow.eip712Domain();
         require(keccak256(bytes(name)) == keccak256("L1Escrow"), "EIP-712 name");
         require(keccak256(bytes(version)) == keccak256("1"), "EIP-712 version");
@@ -163,13 +165,13 @@ contract L1EscrowTest {
         vm.expectRevert(Initializable.InvalidInitialization.selector);
         escrow.initialize(STRANGER, STRANGER);
 
-        L1Escrow implementation = new L1Escrow(IERC20(address(token)), WINDOW);
+        L1Escrow implementation = new L1Escrow(IERC20(address(token)), WINDOW, FREEZE);
         vm.expectRevert(Initializable.InvalidInitialization.selector);
         implementation.initialize(STRANGER, STRANGER);
     }
 
     function test_upgradeRequiresOwner() public {
-        L1Escrow next = new L1Escrow(IERC20(address(token)), WINDOW);
+        L1Escrow next = new L1Escrow(IERC20(address(token)), WINDOW, FREEZE);
         vm.prank(STRANGER);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
         escrow.upgradeToAndCall(address(next), "");
@@ -199,6 +201,29 @@ contract L1EscrowTest {
         vm.prank(OWNER);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, OWNER));
         escrow.sweepUnallocated(OWNER, 1);
+    }
+
+    /// Without an owner nobody could set the root, correct an entitlement, upgrade or lift a pause, which the
+    /// guardian could still start.
+    function test_ownershipCannotBeRenounced() public {
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.OwnerRequired.selector);
+        escrow.renounceOwnership();
+
+        vm.prank(STRANGER);
+        vm.expectRevert(L1Escrow.OwnerRequired.selector);
+        escrow.renounceOwnership();
+
+        _setRoot();
+        vm.prank(GUARDIAN);
+        escrow.pause();
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.OwnerRequired.selector);
+        escrow.renounceOwnership();
+
+        require(escrow.owner() == OWNER, "the owner changed");
+        vm.prank(OWNER);
+        escrow.unpause();
     }
 
     // --- root ---
@@ -502,7 +527,7 @@ contract L1EscrowTest {
         require(!escrow.paused(), "paused at start");
 
         uint64 nonce = vm.getNonce(address(this));
-        L1Escrow implementation = new L1Escrow(IERC20(_create(address(this), nonce + 2)), WINDOW);
+        L1Escrow implementation = new L1Escrow(IERC20(_create(address(this), nonce + 2)), WINDOW, FREEZE);
         vm.expectRevert(L1Escrow.ZeroAddress.selector);
         new ERC1967Proxy(address(implementation), abi.encodeCall(L1Escrow.initialize, (OWNER, address(0))));
 
@@ -578,13 +603,114 @@ contract L1EscrowTest {
         escrow.setEntitlement(_key(direct), A_DIRECT, 1 ether, A_DIRECT, TestTree.proof(leaves, 2));
         vm.prank(OWNER);
         escrow.sweepUnallocated(STRANGER, 1 ether);
-        L1Escrow next = new L1Escrow(IERC20(address(token)), WINDOW);
+        L1Escrow next = new L1Escrow(IERC20(address(token)), WINDOW, FREEZE);
         vm.prank(OWNER);
         escrow.upgradeToAndCall(address(next), "");
 
         require(escrow.paused(), "still paused after the upgrade");
         require(escrow.guardian() == GUARDIAN, "guardian kept");
         require(escrow.claimable(_key(direct), 0, new bytes32[](0)) == 1 ether, "corrected");
+    }
+
+    // --- freeze ---
+
+    function test_onlyTheGuardianFreezesAKey() public {
+        _setRoot();
+        vm.prank(OWNER);
+        vm.expectRevert(L1Escrow.NotGuardian.selector);
+        escrow.freeze(_key(direct));
+        vm.prank(direct);
+        vm.expectRevert(L1Escrow.NotGuardian.selector);
+        escrow.freeze(_key(direct));
+
+        require(escrow.frozenUntil(_key(direct)) == 0, "frozen at start");
+        vm.prank(GUARDIAN);
+        escrow.freeze(_key(direct));
+        require(escrow.frozenUntil(_key(direct)) == block.timestamp + FREEZE, "frozen for the window");
+    }
+
+    function test_freezeStopsEveryClaimPathOfItsKeyOnly() public {
+        _setRoot();
+        bytes memory frozen = abi.encodeWithSelector(L1Escrow.KeyFrozen.selector, uint64(block.timestamp + FREEZE));
+        bytes32[3] memory keys = [_key(direct), _key(account), _key(SOURCE)];
+        for (uint256 i; i < keys.length; ++i) {
+            vm.prank(GUARDIAN);
+            escrow.freeze(keys[i]);
+        }
+
+        vm.prank(direct);
+        vm.expectRevert(frozen);
+        escrow.claim(A_DIRECT, TestTree.proof(leaves, 2));
+
+        uint64 deadline = uint64(block.timestamp + WINDOW);
+        bytes memory signature = _signClaim(account, deadline);
+        bytes32[] memory proof = TestTree.proof(leaves, 0);
+        vm.prank(RELAYER);
+        vm.expectRevert(frozen);
+        escrow.claim(account, deadline, signature, A_ACCOUNT, proof);
+
+        vm.expectRevert(frozen);
+        _claimZk(escrow, A_SOURCE, TestTree.proof(leaves, 1));
+
+        // the entitlements are as they were, and every other key claims
+        require(escrow.claimable(_key(direct), A_DIRECT, TestTree.proof(leaves, 2)) == A_DIRECT, "claimable changed");
+        (, bool set) = escrow.overrideOf(_key(direct));
+        require(!set, "a freeze is not an override");
+        require(escrow.outstanding() == TOTAL, "a frozen key was paid");
+        vm.prank(other);
+        escrow.claim(A_OTHER, TestTree.proof(leaves, 3));
+        require(token.balanceOf(other) == A_OTHER, "another key was stopped");
+    }
+
+    /// No transaction ends a freeze: it runs out, and the guardian has none left for the key until a correction.
+    function test_freezeEndsByItselfAndIsNotRenewed() public {
+        _setRoot();
+        bytes32[] memory proof = TestTree.proof(leaves, 2);
+        vm.prank(GUARDIAN);
+        escrow.freeze(_key(direct));
+        uint64 until = uint64(block.timestamp + FREEZE);
+
+        vm.prank(GUARDIAN);
+        vm.expectRevert(L1Escrow.FreezeUsed.selector);
+        escrow.freeze(_key(direct));
+
+        vm.warp(until - 1);
+        vm.prank(direct);
+        vm.expectRevert(abi.encodeWithSelector(L1Escrow.KeyFrozen.selector, until));
+        escrow.claim(A_DIRECT, proof);
+
+        vm.warp(until);
+        vm.prank(GUARDIAN);
+        vm.expectRevert(L1Escrow.FreezeUsed.selector);
+        escrow.freeze(_key(direct));
+        vm.prank(direct);
+        escrow.claim(A_DIRECT, proof);
+        require(token.balanceOf(direct) == A_DIRECT, "paid once the freeze ran out");
+    }
+
+    /// What a freeze is for: the key cannot claim before its correction lands, and the correction ends the freeze.
+    function test_correctionOfAFrozenKeyIsNotOutrunAndEndsTheFreeze() public {
+        _setRoot();
+        bytes32[] memory proof = TestTree.proof(leaves, 2);
+        vm.prank(GUARDIAN);
+        escrow.freeze(_key(direct));
+
+        vm.prank(direct);
+        vm.expectRevert(abi.encodeWithSelector(L1Escrow.KeyFrozen.selector, uint64(block.timestamp + FREEZE)));
+        escrow.claim(A_DIRECT, proof);
+
+        vm.warp(block.timestamp + 2 days); // a timelock's delay
+        vm.prank(OWNER);
+        escrow.setEntitlement(_key(direct), A_DIRECT, 10 ether, A_DIRECT, proof);
+        require(escrow.frozenUntil(_key(direct)) == 0, "the correction did not end the freeze");
+
+        vm.prank(direct);
+        escrow.claim(0, new bytes32[](0));
+        require(token.balanceOf(direct) == 10 ether, "paid the corrected amount");
+
+        vm.prank(GUARDIAN);
+        escrow.freeze(_key(direct)); // a correction allows another freeze
+        require(escrow.frozenUntil(_key(direct)) == block.timestamp + FREEZE, "not frozen again");
     }
 
     // --- unallocated ---

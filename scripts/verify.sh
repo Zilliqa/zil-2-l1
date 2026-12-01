@@ -32,13 +32,14 @@ esac
 [ "$(jq -r .chainId "$DEPLOYMENT")" = "$CHAIN" ] || fail "$DEPLOYMENT is for chain $(jq -r .chainId "$DEPLOYMENT"), the RPC is chain $CHAIN"
 get() { jq -er ".$1" "$DEPLOYMENT"; }
 TIMELOCK=$(get timelock) IMPL=$(get implementation) PROXY=$(get escrow) TOKEN=$(get token) SAFE=$(get safe)
-MIN_DELAY=$(get minDelay) CLAIM_WINDOW=$(get claimWindow)
+MIN_DELAY=$(get minDelay) CLAIM_WINDOW=$(get claimWindow) FREEZE_WINDOW=$(get freezeWindow)
 
 # address | contract | ABI-encoded constructor arguments, as deploy.sh created them
 CONTRACT_LIST=(
   "$TIMELOCK|lib/openzeppelin-contracts/contracts/governance/TimelockController.sol:TimelockController|$(cast abi-encode \
     'constructor(uint256,address[],address[],address)' "$MIN_DELAY" "[$SAFE]" "[$SAFE]" 0x0000000000000000000000000000000000000000)"
-  "$IMPL|src/L1Escrow_v1.sol:L1Escrow|$(cast abi-encode 'constructor(address,uint64)' "$TOKEN" "$CLAIM_WINDOW")"
+  "$IMPL|src/L1Escrow_v1.sol:L1Escrow|$(cast abi-encode 'constructor(address,uint64,uint64)' "$TOKEN" \
+    "$CLAIM_WINDOW" "$FREEZE_WINDOW")"
   "$PROXY|lib/openzeppelin-contracts/contracts/proxy/ERC1967/ERC1967Proxy.sol:ERC1967Proxy|$(cast abi-encode \
     'constructor(address,bytes)' "$IMPL" "$(cast calldata 'initialize(address,address)' "$TIMELOCK" "$SAFE")")"
   "$TOKEN|src/ZilToken.sol:ZilToken|$(cast abi-encode 'constructor(address)' "$PROXY")"
