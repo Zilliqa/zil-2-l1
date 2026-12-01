@@ -260,7 +260,7 @@ fn write_atomically(path: &Path, body: &[u8]) -> Result<()> {
 }
 
 /// The `merkle` stage: shards, top file and root of a migration list. Prints the root and the total.
-pub fn merkle_cmd(csv: &Path, dir: &Path) -> Result<()> {
+pub fn merkle_cmd(csv: &Path, dir: &Path, components: Option<&Path>) -> Result<()> {
     let list_sha256 = crate::sha256_file(csv)?;
     let tree = Tree::build(&list::read(csv)?)?;
     let shards = dir.join("shards");
@@ -280,6 +280,73 @@ pub fn merkle_cmd(csv: &Path, dir: &Path) -> Result<()> {
     std::fs::write(dir.join("root.json"), serde_json::to_string_pretty(&root_json(&tree, Some(&list_sha256)))? + "\n")?;
     println!("root {} total {} entries {}", tree.root, tree.total, tree.entries);
     eprintln!("{SHARDS} shards, top.txt, root.json -> {}", dir.display());
+    if let Some(path) = components {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let rows = breakdowns(&tree, &text)?;
+        let n: usize = rows.iter().map(Vec::len).sum();
+        write_breakdowns(dir, &rows)?;
+        eprintln!("{n} breakdowns in {SHARDS} components files -> {}", dir.join("components").display());
+    }
+    Ok(())
+}
+
+/// The breakdown columns of `components.tsv`, in its order; the published `components/<prefix>.csv` rows are
+/// `key,` followed by these amounts in wei.
+pub const BREAKDOWN: [&str; 7] = ["balance", "stake", "unbonding", "rewards", "commission", "lst_value", "escrow"];
+
+/// A shard's breakdowns: (key, the amounts in [BREAKDOWN] order), in key order.
+pub type ShardBreakdowns = Vec<(B256, [u128; 7])>;
+
+/// The breakdowns to publish, by shard: every row of `components.tsv` that is more than a balance, keyed like the
+/// list (no address). Each row's parts must add up to its total, and the total must be the key's amount in the list;
+/// a row whose key is not in the list (e.g. removed after the compilation) is left out.
+pub fn breakdowns(tree: &Tree, components_tsv: &str) -> Result<Vec<ShardBreakdowns>> {
+    let amounts: std::collections::HashMap<B256, U256> = tree.shards.iter().flatten().copied().collect();
+    let mut out = vec![Vec::new(); SHARDS];
+    let mut lines = components_tsv.lines();
+    let header: Vec<&str> = lines.next().context("components.tsv is empty")?.split('\t').collect();
+    ensure!(header.len() == 10 && header[2..9] == BREAKDOWN && header[0] == "key" && header[9] == "total",
+        "components.tsv: unexpected header {header:?}");
+    for (i, line) in lines.enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        ensure!(f.len() == 10, "components.tsv line {}: {} fields, expected 10", i + 2, f.len());
+        let key: B256 = f[0].parse().with_context(|| format!("components.tsv line {}: key", i + 2))?;
+        let mut parts = [0u128; 7];
+        for (c, v) in parts.iter_mut().enumerate() {
+            *v = f[2 + c].parse().with_context(|| format!("components.tsv line {}: {}", i + 2, BREAKDOWN[c]))?;
+        }
+        let total: u128 = f[9].parse().with_context(|| format!("components.tsv line {}: total", i + 2))?;
+        let sum = parts.iter().try_fold(0u128, |a, v| a.checked_add(*v)).context("components.tsv: overflow")?;
+        ensure!(sum == total, "components.tsv line {}: the parts add up to {sum}, not {total}", i + 2);
+        if parts[1..].iter().all(|v| *v == 0) {
+            continue; // a balance only: the total says it all
+        }
+        let Some(amount) = amounts.get(&key) else { continue };
+        ensure!(*amount == U256::from(total), "components.tsv line {}: total {total}, but the list has {amount}", i + 2);
+        out[shard_of(&key)].push((key, parts));
+    }
+    for s in &mut out {
+        s.sort_unstable_by_key(|(k, _)| *k);
+    }
+    Ok(out)
+}
+
+/// Writes `DIR/components/<prefix>.csv` for every shard, empty where no entry has a breakdown, so a reader can
+/// always open its account's file.
+fn write_breakdowns(dir: &Path, rows: &[ShardBreakdowns]) -> Result<()> {
+    let d = dir.join("components");
+    std::fs::create_dir_all(&d)?;
+    for (i, shard) in rows.iter().enumerate() {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(d.join(format!("{i:03x}.csv")))?);
+        for (k, parts) in shard {
+            let cols: Vec<String> = parts.iter().map(u128::to_string).collect();
+            writeln!(f, "{k},{}", cols.join(","))?;
+        }
+        f.flush()?;
+    }
     Ok(())
 }
 
@@ -453,6 +520,26 @@ mod tests {
     }
 
     #[test]
+    fn breakdowns_keep_more_than_a_balance_and_must_match_the_list() {
+        let list = entries(&[("0x1111111111111111111111111111111111111111", 10), ("0x2222222222222222222222222222222222222222", 7)]);
+        let tree = Tree::build(&list).unwrap();
+        let (k1, k2) = (list[0].key, list[1].key);
+        let header = "key\taddress\tbalance\tstake\tunbonding\trewards\tcommission\tlst_value\tescrow\ttotal";
+        let tsv = format!("{header}\n{k1}\t0x11\t4\t3\t0\t2\t0\t0\t1\t10\n{k2}\t\t7\t0\t0\t0\t0\t0\t0\t7\n");
+        let rows = breakdowns(&tree, &tsv).unwrap();
+        let all: Vec<_> = rows.iter().flatten().collect();
+        // the balance-only entry is left out
+        assert_eq!(all, vec![&(k1, [4, 3, 0, 2, 0, 0, 1])]);
+        assert_eq!(rows[shard_of(&k1)].len(), 1);
+
+        // parts that do not add up, and a total that differs from the list, are refused
+        let bad_sum = format!("{header}\n{k1}\t\t4\t3\t0\t2\t0\t0\t2\t10\n");
+        assert!(breakdowns(&tree, &bad_sum).is_err());
+        let bad_total = format!("{header}\n{k1}\t\t4\t3\t0\t2\t0\t0\t2\t11\n");
+        assert!(breakdowns(&tree, &bad_total).is_err());
+    }
+
+    #[test]
     fn refuses_zero_amounts_and_empty_lists() {
         assert!(Tree::build(&[]).is_err());
         assert!(Tree::build(&entries(&[("0x00000000000000000000000000000000000000aa", 0)])).is_err());
@@ -473,7 +560,7 @@ mod tests {
             .chain((1..=30u64).map(|i| format!("0x{:040x},{i}\n", i * 7919)))
             .collect();
         std::fs::write(dir.join("list.csv"), rows).unwrap();
-        merkle_cmd(&dir.join("list.csv"), &dir.join("out")).unwrap();
+        merkle_cmd(&dir.join("list.csv"), &dir.join("out"), None).unwrap();
         let tree = Tree::build(&list::read(&dir.join("list.csv")).unwrap()).unwrap();
         (dir.join("out"), tree)
     }

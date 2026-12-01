@@ -7,7 +7,7 @@ near-black, and a red-orange accent.
 
 ```sh
 # the migration list's Merkle files, bundled as assets (generated, not committed)
-zil-snapshot merkle <list.csv> merkle
+zil-snapshot merkle <list.csv> merkle --components <components.tsv>
 # or, for testing, a mock list of the ten well-known anvil accounts (tool/anvil.csv)
 tool/mock_merkle.sh
 
@@ -42,6 +42,11 @@ file of `zil-snapshot merkle`, bundled as assets in the directory it writes (`me
 and read with `rootBundle`, and refuses files that do not lead to the escrow's root. The claim carries the leaf even when the key has an override (the escrow
 then ignores it), because the relayer only accepts claims whose leaf is in the list. A legacy account's ZKP-app
 calldata is submitted with the source account's leaf appended.
+
+The landing page's check also shows where an entry's amount comes from (wallet balance, stake, unstaked ZIL not yet
+withdrawn, unclaimed rewards, validator commission, liquid staking tokens, the Zilliqa 2 escrow), from
+`merkle/components/<prefix>.csv` when the app was built with them. It shows the parts only when they add up to the
+list entry's amount, and not after a correction or a claim.
 
 The relayer serves the app and its JSON-RPC endpoint from the same origin, so Gasless Submission posts to `/rpc`
 (`zil_sendTransaction` with `from`, `to` and `data`). The relayer validates those fields and submits the claim with its

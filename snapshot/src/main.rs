@@ -110,7 +110,15 @@ enum Cmd {
     Aggregate,
     /// L1Escrow's Merkle tree of a migration list -> DIR/shards/<prefix>.csv, DIR/top.txt, DIR/root.json; prints
     /// the root and the total
-    Merkle { csv: PathBuf, dir: PathBuf },
+    Merkle {
+        csv: PathBuf,
+        dir: PathBuf,
+        /// the compilation's components.tsv: also writes DIR/components/<prefix>.csv, each entry's breakdown
+        /// (balance, stake, unbonding, rewards, commission, token value, escrow) for the entries that are more than
+        /// a balance, keyed like the list and without addresses
+        #[arg(long)]
+        components: Option<PathBuf>,
+    },
     /// Downloads a migration list's published files (shards/<prefix>.csv, top.txt, root.json) from URL into DIR, for
     /// `verify` and `proof` to read offline
     Fetch { url: String, dir: PathBuf },
@@ -377,8 +385,8 @@ async fn main() -> Result<()> {
             aggregate::run(&out, &c.accounts(), &c.addr_files())?;
             None
         }
-        Cmd::Merkle { csv, dir } => {
-            merkle::merkle_cmd(csv, dir)?;
+        Cmd::Merkle { csv, dir, components } => {
+            merkle::merkle_cmd(csv, dir, components.as_deref())?;
             None
         }
         Cmd::Fetch { url, dir } => {

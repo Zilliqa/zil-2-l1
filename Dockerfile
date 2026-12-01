@@ -2,7 +2,7 @@
 # librapidsnark requires >= trixie (will not link with bookworm)
 #
 # The app bundles the migration list's Merkle files, which are not committed: write them into app/merkle first:
-#   zil-snapshot merkle <list.csv> app/merkle
+#   zil-snapshot merkle <list.csv> app/merkle --components <components.tsv>
 #
 # Usage, from the repository root:
 #   docker build --build-arg ESCROW_ADDRESS=0x... -t relayer .

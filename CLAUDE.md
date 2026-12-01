@@ -75,8 +75,9 @@ DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAK
   starts anvil with `--chain-id 1`.
 - The relayer reads the escrow's root, `DOMAIN` and `CLAIM_WINDOW` only at startup: restart it after an executed
   upgrade. Its queue and 24 h allowances are in memory.
-- The app bundles the list's Merkle files as assets (`app/merkle/shards/<prefix>.csv`, `app/merkle/top.txt`;
-  generated, not committed): run `zil-snapshot merkle <list.csv> app/merkle` before `flutter build web` or
+- The app bundles the list's Merkle files as assets (`app/merkle/shards/<prefix>.csv`, `app/merkle/top.txt`, and the
+  breakdowns `app/merkle/components/<prefix>.csv`; generated, not committed): run
+  `zil-snapshot merkle <list.csv> app/merkle --components <components.tsv>` before `flutter build web` or
   `docker build`. An app built with another list's files refuses every lookup (the root does not match).
 - The app's settings are compile-time: `--dart-define=ESCROW_ADDRESS=…` (the default is a placeholder address) and
   `RELAYER_URL`, which must be the relayer's full URL when the app is not behind the relayer's origin (GitHub Pages;

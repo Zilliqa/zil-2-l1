@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
 import '../config.dart';
+import '../models/entitlement_breakdown.dart';
 import '../models/merkle_proof.dart';
 
 /// What an account can claim from the escrow now, and the leaf its claim must carry.
@@ -13,6 +14,7 @@ class Entitlement {
     required this.leaf,
     required this.overridden,
     this.paused = false,
+    this.breakdown,
   });
 
   /// The override's amount if the key has one, otherwise the leaf's amount, otherwise zero.
@@ -27,6 +29,10 @@ class Entitlement {
 
   /// The escrow's guardian paused the claims; they resume once governance unpauses them.
   final bool paused;
+
+  /// Where the list entry's amount comes from, for an entry that is more than a wallet balance; null otherwise, and
+  /// when the app was built without the components files.
+  final EntitlementBreakdown? breakdown;
 }
 
 abstract interface class EntitlementReader {
@@ -96,11 +102,29 @@ class EntitlementService implements EntitlementReader {
     if (override.length != 64) {
       throw const FormatException('The escrow returned an invalid override.');
     }
+    final breakdown = leaf == null ? null : await _breakdown(shard, MerkleProof.toHex(key), leaf.amount);
     if (override[63] != 0) {
       final amount = BigInt.parse(MerkleProof.toHex(override.sublist(0, 32)).substring(2), radix: 16);
-      return Entitlement(claimable: amount, leaf: leaf, overridden: true, paused: paused);
+      return Entitlement(claimable: amount, leaf: leaf, overridden: true, paused: paused, breakdown: breakdown);
     }
-    return Entitlement(claimable: leaf?.amount ?? BigInt.zero, leaf: leaf, overridden: false, paused: paused);
+    return Entitlement(
+      claimable: leaf?.amount ?? BigInt.zero,
+      leaf: leaf,
+      overridden: false,
+      paused: paused,
+      breakdown: breakdown,
+    );
+  }
+
+  /// The entry's breakdown from `merkle/components/<shard>.csv`; null when it has none, and when the app was built
+  /// without the components files (the lookup does not depend on them).
+  Future<EntitlementBreakdown?> _breakdown(String shard, String keyHex, BigInt total) async {
+    try {
+      final csv = await _bundle.loadString('merkle/components/$shard.csv');
+      return EntitlementBreakdown.find(csv: csv, keyHex: keyHex.toLowerCase(), total: total);
+    } on Object {
+      return null;
+    }
   }
 
   Future<String> _call(String data) async {

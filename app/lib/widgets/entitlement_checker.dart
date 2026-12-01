@@ -34,7 +34,14 @@ String describeEntitlement(Entitlement result) {
     text = 'Claimable: $amount (in the migration list; Merkle proof of ${leaf.proof.length} hashes verified '
         'against the escrow\'s root).';
   }
-  return result.paused ? '$text Claims are paused at the moment.' : text;
+  final withPaused = result.paused ? '$text Claims are paused at the moment.' : text;
+  // the breakdown explains the list entry; after a correction or a claim, the claimable amount is no longer its sum
+  final breakdown = result.breakdown;
+  if (breakdown == null || result.overridden) return withPaused;
+  final parts = breakdown.nonZero
+      .map((p) => '• ${p.$1}: ${NetworkBalance.success(p.$2).formattedAmount('ZIL')}')
+      .join('\n');
+  return '$withPaused\n\nWhere it comes from:\n$parts';
 }
 
 /// The read-only check on the landing page: anyone can look up an address's entitlement, without a wallet.
