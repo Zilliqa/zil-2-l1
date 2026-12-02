@@ -124,10 +124,11 @@ enum Cmd {
     Fetch { url: String, dir: PathBuf },
     /// Recomputes the Merkle root offline from a migration list's published files in DIR (as `fetch` writes them):
     /// checks every shard file, compares the shard roots with top.txt and the root with root.json, and, with
-    /// --escrow and --eth-rpc, with the escrow's root
+    /// --escrow and --eth-rpc, the root with the escrow's and the total with the one that root was set with
     Verify {
         dir: PathBuf,
-        /// L1Escrow's address: compare its root with the recomputed one (needs --eth-rpc)
+        /// L1Escrow's address: compare its root, and the total its root was set with (its RootSet event), with the
+        /// recomputed ones (needs --eth-rpc)
         #[arg(long, requires = "eth_rpc")]
         escrow: Option<String>,
         /// Ethereum JSON-RPC endpoint for --escrow

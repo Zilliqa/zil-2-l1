@@ -4,7 +4,8 @@
 #      -> zil-snapshot merkle
 #   2. deploy.sh (a test key acts as the Safe)
 #   3. the first root through the timelock with a 48 h delay: executing early fails, then time is warped; a holder's
-#      check: the published files are fetched over HTTP and the root recomputed from them offline equals the escrow's
+#      check: the published files are fetched over HTTP, and the root and the total recomputed from them offline
+#      equal the escrow's root and the total it was set with
 #   4. one claim per path: direct, EIP-712 in a relayer batch through Multicall3 (a duplicate in the same batch fails
 #      without sinking it), ZK proof
 #      and a correction raced by the ZK claim, which must revert and is then cancelled
@@ -112,17 +113,17 @@ send "setRoot (via timelock)" $SAFE_KEY "$(jq -r .timelock "$DEPLOYMENT")" "$EXE
 [ "$(call "$ESCROW" 'root()(bytes32)')" = "$(jq -r .root "$WORK/merkle/root.json")" ] || fail root
 [ "$(call "$ESCROW" 'outstanding()(uint256)')" = "$(jq -r .total "$WORK/merkle/root.json")" ] || fail outstanding
 
-step "3b. a holder's check: fetch the published files, recompute the root offline, compare it with the escrow's"
+step "3b. a holder's check: fetch the published files, recompute the root and the total offline, compare them with the escrow's"
 HTTP_PORT=$((PORT + 2))
 python3 -m http.server -b 127.0.0.1 -d "$WORK/merkle" $HTTP_PORT >/dev/null 2>&1 & HTTP_PID=$!
 for _ in $(seq 30); do curl -sf "http://127.0.0.1:$HTTP_PORT/top.txt" >/dev/null && break; sleep 0.2; done
 "$ZS" fetch "http://127.0.0.1:$HTTP_PORT" "$WORK/fetched" 2>/dev/null
 kill $HTTP_PID; HTTP_PID=
-"$ZS" verify "$WORK/fetched" --escrow "$ESCROW" --eth-rpc "$RPC" | jq -e '.rootMatches and .topMatches and .rootJsonMatches' >/dev/null \
-  || fail "the root recomputed from the fetched files differs"
+"$ZS" verify "$WORK/fetched" --escrow "$ESCROW" --eth-rpc "$RPC" | jq -e '.rootMatches and .totalMatches and .topMatches and .rootJsonMatches' >/dev/null \
+  || fail "the root or the total recomputed from the fetched files differs"
 [ "$("$ZS" proof "$DIRECT" "$WORK/fetched" | jq -c .proof)" = "$(proof "$DIRECT" | jq -c .proof)" ] \
   || fail "the proof from the fetched files differs from the list's"
-echo "the root recomputed offline from the fetched files equals the escrow's"
+echo "the root and the total recomputed offline from the fetched files equal the escrow's"
 
 step "4a. direct claim"
 send "claim: direct" $DIRECT_KEY "$ESCROW" "$(proof "$DIRECT" | jq -r .directClaimCalldata)"

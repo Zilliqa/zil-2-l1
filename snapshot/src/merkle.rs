@@ -160,8 +160,8 @@ pub fn read_shards(dir: &Path) -> Result<Tree> {
 
 /// The `verify` tool, offline: recomputes the root from a list's published files and compares the shard roots with
 /// `top.txt` (what the claim page proves against) and the root, total and entries with `root.json`, where those
-/// files are present; with an Ethereum RPC and the escrow's address, also the root with the escrow's. Prints the
-/// result and fails on any difference.
+/// files are present; with an Ethereum RPC and the escrow's address, also the root with the escrow's and the total
+/// with the one the escrow's root was set with. Prints the result and fails on any difference.
 pub async fn verify_cmd(dir: &Path, escrow: Option<(&str, &str)>) -> Result<()> {
     let tree = read_shards(dir)?;
     let mut out = root_json(&tree, None);
@@ -192,15 +192,25 @@ pub async fn verify_cmd(dir: &Path, escrow: Option<(&str, &str)>) -> Result<()> 
         eprintln!("no root.json in {}: not compared", dir.display());
     }
     if let Some((url, escrow)) = escrow {
-        let onchain = escrow_root(&Rpc::new(url, 0, 1)?, escrow).await?;
+        let rpc = Rpc::new(url, 0, 1)?;
+        let onchain = escrow_root(&rpc, escrow).await?;
         out["escrowRoot"] = onchain.to_string().into();
         out["rootMatches"] = (onchain == tree.root).into();
         if onchain != tree.root {
             differs.push("the escrow's root");
+        } else {
+            // the escrow checks neither the root nor the total against the list; its `outstanding` starts at that
+            // total but moves with every claim and correction, so the total is read from where it was set
+            let total = escrow_root_total(&rpc, escrow, &onchain).await?;
+            out["escrowTotal"] = total.to_string().into();
+            out["totalMatches"] = (total == tree.total).into();
+            if total != tree.total {
+                differs.push("the total the escrow's root was set with");
+            }
         }
     }
     println!("{}", serde_json::to_string_pretty(&out)?);
-    ensure!(differs.is_empty(), "the root recomputed from the shards differs from {}", differs.join(", "));
+    ensure!(differs.is_empty(), "the root and total recomputed from the shards differ from {}", differs.join(", "));
     Ok(())
 }
 
@@ -468,6 +478,40 @@ async fn escrow_root(rpc: &Rpc, escrow: &str) -> Result<B256> {
     Ok(B256::from_slice(&root))
 }
 
+/// The total the escrow's root was set with: `total` of its `RootSet(address sender, bytes32 root, uint256 total)`
+/// event, which `setRoot` emits. The event is searched from the latest block backwards, first in one query; a
+/// provider that refuses a query (most limit the block range) is asked for half the range until it answers.
+async fn escrow_root_total(rpc: &Rpc, escrow: &str, root: &B256) -> Result<U256> {
+    let latest = rpc.call("eth_blockNumber", serde_json::json!([])).await.context("eth_blockNumber")?;
+    let latest = u64::from_str_radix(latest.as_str().unwrap_or_default().trim_start_matches("0x"), 16).context("eth_blockNumber")?;
+    let (mut to, mut span) = (latest, latest + 1);
+    loop {
+        let from = to + 1 - span.min(to + 1);
+        let filter = serde_json::json!([{
+            "address": escrow, "topics": [abi::topic("RootSet(address,bytes32,uint256)")],
+            "fromBlock": format!("{from:#x}"), "toBlock": format!("{to:#x}"),
+        }]);
+        match rpc.call("eth_getLogs", filter).await {
+            Ok(logs) => {
+                let logs = logs.as_array().with_context(|| format!("eth_getLogs: no list of logs in {logs}"))?;
+                // the root in force is the last one set
+                if let Some(log) = logs.iter().rfind(|l| l.get("removed").and_then(|r| r.as_bool()) != Some(true)) {
+                    let data = abi::unhex(log.get("data").and_then(|d| d.as_str()).unwrap_or_default())?;
+                    ensure!(data.len() == 96, "{escrow}'s RootSet event has {} bytes of data, expected 96", data.len());
+                    ensure!(data[32..64] == root[..], "{escrow}'s last RootSet event sets another root than the escrow holds");
+                    return Ok(U256::from_be_slice(&data[64..]));
+                }
+                ensure!(from > 0, "{escrow} holds a root but emitted no RootSet event: is it the escrow?");
+                to = from - 1;
+            }
+            Err(err) => {
+                ensure!(span > 1, "eth_getLogs for {escrow}'s RootSet event, blocks {from} to {to}: {err}");
+                span = span.min(to + 1) / 2;
+            }
+        }
+    }
+}
+
 async fn eth_call(rpc: &Rpc, to: &str, data: &str) -> Result<String> {
     let res = rpc.call("eth_call", serde_json::json!([{"to": to, "data": data}, "latest"])).await.with_context(|| format!("eth_call {to}"))?;
     res.as_str().map(str::to_string).with_context(|| format!("eth_call {to}: no result in {res}"))
@@ -673,6 +717,114 @@ mod tests {
         fetch_cmd(&url, &tmp("no-root-json")).await.unwrap();
         std::fs::remove_file(published.join("shards/abc.csv")).unwrap();
         assert!(fetch_cmd(&url, &tmp("no-shard")).await.unwrap_err().to_string().contains("abc.csv: not found"));
+    }
+
+    const ESCROW: &str = "0x00000000000000000000000000000000000e5c20";
+
+    /// A JSON-RPC endpoint on a local port for an escrow whose root was set with `total` in block `set_at`, at chain
+    /// height `latest`: answers `root()`, the block number and `eth_getLogs` for the escrow's RootSet event, refusing
+    /// ranges of more than `max_range` blocks as some providers do. Returns its URL and the count of its
+    /// `eth_getLogs` requests.
+    async fn escrow_rpc(root: B256, total: U256, set_at: u64, latest: u64, max_range: Option<u64>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let log_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = log_requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    // headers, then a body of content-length bytes
+                    let mut buf = Vec::new();
+                    let body = loop {
+                        let mut chunk = [0u8; 4096];
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let length: usize = text[..end]
+                                .lines()
+                                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                                .unwrap();
+                            if buf.len() >= end + 4 + length {
+                                break buf[end + 4..end + 4 + length].to_vec();
+                            }
+                        }
+                        assert!(n > 0, "request ended early");
+                    };
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let block = |v: &serde_json::Value| match v.as_str().unwrap() {
+                        "earliest" => 0,
+                        "latest" => latest,
+                        hex => u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap(),
+                    };
+                    let answer = match request["method"].as_str().unwrap() {
+                        "eth_blockNumber" => serde_json::json!({"result": format!("{latest:#x}")}),
+                        "eth_call" => {
+                            assert_eq!(request["params"][0]["data"], abi::calldata("root()", &[]));
+                            serde_json::json!({"result": root.to_string()})
+                        }
+                        "eth_getLogs" => {
+                            counter.fetch_add(1, Relaxed);
+                            let filter = &request["params"][0];
+                            let (from, to) = (block(&filter["fromBlock"]), block(&filter["toBlock"]));
+                            let ours = filter["address"].as_str().unwrap().eq_ignore_ascii_case(ESCROW)
+                                && filter["topics"][0] == abi::topic("RootSet(address,bytes32,uint256)");
+                            if max_range.is_some_and(|max| to - from + 1 > max) {
+                                serde_json::json!({"error": {"code": -32005, "message": "query exceeds max block range"}})
+                            } else if ours && root != B256::ZERO && (from..=to).contains(&set_at) {
+                                let data = [B256::left_padding_from(&[0x5a]).as_slice(), root.as_slice(), &total.to_be_bytes::<32>()].concat();
+                                serde_json::json!({"result": [{"address": ESCROW, "blockNumber": format!("{set_at:#x}"), "data": format!("0x{}", abi::hex(&data))}]})
+                            } else {
+                                serde_json::json!({"result": []})
+                            }
+                        }
+                        other => panic!("unexpected {other}"),
+                    };
+                    let mut reply = answer;
+                    reply["jsonrpc"] = "2.0".into();
+                    reply["id"] = request["id"].clone();
+                    let reply = reply.to_string();
+                    let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        (url, log_requests)
+    }
+
+    #[tokio::test]
+    async fn verify_compares_the_total_with_the_one_the_escrows_root_was_set_with() {
+        let (dir, tree) = published("escrow-total");
+        let (url, _) = escrow_rpc(tree.root, tree.total, 90, 100, None).await;
+        verify_cmd(&dir, Some((&url, ESCROW))).await.unwrap();
+        // the same root, set with a total that leaves out part of the list
+        let (url, _) = escrow_rpc(tree.root, tree.total - U256::from(100), 90, 100, None).await;
+        let err = verify_cmd(&dir, Some((&url, ESCROW))).await.unwrap_err().to_string();
+        assert!(err.contains("the total the escrow's root was set with"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn verify_finds_the_escrows_root_set_event_behind_a_block_range_limit() {
+        let (dir, tree) = published("escrow-range");
+        // the provider answers at most 1,000 blocks a query; the root was set 250,000 blocks ago
+        let (url, log_requests) = escrow_rpc(tree.root, tree.total, 750_000, 1_000_000, Some(1_000)).await;
+        verify_cmd(&dir, Some((&url, ESCROW))).await.unwrap();
+        let requests = log_requests.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((250..600).contains(&requests), "{requests} eth_getLogs requests");
+    }
+
+    #[tokio::test]
+    async fn verify_does_not_look_for_a_total_while_the_root_differs() {
+        let (dir, _) = published("escrow-no-root");
+        // no root set yet
+        let (url, log_requests) = escrow_rpc(B256::ZERO, U256::ZERO, 0, 100, None).await;
+        let err = verify_cmd(&dir, Some((&url, ESCROW))).await.unwrap_err().to_string();
+        assert!(err.contains("the escrow's root"), "{err}");
+        assert_eq!(log_requests.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     /// The fixture contracts/test/L1Escrow.t.sol verifies on-chain: the same list must give the same root and proofs.
