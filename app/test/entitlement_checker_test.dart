@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:claim_app/models/entitlement_breakdown.dart';
 import 'package:claim_app/models/merkle_proof.dart';
 import 'package:claim_app/services/entitlement_service.dart';
 import 'package:claim_app/widgets/entitlement_checker.dart';
@@ -117,6 +118,29 @@ void main() {
       expect(
         describeEntitlement(Entitlement(claimable: _fiveZil, leaf: leaf, overridden: false, paused: true)),
         endsWith('Claims are paused at the moment.'),
+      );
+    });
+
+    test('a breakdown lists the parts that have an amount, unless the entry was corrected or claimed', () {
+      final breakdown = EntitlementBreakdown([
+        BigInt.from(2) * BigInt.from(10).pow(18),
+        BigInt.zero,
+        BigInt.zero,
+        BigInt.zero,
+        BigInt.zero,
+        BigInt.zero,
+        BigInt.from(3) * BigInt.from(10).pow(18),
+      ]);
+      final text = describeEntitlement(
+        Entitlement(claimable: _fiveZil, leaf: leaf, overridden: false, breakdown: breakdown),
+      );
+      expect(text, contains('Where it comes from:'));
+      expect(text, contains('• Wallet balance: 2 ZIL'));
+      expect(text, contains('• Moved to the Zilliqa 2 escrow: the legacy account\'s balance and its Zilliqa 1 stake, pending withdrawals, unclaimed rewards and validator commissions: 3 ZIL'));
+      expect(text, isNot(contains('Staked')));
+      expect(
+        describeEntitlement(Entitlement(claimable: BigInt.zero, leaf: leaf, overridden: true, breakdown: breakdown)),
+        isNot(contains('Where it comes from')),
       );
     });
 

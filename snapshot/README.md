@@ -98,6 +98,12 @@ the list, in key order; ~28 KB each), `top.txt` (the 4,096 shard roots, ~270 KB)
 of entries, the list's SHA-256). The claim app bundles the directory (`app/merkle`) and reads one shard and `top.txt`; anyone can regenerate both from the
 list. For the test compilation's 1,355,599 entries it takes about 2.5 s.
 
+With `--components <components.tsv>` it also writes `components/<prefix>.csv`: where each entry's amount comes from
+(`key,balance,stake,unbonding,rewards,commission,lst_value,escrow`, in wei), for the entries that are more than a
+wallet balance, keyed like the list and without addresses. Each row's parts must add up to the entry's amount. The
+root does not cover these files; the claim app shows a breakdown only when it adds up. For the test compilation that
+is 98,178 rows, about 10 MB.
+
 Holders check the published list with the same binary, which needs neither a checkpoint nor a Zilliqa node:
 
 - `fetch <url> <dir>` downloads the published files from where `merkle`'s output was uploaded: the 4,096 shards,

@@ -63,9 +63,11 @@ flutter:
   assets:
     - web/zil.png
     # the migration list's Merkle files, as `zil-snapshot merkle <list.csv> merkle` writes them: merkle/top.txt,
-    # merkle/root.json and merkle/shards/<prefix>.csv (generated, not committed)
+    # merkle/root.json and merkle/shards/<prefix>.csv, and with --components the breakdowns,
+    # merkle/components/<prefix>.csv (generated, not committed)
     - merkle/
     - merkle/shards/
+    - merkle/components/
 
   # To add assets to your application, add an assets section, like this:
   # assets:

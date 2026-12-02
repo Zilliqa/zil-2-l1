@@ -1,6 +1,9 @@
-# zil-snapshot merkle <list.csv> merkle: the list files bundled with the app (generated, not committed)
+# zil-snapshot merkle <list.csv> merkle [--components <components.tsv>]: the list files bundled with the app (generated, not committed)
 /*
 !/.gitignore
 !/shards/
 /shards/*
 !/shards/.gitkeep
+!/components/
+/components/*
+!/components/.gitkeep

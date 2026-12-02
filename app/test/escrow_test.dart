@@ -139,9 +139,18 @@ void main() {
     // the escrow's overrideOf(bytes32), called with the key the Rust fixture derived from the account
     final overrideCall = '0x23aa34a4${(entry['key'] as String).substring(2)}';
 
-    final bundle = _ListBundle({
+    final amount = BigInt.parse(entry['amount'] as String);
+    final keyHex = (entry['key'] as String).toLowerCase();
+    final shard = MerkleProof.shardName(MerkleProof.shardOf(MerkleProof.fromHex(keyHex)));
+    // a breakdown of the entry: a third of it staked, the rest wallet balance
+    final staked = amount ~/ BigInt.from(3);
+    final files = {
       for (final MapEntry(:key, :value) in published.shards.entries) 'merkle/shards/$key.csv': value,
       'merkle/top.txt': published.top,
+    };
+    final bundle = _ListBundle({
+      ...files,
+      'merkle/components/$shard.csv': '$keyHex,${amount - staked},$staked,0,0,0,0,0\n',
     });
 
     http.Client client({required String root, String overrideWord = '', bool paused = false}) =>
@@ -157,12 +166,28 @@ void main() {
       return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': body['id'], 'result': result}), 200);
     });
 
-    EntitlementService service(http.Client c) => EntitlementService(
+    EntitlementService service(http.Client c, {AssetBundle? withBundle}) => EntitlementService(
       rpcUrl: 'http://rpc.test',
       escrowAddress: '0x5555555555555555555555555555555555555555',
-      bundle: bundle,
+      bundle: withBundle ?? bundle,
       client: c,
     );
+
+    test('reads the entry\'s breakdown when its parts add up to the leaf amount', () async {
+      final result = await service(client(root: fixture['root'] as String)).fetch(account: account);
+      expect(result.breakdown!.nonZero, [('Wallet balance', amount - staked), ('Staked in a delegation pool', staked)]);
+    });
+
+    test('no breakdown without the components files, or when its parts do not add up', () async {
+      final none = await service(client(root: fixture['root'] as String), withBundle: _ListBundle(files))
+          .fetch(account: account);
+      expect(none.breakdown, isNull);
+      expect(none.claimable, amount);
+
+      final wrong = _ListBundle({...files, 'merkle/components/$shard.csv': '$keyHex,1,1,0,0,0,0,0\n'});
+      final result = await service(client(root: fixture['root'] as String), withBundle: wrong).fetch(account: account);
+      expect(result.breakdown, isNull);
+    });
 
     test('reads the leaf from the bundled files and checks them against the escrow root', () async {
       final result = await service(client(root: fixture['root'] as String)).fetch(account: account);
