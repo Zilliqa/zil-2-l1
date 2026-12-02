@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploys the migration's contracts on Ethereum: a TimelockController whose only proposer, executor and canceller is
-# the Safe, the L1Escrow implementation and its UUPS proxy (owned by the timelock, the Safe its guardian, who can pause
-# the claims without the delay), and ZilToken, which mints the whole supply to the proxy. No root is set: claims open when the Safe schedules the first root through the timelock and
+# the Safe, the L1Escrow implementation and its UUPS proxy (administered by the timelock, the Safe its guardian, who can
+# pause the claims without the delay), and ZilToken, which mints the whole supply to the proxy. No root is set: claims open when the Safe schedules the first root through the timelock and
 # executes it after the delay (scripts/governance.sh).
 #
 # The timelock, the implementation, the proxy and the token are created from one deployer in that nonce order, so
@@ -75,8 +75,6 @@ TOKEN=$(create $((NONCE + 3)) src/ZilToken.sol:ZilToken "$PROXY")
 
 # checks: who owns and administers what, and that nothing can be claimed yet
 call() { cast call --rpc-url "$RPC" "$@" | cut -d' ' -f1; }
-[ "$(call "$PROXY" 'owner()(address)' | lower)" = "$(echo "$TIMELOCK" | lower)" ] || fail "escrow owner"
-[ "$(call "$PROXY" 'guardian()(address)' | lower)" = "$(echo "$SAFE" | lower)" ] || fail "escrow guardian"
 [ "$(call "$PROXY" 'paused()(bool)')" = false ] || fail "escrow paused"
 [ "$(call "$PROXY" 'TOKEN()(address)' | lower)" = "$(echo "$TOKEN" | lower)" ] || fail "escrow token"
 [ "$(call "$PROXY" 'DOMAIN()(uint256)')" = "$(cast chain-id --rpc-url "$RPC")" ] || fail "ZK domain"
@@ -93,6 +91,14 @@ done
 ADMIN=0x0000000000000000000000000000000000000000000000000000000000000000
 [ "$(has $ADMIN "$DEPLOYER")" = false ] || fail "deployer administers the timelock"
 [ "$(has $ADMIN "$TIMELOCK")" = true ] || fail "timelock does not administer itself"
+GUARDIAN=$(role GUARDIAN_ROLE)
+[ "$(call "$PROXY" 'GUARDIAN_ROLE()(bytes32)')" = "$GUARDIAN" ] || fail "escrow GUARDIAN_ROLE"
+escrow_has() { call "$PROXY" 'hasRole(bytes32,address)(bool)' "$1" "$2"; }
+[ "$(escrow_has $ADMIN "$TIMELOCK")" = true ] || fail "timelock does not administer the escrow"
+[ "$(escrow_has "$GUARDIAN" "$SAFE")" = true ] || fail "Safe is not the escrow's guardian"
+[ "$(escrow_has $ADMIN "$SAFE")" = false ] || fail "Safe administers the escrow without the timelock"
+[ "$(escrow_has $ADMIN "$DEPLOYER")$(escrow_has "$GUARDIAN" "$DEPLOYER")" = falsefalse ] || fail "deployer has an escrow role"
+[ "$(call "$PROXY" 'getRoleAdmin(bytes32)(bytes32)' "$GUARDIAN")" = $ADMIN ] || fail "GUARDIAN_ROLE's admin role"
 IMPL_SLOT=0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
 [ "$(cast parse-bytes32-address "$(cast storage --rpc-url "$RPC" "$PROXY" $IMPL_SLOT)" | lower)" = "$(echo "$IMPL" | lower)" ] || fail implementation
 cast send -q --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$IMPL" 'initialize(address,address)' "$DEPLOYER" "$DEPLOYER" 2>/dev/null \

@@ -17,7 +17,7 @@
 #      the gas ceiling, then while the escrow is paused, and go out together once it is unpaused (one Multicall3
 #      batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
 #      request of an account within 24 h
-#   7. the two-step ownership transfer: the timelock names a new owner, who must accept
+#   7. the two-step admin handover: the timelock grants the admin role to a new admin, who revokes the timelock's
 #   8. a gas report
 #
 # Environment:
@@ -52,8 +52,8 @@ RELAYER_KEY=0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a
 RELAYED_KEY=0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba
 SMALL_KEY=0x92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564e
 RELAYED2_KEY=0x4bbbf85ce3377467afe5d46f804f221813b2bb87f24d81f60f1fcdbf7cbf4356
-NEW_OWNER_KEY=0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6
-NEW_OWNER=$(cast wallet address --private-key $NEW_OWNER_KEY)
+NEW_ADMIN_KEY=0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6
+NEW_ADMIN=$(cast wallet address --private-key $NEW_ADMIN_KEY)
 RELAYED2=$(cast wallet address --private-key $RELAYED2_KEY)
 RELAYED=$(cast wallet address --private-key $RELAYED_KEY)
 SMALL=$(cast wallet address --private-key $SMALL_KEY)
@@ -133,7 +133,7 @@ step "4b. EIP-712 claim in a relayer batch (Multicall3, allowFailure)"
 # what the claim page does: sign Claim(account, deadline) for the escrow's EIP-712 domain, add the leaf and its proof
 claim712() {   # <key> <amount> [<deadline>] [<proof>] -> calldata
   local account; account=$(cast wallet address --private-key "$1")
-  local deadline=${3:-$(( $(cast block --rpc-url "$RPC" -f timestamp latest) + 6 * 86400 ))}
+  local deadline=${3:-$(( $(cast block --rpc-url "$RPC" latest -f timestamp) + 6 * 86400 ))}
   jq -n --argjson chain "$(cast chain-id --rpc-url "$RPC")" --arg escrow "$ESCROW" --arg account "$account" --argjson deadline "$deadline" '{
     types: {EIP712Domain: [{name: "name", type: "string"}, {name: "version", type: "string"}, {name: "chainId", type: "uint256"},
                            {name: "verifyingContract", type: "address"}],
@@ -236,7 +236,7 @@ step "5d. the Safe freezes one key at once (guardian): it cannot claim before it
 SMALL_KEYHASH=$(cast keccak "$SMALL") SMALL_PROOF=$(proof "$SMALL" | jq -c .proof) A_SMALL_LOWERED=1000000000000000000
 SMALL_CLAIM=$(proof "$SMALL" | jq -r .directClaimCalldata)
 gov freeze "$SMALL_KEYHASH"
-[ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$SMALL_KEYHASH")" = $(( $(cast block --rpc-url "$RPC" -f timestamp latest) + 10800 )) ] \
+[ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$SMALL_KEYHASH")" = $(( $(cast block --rpc-url "$RPC" latest -f timestamp) + 10800 )) ] \
   || fail "the key is not frozen for the freeze window"
 SALT=0x$(printf '%064x' 3) gov schedule set-entitlement "$SMALL_KEYHASH" $A_SMALL $A_SMALL_LOWERED $A_SMALL "$SMALL_PROOF"
 FROZEN=$(cast call --rpc-url "$RPC" --from "$SMALL" "$ESCROW" "$SMALL_CLAIM" 2>&1) && fail "a frozen key's claim would go through"
@@ -279,7 +279,7 @@ submit() {   # <account> <calldata> -> the relayer's JSON-RPC answer
 }
 # the chain's clock runs ahead of the wall clock by the warps above; the relayer checks deadlines against the wall
 # clock, the escrow against the chain's: an hour after the chain's time satisfies both
-SOON=$(( $(cast block --rpc-url "$RPC" -f timestamp latest) + 3600 ))
+SOON=$(( $(cast block --rpc-url "$RPC" latest -f timestamp) + 3600 ))
 RELAYED_CLAIM=$(claim712 $RELAYED_KEY $A_RELAYED $SOON)
 R=$(submit "$RELAYED" "$RELAYED_CLAIM"); echo "$R" | jq -e .result >/dev/null || fail "the relayer refused a valid claim: $R"
 submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"
@@ -314,20 +314,22 @@ echo "both paid once unpaused, in $BATCHES transaction(s)"
 submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"
 GAS+=("relayer: last transaction ($([ "$BATCHES" = 1 ] && echo "2 claims batched" || echo "1 claim"))|$(relayer_log | grep -o 'gas_used=[0-9]*' | tail -1 | cut -d= -f2)")
 
-step "7. ownership: the timelock names a new owner, who must accept"
+step "7. admin: the timelock grants the admin role to a new admin, who revokes the timelock's"
 TIMELOCK=$(jq -r .timelock "$DEPLOYMENT")
-lower() { tr 'A-F' 'a-f'; }
-gov schedule transfer-ownership "$NEW_OWNER"
-gov execute transfer-ownership "$NEW_OWNER" 2>/dev/null && fail "ownership transferred before the delay"
+ADMIN_ROLE=0x0000000000000000000000000000000000000000000000000000000000000000
+is_admin() { call "$ESCROW" 'hasRole(bytes32,address)(bool)' $ADMIN_ROLE "$1"; }
+gov schedule grant-role admin "$NEW_ADMIN"
+gov execute grant-role admin "$NEW_ADMIN" 2>/dev/null && fail "admin role granted before the delay"
 warp 3600
-gov execute transfer-ownership "$NEW_OWNER"
-[ "$(call "$ESCROW" 'owner()(address)' | lower)" = "$(echo "$TIMELOCK" | lower)" ] || fail "the owner changed before acceptance"
-[ "$(call "$ESCROW" 'pendingOwner()(address)' | lower)" = "$(echo "$NEW_OWNER" | lower)" ] || fail "pending owner"
-cast send -q --rpc-url "$RPC" --private-key $SAFE_KEY "$ESCROW" 'acceptOwnership()' 2>/dev/null \
-  && fail "someone other than the pending owner accepted"
-SEND_KEY=$NEW_OWNER_KEY "$HERE/governance.sh" accept-ownership >/dev/null
-[ "$(call "$ESCROW" 'owner()(address)' | lower)" = "$(echo "$NEW_OWNER" | lower)" ] || fail "the new owner did not take over"
-echo "the escrow's owner is the new owner, after the timelock's delay and the new owner's acceptance"
+gov execute grant-role admin "$NEW_ADMIN"
+[ "$(is_admin "$TIMELOCK")$(is_admin "$NEW_ADMIN")" = truetrue ] || fail "both should administer until the handover"
+cast send -q --rpc-url "$RPC" --private-key $SAFE_KEY "$ESCROW" 'revokeRole(bytes32,address)' $ADMIN_ROLE "$TIMELOCK" 2>/dev/null \
+  && fail "the Safe, not an admin, revoked the timelock"
+cast send -q --rpc-url "$RPC" --private-key $NEW_ADMIN_KEY "$ESCROW" 'renounceRole(bytes32,address)' $ADMIN_ROLE "$NEW_ADMIN" 2>/dev/null \
+  && fail "an admin renounced its own role"
+SEND_KEY=$NEW_ADMIN_KEY "$HERE/governance.sh" accept-admin "$NEW_ADMIN" >/dev/null
+[ "$(is_admin "$TIMELOCK")$(is_admin "$NEW_ADMIN")" = falsetrue ] || fail "the new admin did not take over"
+echo "the escrow's admin is the new admin, after the timelock's delay and the new admin's revocation of the timelock"
 
 step "8. gas"
 printf '%s\n' "${GAS[@]}" | awk -F'|' '{printf "  %-45s %9d\n", $1, $2}'

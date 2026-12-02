@@ -13,8 +13,8 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
    final checkpoint and contract state, and builds its Merkle tree (4,096 shards and a top level). Anyone can
    recompute both.
 3. **Launch:** `scripts/deploy.sh` deploys a TimelockController (the Safe is its proposer, executor and canceller),
-   the `L1Escrow` proxy it owns (the Safe is also its guardian) and `ZilToken`, which mints the whole supply to the
-   escrow. The Safe sets the list's root through the timelock (`scripts/governance.sh`), and the list's shard files
+   the `L1Escrow` proxy it administers (`DEFAULT_ADMIN_ROLE`; the Safe holds `GUARDIAN_ROLE`) and `ZilToken`, which
+   mints the whole supply to the escrow. The Safe sets the list's root through the timelock (`scripts/governance.sh`), and the list's shard files
    are published.
 4. **Claims:** holders claim with an EIP-712 signature (EVM accounts), a Groth16 proof of the seed phrase from the ZKP
    app (legacy `zil1…` accounts), or a direct transaction. Every claim carries the account's leaf and Merkle proof.
@@ -30,7 +30,7 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
 | Path | What | Language / tooling |
 |---|---|---|
 | `contracts/` | `L1Escrow_v1.sol`, `ZilToken.sol`, the Groth16 verifier; tests and the shared Merkle fixture (`test/fixtures/merkle.json`); OpenZeppelin v5.7 as submodules in `lib/` | Foundry (GPL-3.0) |
-| `scripts/` | `deploy.sh`, `verify.sh` (Etherscan and Sourcify, after a bytecode check), `governance.sh` (schedule, execute or cancel the Safe's timelock calls; pause; accept ownership), `rehearse.sh` (end to end on anvil or a mainnet fork) | Bash, cast |
+| `scripts/` | `deploy.sh`, `verify.sh` (Etherscan and Sourcify, after a bytecode check), `governance.sh` (schedule, execute or cancel the Safe's timelock calls; pause; freeze; accept the admin role), `rehearse.sh` (end to end on anvil or a mainnet fork) | Bash, cast |
 | `relayer/` | the relayer: JSON-RPC `zil_sendTransaction` (any path; the app uses `/rpc`) and `GET /health`; local checks (Merkle proof, minimum, signature or proof), one request a day per account whatever becomes of the claim, batches through Multicall3 (`allowFailure`) while the base fee is under the gas ceiling and the escrow is not paused; does not serve the app | Rust (jsonrpsee, alloy) |
 | `app/` | the claim app: a landing page with a read-only address check (`0x…` or `zil1…`) and a five-step flow: wallet linking (EIP-6963), account type, the direct claim's calldata or the ZKP app's, review, submission with the wallet or the relayer (`RELAYER_URL`, by default `/rpc` on the app's origin; an EVM account then signs the EIP-712 claim). Merkle proofs from the shards bundled as assets; a static site, built with `--dart-define=ESCROW_ADDRESS=…` | Flutter (web) |
 | `snapshot/` | `zil-snapshot`: compiles the list from a Zilliqa 2 checkpoint and a zq2 node's database, `merkle` writes the published files; holders' tools: `fetch`, `verify`, `proof` (also a legacy account's ZK claim) | Rust |
@@ -56,7 +56,7 @@ Prerequisites: Rust, Foundry, Flutter, `jq`. Clone with `--recurse-submodules`.
 (cd app && flutter test)
 git ls-files '*.sh' | xargs -n1 bash -n
 
-# end to end on anvil: list, deployment, root, claims of every kind, corrections, pause, the relayer, ownership
+# end to end on anvil: list, deployment, root, claims of every kind, corrections, pause, the relayer, the admin handover
 scripts/rehearse.sh   # LIST=<snapshot.csv> [snapshot/out/snapshot.csv]; FORK_URL=<mainnet RPC> runs it on a fork
 
 # the migration list (inputs: snapshot/README.md)

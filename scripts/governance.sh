@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# The Safe's transactions to the timelock that owns L1Escrow: every privileged action is scheduled, waits at least the
+# The Safe's transactions to the timelock that administers L1Escrow (its DEFAULT_ADMIN_ROLE): every privileged action is scheduled, waits at least the
 # timelock's delay, and is then executed, both as public events (CallScheduled, CallExecuted).
 #
 #   governance.sh schedule|execute|cancel <action> [args]
 #   governance.sh pause
 #   governance.sh freeze <key>
-#   governance.sh accept-ownership
+#   governance.sh accept-admin <new admin>
 #
-# pause is the Safe's call to the escrow itself, as its guardian: it stops all claims at once, without the timelock.
+# pause is the Safe's call to the escrow itself, as a guardian (GUARDIAN_ROLE): it stops all claims at once, without the timelock.
 # Claims resume only through the timelock (unpause).
 #
 # freeze is the guardian's call too: it stops the claims of one key at once, for the escrow's FREEZE_WINDOW, while
@@ -16,11 +16,11 @@
 # transaction. No call ends a freeze: it runs out, or the key's correction ends it when it executes, and only a
 # correction lets the guardian freeze the key again.
 #
-# Ownership moves in two steps (Ownable2Step): the timelock schedules and executes transfer-ownership <new owner>,
-# which only names the pending owner; the timelock stays the owner until the new owner calls acceptOwnership() on the
-# escrow itself (accept-ownership: SEND_KEY is the new owner's key, UNLOCKED=1 sends as the pending owner; a contract
-# owner, e.g. another timelock, makes that call itself). A later transfer-ownership replaces the pending owner, and
-# transfer-ownership 0x0000000000000000000000000000000000000000 withdraws it.
+# The admin role moves in two steps: the timelock schedules and executes grant-role admin <new admin>, and both
+# administer the escrow until the new admin revokes the timelock's role on the escrow itself (accept-admin <new admin>:
+# SEND_KEY is the new admin's key, UNLOCKED=1 sends as the new admin; a contract admin, e.g. another timelock, makes
+# that call itself). An admin cannot revoke or renounce its own admin role (AdminRequired), so revoke-role admin
+# <timelock> through the timelock reverts. Before accept-admin, revoke-role admin <new admin> withdraws the grant.
 #
 # cancel removes a scheduled operation that has not executed (the Safe is the timelock's canceller), e.g. a correction
 # whose execute reverts with BalanceChanged because a claim landed during the delay: its <expected> is fixed when it
@@ -36,8 +36,9 @@
 #   update-delay <seconds>                      the timelock's own updateDelay(seconds)
 #   upgrade <implementation>                    upgradeToAndCall(implementation, "")
 #   unpause                                     unpause(): claims resume
-#   set-guardian <address>                      setGuardian(address): who can pause
-#   transfer-ownership <address>                transferOwnership(address): names the pending owner
+#   grant-role admin|guardian <address>         grantRole(role, address): DEFAULT_ADMIN_ROLE or GUARDIAN_ROLE (who can
+#                                               pause and freeze; there can be several)
+#   revoke-role admin|guardian <address>        revokeRole(role, address); replacing a guardian is a grant and a revoke
 #
 # schedule set-entitlement only takes a correction that matches the key's entitlement as it is now. The escrow cannot
 # tell a key that is not in the list from a listed key passed without its leaf: that correction would replace the leaf,
@@ -69,6 +70,14 @@ ESCROW=$(jq -r .escrow "$DEPLOYMENT")
 TIMELOCK=$(jq -r .timelock "$DEPLOYMENT")
 SAFE=$(jq -r .safe "$DEPLOYMENT")
 
+ADMIN_ROLE=0x0000000000000000000000000000000000000000000000000000000000000000   # DEFAULT_ADMIN_ROLE
+role() {   # admin|guardian -> the role's bytes32
+  case $1 in
+    admin) echo "$ADMIN_ROLE" ;;
+    guardian) cast keccak GUARDIAN_ROLE ;;
+    *) die "<role> is admin or guardian, not $1" ;;
+  esac
+}
 escrow_call() { cast call --rpc-url "$RPC" "$ESCROW" "$@" | cut -d' ' -f1; }
 is_key() { [[ $1 =~ ^0x[0-9a-fA-F]{64}$ ]] || die "<key> is keccak256(address), 32 bytes (cast keccak <address>), not $1"; }
 word() { cast abi-encode 'f(uint256)' "$1"; }   # an amount as cast reads it (decimal, hex, 1e21), as one 32-byte word
@@ -118,12 +127,11 @@ case $1 in
     direct "$SAFE" "$(cast calldata 'freeze(bytes32)' "$2")"
     echo "freeze: $2 frozen until $(date -u -d "@$(escrow_call 'frozenUntil(bytes32)(uint64)' "$2")" '+%Y-%m-%d %H:%M UTC')"
     exit 0 ;;
-  accept-ownership)   # the pending owner
-    [ $# = 1 ] || usage
-    PENDING=$(escrow_call 'pendingOwner()(address)')
-    [ "$PENDING" != 0x0000000000000000000000000000000000000000 ] || { echo "no pending owner" >&2; exit 1; }
-    direct "$PENDING" "$(cast calldata 'acceptOwnership()')"
-    echo "accept-ownership: owner=$(escrow_call 'owner()(address)')"
+  accept-admin)   # the new admin revokes the timelock's admin role
+    [ $# = 2 ] || usage
+    [ "$(escrow_call 'hasRole(bytes32,address)(bool)' "$ADMIN_ROLE" "$2")" = true ] || die "$2 is not an admin of the escrow"
+    direct "$2" "$(cast calldata 'revokeRole(bytes32,address)' "$ADMIN_ROLE" "$TIMELOCK")"
+    echo "accept-admin: timelock admin=$(escrow_call 'hasRole(bytes32,address)(bool)' "$ADMIN_ROLE" "$TIMELOCK"), $2 admin=$(escrow_call 'hasRole(bytes32,address)(bool)' "$ADMIN_ROLE" "$2")"
     exit 0 ;;
 esac
 [ $# -ge 2 ] || usage
@@ -151,12 +159,9 @@ case $ACTION in
   unpause)
     [ $# = 0 ] || usage
     TARGET=$ESCROW DATA=$(cast calldata 'unpause()') ;;
-  set-guardian)
-    [ $# = 1 ] || usage
-    TARGET=$ESCROW DATA=$(cast calldata 'setGuardian(address)' "$1") ;;
-  transfer-ownership)
-    [ $# = 1 ] || usage
-    TARGET=$ESCROW DATA=$(cast calldata 'transferOwnership(address)' "$1") ;;
+  grant-role|revoke-role)
+    [ $# = 2 ] || usage
+    TARGET=$ESCROW DATA=$(cast calldata "${ACTION%-role}Role(bytes32,address)" "$(role "$1")" "$2") ;;
   *) usage ;;
 esac
 

@@ -3,7 +3,7 @@ pragma solidity ^0.8.28;
 
 import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
-import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
+import {AccessControlUpgradeable} from "@openzeppelin/contracts-upgradeable/access/AccessControlUpgradeable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -23,23 +23,25 @@ import {Groth16Verifier} from "./verifier.sol";
 ///         mapping records both corrections and claims. A key with an override needs no Merkle proof.
 ///
 ///         The escrow tracks one total, `outstanding`: the sum of all entitlements not yet claimed. Everything else it
-///         holds is unallocated (`balance - outstanding`); the owner can release it (`sweepUnallocated`), but neither
+///         holds is unallocated (`balance - outstanding`); the admin can release it (`sweepUnallocated`), but neither
 ///         that nor a correction can take the escrow below what is still owed.
 ///
-///         In an emergency the guardian pauses the claims at once (`pause`); only the owner, through the timelock's
-///         delay, unpauses them. Governance (the root, corrections, sweeps, upgrades) is not paused. The guardian
-///         can also stop the claims of a single key (`freeze`) for FREEZE_WINDOW, long enough for a correction of
-///         that key to pass the timelock's delay: a reduction scheduled in public could otherwise be outrun by a
-///         claim.
-/// @dev UUPS proxy (ERC-1967), owned by a TimelockController whose proposer, executor and canceller is a Safe; the Safe
-///      is also the guardian. The token is an
-///      immutable of the implementation. Leaves use OpenZeppelin's standard double hash,
-///      keccak256(bytes.concat(keccak256(abi.encode(key, amount)))), and proofs its sorted-pair hashing. CLAIM_WINDOW
+///         Access is role-based: DEFAULT_ADMIN_ROLE governs (the root, corrections, sweeps, upgrades, unpausing, and
+///         granting and revoking roles, GUARDIAN_ROLE included), GUARDIAN_ROLE pauses and freezes. In an emergency a
+///         guardian pauses the claims at once (`pause`); only an admin, through the timelock's delay, unpauses them.
+///         Governance (the root, corrections, sweeps, upgrades) is not paused. A guardian can also stop the claims
+///         of a single key (`freeze`) for FREEZE_WINDOW, long enough for a correction of that key to pass the
+///         timelock's delay: a reduction scheduled in public could otherwise be outrun by a claim.
+/// @dev UUPS proxy (ERC-1967), administered by a TimelockController (DEFAULT_ADMIN_ROLE) whose proposer, executor and
+///      canceller is a Safe; the Safe holds GUARDIAN_ROLE. An admin cannot revoke or renounce its own
+///      DEFAULT_ADMIN_ROLE, so the escrow always has one: the role moves when the timelock grants it to a new admin,
+///      who then revokes the timelock's. The token is an immutable of the implementation. Leaves use OpenZeppelin's
+///      standard double hash, keccak256(bytes.concat(keccak256(abi.encode(key, amount)))), and proofs its sorted-pair hashing. CLAIM_WINDOW
 ///      is an immutable, part of the implementation's code, not of the proxy's storage.
 contract L1Escrow is
     Initializable,
     UUPSUpgradeable,
-    Ownable2StepUpgradeable,
+    AccessControlUpgradeable,
     PausableUpgradeable,
     EIP712Upgradeable,
     Groth16Verifier
@@ -47,6 +49,9 @@ contract L1Escrow is
     using SafeERC20 for IERC20;
 
     uint64 public constant VERSION = 1;
+
+    /// @notice Pauses the claims, and freezes a key's, without the timelock's delay.
+    bytes32 public constant GUARDIAN_ROLE = keccak256("GUARDIAN_ROLE");
 
     /// @notice The migrated ZIL.
     IERC20 public immutable TOKEN;
@@ -79,7 +84,6 @@ contract L1Escrow is
         bytes32 root;
         uint256 outstanding;
         mapping(bytes32 accountKey => Override) overrides;
-        address guardian;
     }
 
     // keccak256(abi.encode(uint256(keccak256("zilliqa.l1escrow.storage")) - 1)) & ~bytes32(uint256(0xff))
@@ -105,7 +109,6 @@ contract L1Escrow is
         address indexed to,
         uint256 amount
     );
-    event GuardianSet(address previous, address guardian);
     event Frozen(bytes32 indexed accountKey, uint64 until);
     event EntitlementConfigured(
         address sender,
@@ -128,8 +131,7 @@ contract L1Escrow is
     error AmountTooLarge();
     error ExceedsCap(uint256 unallocated);
     error BalanceChanged(uint256 current);
-    error NotGuardian();
-    error OwnerRequired();
+    error AdminRequired();
     error KeyFrozen(uint64 until);
     error FreezeUsed();
 
@@ -151,13 +153,15 @@ contract L1Escrow is
         _disableInitializers();
     }
 
-    /// @param guardian_ The account that can pause the claims without the timelock's delay (the Safe).
-    function initialize(address owner_, address guardian_) external initializer {
-        __Ownable_init(owner_);
-        __Ownable2Step_init();
+    /// @param admin_ The holder of DEFAULT_ADMIN_ROLE (the timelock).
+    /// @param guardian_ The holder of GUARDIAN_ROLE, who can pause the claims without the timelock's delay (the Safe).
+    function initialize(address admin_, address guardian_) external initializer {
+        require(admin_ != address(0) && guardian_ != address(0), ZeroAddress());
+        __AccessControl_init();
         __Pausable_init();
         __EIP712_init("L1Escrow", "1");
-        _setGuardian(guardian_);
+        _grantRole(DEFAULT_ADMIN_ROLE, admin_);
+        _grantRole(GUARDIAN_ROLE, guardian_);
     }
 
     function _s() private pure returns (L1EscrowStorage storage $) {
@@ -166,15 +170,10 @@ contract L1Escrow is
         }
     }
 
-    /// @dev Only the owner can upgrade the implementation.
-    function _authorizeUpgrade(address) internal override onlyOwner {}
+    /// @dev Only an admin can upgrade the implementation.
+    function _authorizeUpgrade(address) internal override onlyRole(DEFAULT_ADMIN_ROLE) {}
 
     // --- views ---
-
-    /// @notice The account that can pause the claims.
-    function guardian() external view returns (address) {
-        return _s().guardian;
-    }
 
     /// @notice The Merkle root of the migration list; 0 until it is set.
     function root() external view returns (bytes32) {
@@ -240,53 +239,39 @@ contract L1Escrow is
 
     // --- governance ---
 
-    /// @notice Stops all claims at once, without the timelock's delay. Only the guardian.
-    function pause() external {
-        require(msg.sender == _s().guardian, NotGuardian());
+    /// @notice Stops all claims at once, without the timelock's delay. Only a guardian.
+    function pause() external onlyRole(GUARDIAN_ROLE) {
         _pause();
     }
 
-    /// @notice Resumes the claims. Only the owner, so it waits for the timelock's delay.
-    function unpause() external onlyOwner {
+    /// @notice Resumes the claims. Only an admin, so it waits for the timelock's delay.
+    function unpause() external onlyRole(DEFAULT_ADMIN_ROLE) {
         _unpause();
     }
 
-    /// @notice Replaces the guardian.
-    function setGuardian(address guardian_) external onlyOwner {
-        _setGuardian(guardian_);
-    }
-
-    function _setGuardian(address guardian_) private {
-        require(guardian_ != address(0), ZeroAddress());
-        L1EscrowStorage storage $ = _s();
-        emit GuardianSet($.guardian, guardian_);
-        $.guardian = guardian_;
-    }
-
     /// @notice Stops the claims of one key at once, for FREEZE_WINDOW, so that a correction of the key can wait for the
-    ///         timelock's delay without the key claiming first; every other key keeps claiming. Only the guardian,
+    ///         timelock's delay without the key claiming first; every other key keeps claiming. Only a guardian,
     ///         and once per key: the freeze ends by itself, and only a correction of the key (`setEntitlement`) ends
     ///         it earlier or allows another.
-    function freeze(bytes32 accountKey) external {
-        L1EscrowStorage storage $ = _s();
-        require(msg.sender == $.guardian, NotGuardian());
-        Override storage o = $.overrides[accountKey];
+    function freeze(bytes32 accountKey) external onlyRole(GUARDIAN_ROLE) {
+        Override storage o = _s().overrides[accountKey];
         require(o.frozenUntil == 0, FreezeUsed());
         uint64 until = uint64(block.timestamp) + FREEZE_WINDOW;
         o.frozenUntil = until;
         emit Frozen(accountKey, until);
     }
 
-    /// @notice Always reverts: the escrow needs an owner. Only the owner sets the root, corrects entitlements,
-    ///         releases unallocated ZIL, upgrades and resumes the claims, which the guardian could still pause.
-    ///         Ownership moves to a new owner in two steps (`transferOwnership`, `acceptOwnership`).
-    function renounceOwnership() public pure override {
-        revert OwnerRequired();
+    /// @dev An admin cannot drop its own DEFAULT_ADMIN_ROLE (`renounceRole`, or `revokeRole` on itself), so the escrow
+    ///      always has an admin: only an admin sets the root, corrects entitlements, releases unallocated ZIL,
+    ///      upgrades and resumes the claims, which a guardian could still pause. Another admin can revoke it.
+    function _revokeRole(bytes32 role, address account) internal override returns (bool) {
+        require(role != DEFAULT_ADMIN_ROLE || account != _msgSender(), AdminRequired());
+        return super._revokeRole(role, account);
     }
 
     /// @notice Commits the migration list. Once only: corrections go through `setEntitlement`, so no published
     ///         proof ever goes stale. `total` is the list's sum; the escrow must hold at least that much.
-    function setRoot(bytes32 root_, uint256 total) external onlyOwner {
+    function setRoot(bytes32 root_, uint256 total) external onlyRole(DEFAULT_ADMIN_ROLE) {
         L1EscrowStorage storage $ = _s();
         require($.root == bytes32(0), RootAlreadySet());
         require(root_ != bytes32(0), InvalidRoot());
@@ -298,7 +283,7 @@ contract L1Escrow is
     }
 
     /// @notice Releases ZIL from the unallocated part. Never touches what is owed.
-    function sweepUnallocated(address to, uint256 amount) external onlyOwner {
+    function sweepUnallocated(address to, uint256 amount) external onlyRole(DEFAULT_ADMIN_ROLE) {
         require(to != address(0), ZeroAddress());
         uint256 free = unallocated();
         require(amount <= free, ExceedsCap(free));
@@ -311,7 +296,7 @@ contract L1Escrow is
     ///         one; otherwise `leafAmount`, proven by `proof`, for a key in the list; otherwise 0 (pass leafAmount 0
     ///         and no proof). `expected` must equal it, so a claim that lands first makes the correction revert
     ///         instead of paying twice. An increase must be covered by the unallocated part; a reduction returns
-    ///         the difference to it. A correction ends the key's freeze and lets the guardian freeze the key again.
+    ///         the difference to it. A correction ends the key's freeze and lets a guardian freeze the key again.
     /// @dev A key that has a leaf but is corrected as if it had none keeps its leaf amount in `outstanding`, which
     ///      then overstates what is owed: the safe direction.
     function setEntitlement(
@@ -320,7 +305,7 @@ contract L1Escrow is
         uint256 amount,
         uint256 leafAmount,
         bytes32[] calldata proof
-    ) external onlyOwner {
+    ) external onlyRole(DEFAULT_ADMIN_ROLE) {
         L1EscrowStorage storage $ = _s();
         require($.root != bytes32(0), RootNotSet());
         require(amount <= type(uint128).max, AmountTooLarge());
