@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -42,6 +42,20 @@ Map<String, dynamic> _fixture() =>
     roots.add(MerkleProof.rootOf([for (final (k, a) in sorted) MerkleProof.leaf(k, a)]));
   }
   return (shards: shards, top: roots.map((r) => '${MerkleProof.toHex(r)}\n').join());
+}
+
+/// The app's bundled list files (`merkle/shards/<prefix>.csv`, `merkle/top.txt`), from memory.
+class _ListBundle extends CachingAssetBundle {
+  _ListBundle(this.files);
+
+  final Map<String, String> files;
+
+  @override
+  Future<ByteData> load(String key) async {
+    final file = files[key];
+    if (file == null) throw StateError('Unable to load asset: "$key".');
+    return ByteData.sublistView(Uint8List.fromList(utf8.encode(file)));
+  }
 }
 
 void main() {
@@ -125,15 +139,13 @@ void main() {
     // the escrow's overrideOf(bytes32), called with the key the Rust fixture derived from the account
     final overrideCall = '0x23aa34a4${(entry['key'] as String).substring(2)}';
 
-    http.Client client({required String root, String overrideWord = '', String Function()? top, bool paused = false}) =>
+    final bundle = _ListBundle({
+      for (final MapEntry(:key, :value) in published.shards.entries) 'merkle/shards/$key.csv': value,
+      'merkle/top.txt': published.top,
+    });
+
+    http.Client client({required String root, String overrideWord = '', bool paused = false}) =>
         MockClient((request) async {
-      if (request.method == 'GET') {
-        final path = request.url.path;
-        if (path == '/list/top.txt') return http.Response(top?.call() ?? published.top, 200);
-        final match = RegExp(r'^/list/shards/([0-9a-f]{3})\.csv$').firstMatch(path);
-        if (match != null) return http.Response(published.shards[match.group(1)]!, 200);
-        return http.Response('not found', 404);
-      }
       final body = jsonDecode(request.body) as Map<String, dynamic>;
       final data = ((body['params'] as List)[0] as Map)['data'] as String;
       final result = switch (data) {
@@ -148,11 +160,11 @@ void main() {
     EntitlementService service(http.Client c) => EntitlementService(
       rpcUrl: 'http://rpc.test',
       escrowAddress: '0x5555555555555555555555555555555555555555',
-      listUrl: 'http://files.test/list',
+      bundle: bundle,
       client: c,
     );
 
-    test('reads the leaf from the published files and checks them against the escrow root', () async {
+    test('reads the leaf from the bundled files and checks them against the escrow root', () async {
       final result = await service(client(root: fixture['root'] as String)).fetch(account: account);
       expect(result.overridden, isFalse);
       expect(result.paused, isFalse);
@@ -179,17 +191,6 @@ void main() {
       final result = await service(client(root: fixture['root'] as String, overrideWord: word)).fetch(account: account);
       expect(result.overridden, isTrue);
       expect(result.claimable, BigInt.zero);
-    });
-
-    test('a stale top file is not kept: the next fetch reads it again', () async {
-      var stale = true;
-      // well-formed, but one shard root differs: a top file of another list
-      final lines = published.top.split('\n');
-      final staleTop = ['0x${'cd' * 32}', ...lines.skip(1)].join('\n');
-      final reader = service(client(root: fixture['root'] as String, top: () => stale ? staleTop : published.top));
-      await expectLater(reader.fetch(account: account), throwsStateError);
-      stale = false;
-      expect((await reader.fetch(account: account)).claimable, BigInt.parse(entry['amount'] as String));
     });
 
     test('refuses files that do not lead to the escrow root, and an escrow without a root', () async {

@@ -170,6 +170,6 @@ mod tests {
             "params": [{"from": account, "to": account, "data": alloy::hex::encode_prefixed(&data)}],
         })
         .to_string();
-        assert!(request.len() <= MAX_RPC_BODY_BYTES);
+        assert!(request.len() <= MAX_RPC_BODY_BYTES as usize);
     }
 }

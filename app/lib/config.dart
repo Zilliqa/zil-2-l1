@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 
-/// The escrow the app claims from (L1Escrow): its chain, its address, where the list files are published, its EIP-712
-/// settings and the relayer. Debug and profile builds use Ethereum Sepolia, release builds Ethereum mainnet.
+/// The escrow the app claims from (L1Escrow): its chain, its address, its EIP-712 settings and the relayer. Debug and
+/// profile builds use Ethereum Sepolia, release builds Ethereum mainnet.
 class EscrowConfig {
   EscrowConfig._();
 
@@ -10,11 +10,6 @@ class EscrowConfig {
     defaultValue: '0x5555555555555555555555555555555555555555',
   );
 
-  /// Where `shards/<prefix>.csv` and `top.txt` of `zil-snapshot merkle` are published.
-  static const listUrl = String.fromEnvironment(
-    'MIGRATION_LIST_URL',
-    defaultValue: 'http://127.0.0.1:8080',
-  );
   static const eip712Name = 'L1Escrow';
 
   /// A signed claim's lifetime: within the escrow's CLAIM_WINDOW (7 days), long enough to outlive the relayer's
@@ -24,8 +19,8 @@ class EscrowConfig {
   /// The smallest entitlement the relayer sponsors (its default `--min-entitlement`), in ZIL.
   static const relayerMinimumZil = 1000;
 
-  /// The relayer's JSON-RPC endpoint; the relayer also serves the app, so it is on the same origin.
-  static const relayerUrl = '/rpc';
+  /// The relayer's JSON-RPC endpoint (`--dart-define=RELAYER_URL=...`); by default `/rpc` on the app's own origin.
+  static const relayerUrl = String.fromEnvironment('RELAYER_URL', defaultValue: '/rpc');
 
   // These public RPC URLs are free and rate-limited. Replace them with
   // production RPC endpoints if the app needs higher or guaranteed capacity.

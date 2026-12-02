@@ -36,11 +36,6 @@ pub(crate) fn extract_accounts(data: &[u8]) -> anyhow::Result<(Address, Address)
     Ok((account, account))
 }
 
-pub(crate) fn extract_deadline(data: &[u8]) -> anyhow::Result<u64> {
-    let (_, deadline, _) = decode(data)?;
-    Ok(deadline)
-}
-
 pub(crate) fn extract_leaf(data: &[u8]) -> anyhow::Result<Leaf> {
     let c = claimCall::abi_decode_validate(data)?;
     Ok(Leaf { amount: c.leafAmount, proof: c.proof })
@@ -148,7 +143,6 @@ mod tests {
         assert!(format.validate_calldata(&data, &rules).is_ok());
         assert_eq!(format.extract_accounts(&data).unwrap(), (account, account));
         assert_eq!(format.extract_leaf(&data).unwrap(), a_leaf());
-        assert_eq!(format.deadline(&data).unwrap(), Some(five_days));
 
         // a shorter window than the deadline refuses it
         let short = Rules { claim_window: 3600, ..rules.clone() };
