@@ -124,6 +124,10 @@ sourcify() {   # <address> <path:Contract>
     | jq --arg v "$SOLC_LONG" --arg c "$name" --arg tx "$(creation_tx "$addr")" \
       '{stdJsonInput: ., compilerVersion: $v, contractIdentifier: $c, creationTransactionHash: $tx}')
   # through stdin: the escrow's input (~280 KB) is longer than a single command-line argument may be
+  if [ "$(curl -fsS "https://sourcify.dev/server/v2/contract/$CHAIN/$addr" | jq -r '.match // empty')" = exact_match ]; then
+    echo "$name at $addr: exact match on Sourcify (already)"
+    return
+  fi
   # Sourcify refuses a submission now and then (a busy server, or a creation transaction it has not seen yet): retried
   local response=
   for _ in $(seq 6); do
