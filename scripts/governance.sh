@@ -53,6 +53,8 @@
 #   - A key without an override takes <leafAmount> and <proof> if it is in the list (the escrow checks them), and is
 #     passed without them only if it is not in the list. That is looked up in LIST with zil-snapshot; the list's root
 #     must be the escrow's, so corrections are scheduled once the root is set.
+# A legacy account that has claimed is paid a correction only on a new proof from the ZKP app, for another destination:
+# the escrow does not pay the proof it claimed with again (ProofAlreadyPaid).
 #
 # Environment: RPC, DEPLOYMENT (deploy.sh's JSON) [deployment.json]; DELAY for schedule [the timelock's minimum
 # delay; the first root is scheduled with DELAY=172800, 48 h]; SALT [0x0…0]: a schedule and its execute must use the

@@ -84,6 +84,10 @@ contract L1EscrowTest {
     // made with the ZKP app's prover and production proving key for a throwaway seed phrase
     address private constant SOURCE = 0x6d71564D78b96419c5322B6bc4079d09f1b6cBdD;
     address private constant DESTINATION = 0x38467F10a56226E8147bD5C8977CeFC61A027B07;
+    // a second proof of the same seed phrase and account, for another destination
+    address private constant DESTINATION2 = 0x73866fDd138728D9999183704B0Eb0306d9111c6;
+    // the base field of the proof's curve points: (x, Q - y) is the negation of (x, y)
+    uint256 private constant Q = 21888242871839275222246405745257275088696311157297823662689037894645226208583;
     uint256 private constant ZQ2_CHAIN_ID = 32769;
     uint64 private constant WINDOW = 7 days;
     uint64 private constant FREEZE = 5 days;
@@ -405,7 +409,7 @@ contract L1EscrowTest {
         require(token.balanceOf(DESTINATION) == A_SOURCE, "destination was not paid");
         require(escrow.outstanding() == TOTAL - A_SOURCE, "outstanding");
 
-        vm.expectRevert(L1Escrow.NothingToClaim.selector);
+        vm.expectRevert(L1Escrow.ProofAlreadyPaid.selector);
         _claimZk(escrow, A_SOURCE, TestTree.proof(leaves, 1));
     }
 
@@ -458,6 +462,111 @@ contract L1EscrowTest {
         escrow.claim(account, deadline, signature, A_ACCOUNT, proof);
         vm.expectRevert(L1Escrow.NothingToClaim.selector);
         escrow.claim(account, deadline, signature, A_ACCOUNT, proof);
+    }
+
+    /// A proof that was paid is public. Once a correction gives its account a new amount, anyone could resend it and
+    /// have that amount paid to the proof's old destination, which the holder may no longer want or control. The
+    /// escrow refuses a paid proof in any encoding, and pays the holder's new proof, for another destination.
+    function test_aPaidProofIsRefusedAndACorrectionIsClaimedWithANewProof() public {
+        _setRoot();
+        bytes32[] memory merkleProof = TestTree.proof(leaves, 1);
+        require(!escrow.proofPaid(_signals(_zkFixture())), "paid before the claim");
+        _claimZk(escrow, A_SOURCE, merkleProof);
+        require(escrow.proofPaid(_signals(_zkFixture())), "the paid proof is not recorded");
+        require(!escrow.proofPaid(_signals(_zkFixture2())), "the record is not by the proof's public inputs");
+
+        vm.prank(ADMIN);
+        escrow.setEntitlement(_key(SOURCE), 0, 500 ether, 0, new bytes32[](0));
+
+        // anyone resends the old proof: as it was, without the leaf, and negated
+        vm.prank(STRANGER);
+        vm.expectRevert(L1Escrow.ProofAlreadyPaid.selector);
+        this.claimZk(_zkFixture(), A_SOURCE, merkleProof);
+        vm.prank(STRANGER);
+        vm.expectRevert(L1Escrow.ProofAlreadyPaid.selector);
+        this.claimZk(_zkFixture(), 0, new bytes32[](0));
+        // (-A, -B, C) is other calldata that verifies for the same public inputs: were it not valid, the escrow
+        // would revert with "Zk-proof failed" before it looks the proof up
+        (
+            uint256[2] memory pA,
+            uint256[2][2] memory pB,
+            uint256[2] memory pC,
+            uint256[4] memory pubSignals
+        ) = abi.decode(_zkFixture(), (uint256[2], uint256[2][2], uint256[2], uint256[4]));
+        (pA[1], pB[1][0], pB[1][1]) = (Q - pA[1], Q - pB[1][0], Q - pB[1][1]);
+        vm.expectRevert(L1Escrow.ProofAlreadyPaid.selector);
+        escrow.claim(pA, pB, pC, pubSignals, 0, new bytes32[](0));
+        require(token.balanceOf(DESTINATION) == A_SOURCE, "the old destination was paid again");
+        require(escrow.outstanding() == TOTAL - A_SOURCE + 500 ether, "the correction is still owed");
+
+        // the holder's new proof pays the correction to its destination, once
+        vm.prank(RELAYER);
+        this.claimZk(_zkFixture2(), 0, new bytes32[](0));
+        require(token.balanceOf(DESTINATION2) == 500 ether, "the new destination was not paid");
+        require(token.balanceOf(DESTINATION) == A_SOURCE, "the old destination");
+        require(escrow.outstanding() == TOTAL - A_SOURCE, "outstanding");
+        vm.expectRevert(L1Escrow.ProofAlreadyPaid.selector);
+        this.claimZk(_zkFixture2(), 0, new bytes32[](0));
+    }
+
+    /// The negated proof is paid like the original while its public inputs have not been paid: the record must not
+    /// be by the proof's bytes.
+    function test_aNegatedProofIsThePaidProof() public {
+        _setRoot();
+        (
+            uint256[2] memory pA,
+            uint256[2][2] memory pB,
+            uint256[2] memory pC,
+            uint256[4] memory pubSignals
+        ) = abi.decode(_zkFixture(), (uint256[2], uint256[2][2], uint256[2], uint256[4]));
+        (pA[1], pB[1][0], pB[1][1]) = (Q - pA[1], Q - pB[1][0], Q - pB[1][1]);
+        escrow.claim(pA, pB, pC, pubSignals, A_SOURCE, TestTree.proof(leaves, 1));
+        require(token.balanceOf(DESTINATION) == A_SOURCE, "the negated proof was not paid");
+
+        vm.prank(ADMIN);
+        escrow.setEntitlement(_key(SOURCE), 0, 500 ether, 0, new bytes32[](0));
+        vm.expectRevert(L1Escrow.ProofAlreadyPaid.selector);
+        _claimZk(escrow, 0, new bytes32[](0));
+    }
+
+    /// A claim that reverts records nothing: the holder sends the same proof again once the claims resume.
+    function test_aProofIsRecordedOnlyWhenItPays() public {
+        _setRoot();
+        bytes32[] memory merkleProof = TestTree.proof(leaves, 1);
+
+        vm.prank(GUARDIAN);
+        escrow.pause();
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        _claimZk(escrow, A_SOURCE, merkleProof);
+        vm.prank(ADMIN);
+        escrow.unpause();
+
+        vm.prank(GUARDIAN);
+        escrow.freeze(_key(SOURCE));
+        vm.expectRevert(abi.encodeWithSelector(L1Escrow.KeyFrozen.selector, uint64(block.timestamp) + FREEZE));
+        _claimZk(escrow, A_SOURCE, merkleProof);
+        vm.warp(block.timestamp + FREEZE);
+
+        vm.expectRevert(L1Escrow.InvalidMerkleProof.selector);
+        _claimZk(escrow, A_SOURCE + 1, merkleProof);
+
+        require(!escrow.proofPaid(_signals(_zkFixture())), "a claim that reverted used up its proof");
+        _claimZk(escrow, A_SOURCE, merkleProof);
+        require(token.balanceOf(DESTINATION) == A_SOURCE, "destination was not paid");
+        require(escrow.proofPaid(_signals(_zkFixture())), "the paid proof is not recorded");
+    }
+
+    /// The record is part of the proxy's storage: an upgrade keeps it.
+    function test_paidProofsSurviveAnUpgrade() public {
+        _setRoot();
+        _claimZk(escrow, A_SOURCE, TestTree.proof(leaves, 1));
+        L1Escrow next = new L1Escrow(IERC20(address(token)), WINDOW, FREEZE);
+        vm.prank(ADMIN);
+        escrow.upgradeToAndCall(address(next), "");
+        vm.prank(ADMIN);
+        escrow.setEntitlement(_key(SOURCE), 0, 500 ether, 0, new bytes32[](0));
+        vm.expectRevert(L1Escrow.ProofAlreadyPaid.selector);
+        _claimZk(escrow, 0, new bytes32[](0));
     }
 
     // --- corrections ---
@@ -818,13 +927,27 @@ contract L1EscrowTest {
     // --- helpers ---
 
     function _claimZk(L1Escrow target, uint256 leafAmount, bytes32[] memory proof) private {
+        _claimZk(target, _zkFixture(), leafAmount, proof);
+    }
+
+    function _claimZk(L1Escrow target, bytes memory fixture, uint256 leafAmount, bytes32[] memory proof) private {
         (
             uint256[2] memory pA,
             uint256[2][2] memory pB,
             uint256[2] memory pC,
             uint256[4] memory pubSignals
-        ) = abi.decode(_zkFixture(), (uint256[2], uint256[2][2], uint256[2], uint256[4]));
+        ) = abi.decode(fixture, (uint256[2], uint256[2][2], uint256[2], uint256[4]));
         target.claim(pA, pB, pC, pubSignals, leafAmount, proof);
+    }
+
+    /// A ZK claim sent by whoever calls this (vm.prank), so the escrow sees that account as the sender.
+    function claimZk(bytes memory fixture, uint256 leafAmount, bytes32[] memory proof) external {
+        _claimZk(escrow, fixture, leafAmount, proof);
+    }
+
+    /// A fixture proof's public inputs: [oldAddress, newAddress, domain, isHardened].
+    function _signals(bytes memory fixture) private pure returns (uint256[4] memory pubSignals) {
+        (,,, pubSignals) = abi.decode(fixture, (uint256[2], uint256[2][2], uint256[2], uint256[4]));
     }
 
     function _signClaim(address signer, uint64 deadline) private returns (bytes memory) {
@@ -862,5 +985,11 @@ contract L1EscrowTest {
     function _zq2Fixture() private pure returns (bytes memory) {
         return
             hex"1e8b379dcd92526ee5767559eb18f482301b6a452181580444666c4f203cae582751a05cd8a7b18e32de7f7966e87e22bd05f8d10ad3a57205a3516a6141aaea183bec4c43763668c7b0534ab3e41a2b05f0bc2edf34bcdb267b76f41ee254050c03797d6dbb4b2a62c985010e0509d7b13032d956092cc5ec068e2a682ad4f112028efa8be2e1537a79ea1de92e1abdb0e44a0c61804b4a296f2e4852eba046086bea21af1019b8952ba49f3d7fdef859266a91fab11d750b72c6e8e79252671d22394c2d7511eb60ff7f58f73665278d971f093fa847ee09a5a4af5a01e4ab131e567bc398131d10f912f1fd12561ea8ed8dd14854ebbba58b05119e8800d20000000000000000000000004d69cbf7cda2e4e47513afe79a19f4dd3949fa1300000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b0700000000000000000000000000000000000000000000000000000000000080010000000000000000000000000000000000000000000000000000000000000001";
+    }
+
+    /// A second proof of the ZKP app for the same account (SOURCE -> DESTINATION2, domain 1), made like the first.
+    function _zkFixture2() private pure returns (bytes memory) {
+        return
+            hex"2e4800a3d726cf7a9e559460f0f4c38321d5639c897cd2905939377ed71998750c3bc6a623578998c383c4ac8c7c9cef8b5506b8f914d6c923696b3610e56775237c72c85d495c32fe970d4999731174d0674cdbac97fcbb6893edae64576e5707c1bcae4f8a396f65b5058709269e80bc99c2426d01c98354a19659c413678a243cb49d40747c996dbf861c81b32030c235d0d0e0a89f6a8b305fb233cb6b8a094abf9c4062b9e3f7d52f56195236b0ff5c2486e261e6194f0e37117ebf98b219614ced0ab9a82129ac198d9f11cb1223addbbbc599e0afd871c189c8737b6f114df36d106368e46c182b5e0e37f244ac6dad388907f1ca8dc09f23b19a6fa70000000000000000000000006d71564d78b96419c5322b6bc4079d09f1b6cbdd00000000000000000000000073866fdd138728d9999183704b0eb0306d9111c600000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000";
     }
 }

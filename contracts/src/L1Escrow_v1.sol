@@ -23,6 +23,11 @@ import {Groth16Verifier} from "./verifier.sol";
 ///         one to correct an entitlement (`setEntitlement`), and a claim writes one with amount 0, so the same
 ///         mapping records both corrections and claims. A key with an override needs no Merkle proof.
 ///
+///         A ZKP-app proof is paid once: the escrow records the public inputs of every proof it pays and refuses
+///         them from then on. A paid proof is public, and a correction can give its account a new amount; without
+///         the record anyone could resend the proof and have that amount paid to its old destination. The holder
+///         claims it with a new proof, for another destination.
+///
 ///         The escrow tracks one total, `outstanding`: the sum of all entitlements not yet claimed. Everything else it
 ///         holds is unallocated (`balance - outstanding`); the admin can release it (`sweepUnallocated`), but neither
 ///         that nor a correction can take the escrow below what is still owed.
@@ -88,6 +93,7 @@ contract L1Escrow is
         bytes32 root;
         uint256 outstanding;
         mapping(bytes32 accountKey => Override) overrides;
+        mapping(bytes32 publicInputs => bool) paidProofs; // by keccak256(abi.encode(pubSignals)) of a paid proof
     }
 
     // keccak256(abi.encode(uint256(keccak256("zilliqa.l1escrow.storage")) - 1)) & ~bytes32(uint256(0xff))
@@ -128,6 +134,7 @@ contract L1Escrow is
     error InvalidSignature();
     error InvalidDeadline();
     error NothingToClaim();
+    error ProofAlreadyPaid();
     error RootNotSet();
     error RootAlreadySet();
     error InvalidRoot();
@@ -220,6 +227,12 @@ contract L1Escrow is
         return _isLeaf(accountKey, leafAmount, proof) ? leafAmount : 0;
     }
 
+    /// @notice Whether a ZKP-app proof with these public inputs has been paid: the escrow refuses another claim with
+    ///         them. `pubSignals` as in the ZK `claim`: [oldAddress, newAddress, domain, isHardened].
+    function proofPaid(uint256[4] calldata pubSignals) external view returns (bool) {
+        return _s().paidProofs[keccak256(abi.encode(pubSignals))];
+    }
+
     /// @notice The EIP-712 digest an account signs to claim.
     function claimDigest(
         address account,
@@ -292,6 +305,8 @@ contract L1Escrow is
     ///         and no proof). `expected` must equal it, so a claim that lands first makes the correction revert
     ///         instead of paying twice. An increase must be covered by the unallocated part; a reduction returns
     ///         the difference to it. A correction ends the key's freeze and lets a guardian freeze the key again.
+    ///         A legacy account that has claimed is paid a correction only on a new proof, for another destination:
+    ///         the proof it claimed with is not paid again (`proofPaid`).
     /// @dev A key that has a leaf but is corrected as if it had none keeps its leaf amount in `outstanding`, which
     ///      then overstates what is owed: the safe direction.
     function setEntitlement(
@@ -329,7 +344,8 @@ contract L1Escrow is
 
     // --- claims ---
 
-    /// @notice Pays the destination committed by a valid legacy-account proof.
+    /// @notice Pays the destination committed by a valid legacy-account proof. A proof is paid once: a claim with
+    ///         public inputs that have been paid reverts with ProofAlreadyPaid, whatever the proof's bytes.
     /// @param pubSignals [oldAddress, newAddress, domain, isHardened]
     /// @param leafAmount, proof The account's leaf; ignored (pass 0 and no proof) if the key has an override.
     function claim(
@@ -346,6 +362,7 @@ contract L1Escrow is
             pC,
             pubSignals
         );
+        _recordPaidProof(pubSignals);
         uint256 amount = _payout(account, recipient, leafAmount, proof);
         emit ClaimEvent(msg.sender, account, recipient, amount);
     }
@@ -385,6 +402,16 @@ contract L1Escrow is
             ZeroAddress()
         );
         require(verifyProof(pA, pB, pC, pubSignals), InvalidZkProof());
+    }
+
+    /// @dev Records a verified proof as paid, and reverts if it has been paid before. The record is by the proof's
+    ///      public inputs: other proof bytes verify for the same inputs, e.g. (-A, -B, C). A claim that reverts
+    ///      after this records nothing.
+    function _recordPaidProof(uint256[4] calldata pubSignals) private {
+        L1EscrowStorage storage $ = _s();
+        bytes32 publicInputs = keccak256(abi.encode(pubSignals));
+        require(!$.paidProofs[publicInputs], ProofAlreadyPaid());
+        $.paidProofs[publicInputs] = true;
     }
 
     /// @dev Checks that `account` signed a claim whose deadline has not passed and lies within CLAIM_WINDOW.
