@@ -113,7 +113,8 @@ dry_run() {   # <implementation>, deployed on the fork (it may exist only there)
   echo "dry run: the escrow at $ESCROW, upgraded from $previous to $impl (VERSION $(cast call --rpc-url "$RPC" "$ESCROW" \
     'VERSION()(uint64)' 2>/dev/null || echo ?) -> $(cast call --rpc-url "$FORK" "$ESCROW" 'VERSION()(uint64)' 2>/dev/null || echo ?))"
   if [ "$before" != "$after" ]; then
-    diff <(echo "$before") <(echo "$after") | sed -n 's/^</  before:/p; s/^>/  after: /p' >&2
+    # diff exits 1 when the two differ, which would end the script here (set -e, pipefail)
+    diff <(echo "$before") <(echo "$after") | sed -n 's/^</  before:/p; s/^>/  after: /p' >&2 || true
     [ "${ALLOW_CHANGES:-0}" = 1 ] || fail "the escrow's state reads differently after the upgrade (ALLOW_CHANGES=1 if intended)"
     echo "dry run: state changed as above (ALLOW_CHANGES=1)"
   else
