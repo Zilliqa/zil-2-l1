@@ -1,4 +1,3 @@
-# Relayer + l2escrow web app (./build-image.sh).
 # librapidsnark requires >= trixie (will not link with bookworm)
 #
 # Usage:

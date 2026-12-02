@@ -1,0 +1,101 @@
+name: Pages
+
+# Builds the claim app, force-pushes the build to the gh_pages branch (a single orphan commit) and deploys that branch
+# to GitHub Pages.
+#
+# For now the app bundles the Merkle files of the mock anvil list (app/tool/anvil.csv, via app/tool/mock_merkle.sh)
+# and claims from a placeholder escrow: replace LIST and ESCROW_ADDRESS once the list is published and the escrow
+# deployed. An app built with another list's files refuses every lookup.
+#
+# Settings > Pages > Source must be "GitHub Actions".
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - app/**
+      - snapshot/**
+      - .github/workflows/pages.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # placeholder until the escrow is deployed
+  ESCROW_ADDRESS: '0x5555555555555555555555555555555555555555'
+  RELAYER_URL: https://l1-relayer.zilliqa.com/rpc
+  # the migration list bundled with the app, relative to the repository (mock list until the real one is published)
+  LIST: app/tool/anvil.csv
+  PAGES_BRANCH: gh_pages
+  # keep in step with ci.yaml
+  FLUTTER_VERSION: 3.50.0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: snapshot
+      - name: Merkle files
+        run: LIST="$GITHUB_WORKSPACE/$LIST" app/tool/mock_merkle.sh
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Build
+        working-directory: app
+        run: |
+          # the packages exactly as app/pubspec.lock pins them
+          flutter pub get --enforce-lockfile
+          flutter build web --release \
+            --base-href "/${GITHUB_REPOSITORY#*/}/" \
+            --dart-define=ESCROW_ADDRESS="$ESCROW_ADDRESS" \
+            --dart-define=RELAYER_URL="$RELAYER_URL"
+          test -f build/web/assets/merkle/top.txt \
+            && test "$(ls build/web/assets/merkle/shards/*.csv | wc -l)" = 4096 \
+            || { echo "::error::the build has no Merkle files"; exit 1; }
+      - name: Push to ${{ env.PAGES_BRANCH }}
+        working-directory: app/build/web
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          touch .nojekyll
+          git init -q -b "$PAGES_BRANCH"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -q -m "deploy: claim app from ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "HEAD:refs/heads/$PAGES_BRANCH"
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.PAGES_BRANCH }}
+      - uses: actions/configure-pages@v5
+      # the action leaves out .git
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -19,8 +19,8 @@ class EscrowConfig {
   /// The smallest entitlement the relayer sponsors (its default `--min-entitlement`), in ZIL.
   static const relayerMinimumZil = 1000;
 
-  /// The relayer's JSON-RPC endpoint; the relayer also serves the app, so it is on the same origin.
-  static const relayerUrl = '/rpc';
+  /// The relayer's JSON-RPC endpoint (`--dart-define=RELAYER_URL=...`); by default `/rpc` on the app's own origin.
+  static const relayerUrl = String.fromEnvironment('RELAYER_URL', defaultValue: '/rpc');
 
   // These public RPC URLs are free and rate-limited. Replace them with
   // production RPC endpoints if the app needs higher or guaranteed capacity.

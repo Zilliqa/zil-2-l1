@@ -12,6 +12,8 @@ zil-snapshot merkle <list.csv> merkle
 tool/mock_merkle.sh
 
 flutter run -d chrome --dart-define=ESCROW_ADDRESS=0x...
+# RELAYER_URL: the relayer's JSON-RPC endpoint (default /rpc, on the app's own origin)
+flutter run -d chrome --dart-define=ESCROW_ADDRESS=0x... --dart-define=RELAYER_URL=https://relayer.example/rpc
 ```
 
 Debug and profile builds use Ethereum Sepolia (chain ID 11155111), release builds Ethereum mainnet (chain ID 1). `lib/config.dart`
