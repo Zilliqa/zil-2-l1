@@ -131,13 +131,14 @@ Holders check the published list with the same binary, which needs neither a che
 
 ## Results
 
-Test compilations, each from the checkpoint it names:
+Test compilations, each from the checkpoint it names (the first two were compiled before the attacker addresses were
+excluded):
 
-| Snapshot block | Entries | Total ZIL | Excluded (owed to 524 contracts) | `snapshot.csv` SHA-256 |
+| Snapshot block | Entries | Total ZIL | Excluded ZIL (recipients) | `snapshot.csv` SHA-256 |
 |---|---|---|---|---|
-| 39,567,600 (`039571200.ckpt`) | 1,355,599 | 20,335,211,225.282979570845117157 | 111,152,759.245360998780552708 | `636146420c64881921ace32a154649b237557f17027014071057822d8a5783d0` |
-| 40,086,000 (`040089600.ckpt`) | 1,355,699 | 20,352,640,034.999137848554091424 | 110,750,435.900385358578968882 | `488e2f1aae8e4af66dc83a166b3cd07e2728e47dea33e6d74e9fb51305080bf7` |
-| 40,172,400 (`040176000.ckpt`) | 1,355,805 | 20,353,837,923.899107791946419321 | 110,446,472.918203207881211948 | `51c6a94f16f53d24afcd512382963b81d9aee15f3d854adbba96f8fff6b9eb77` |
+| 39,567,600 (`039571200.ckpt`) | 1,355,599 | 20,335,211,225.282979570845117157 | 111,152,759.245360998780552708 (524 contracts) | `636146420c64881921ace32a154649b237557f17027014071057822d8a5783d0` |
+| 40,086,000 (`040089600.ckpt`) | 1,355,699 | 20,352,640,034.999137848554091424 | 110,750,435.900385358578968882 (524 contracts) | `488e2f1aae8e4af66dc83a166b3cd07e2728e47dea33e6d74e9fb51305080bf7` |
+| 40,172,400 (`040176000.ckpt`) | 1,355,804 | 20,353,788,756.508107038137219321 | 110,495,640.309203961690411948 (524 contracts, 1 attacker address) | `75ebb0953f96f4479dca2d6bc8ec03e9efa1beca0321e8fa1cf657cc13464cde` |
 
 Every list in the table reconciles: the deposit contract's balance exactly, the staking pools' to within rounding. The
 compilation stops if either check fails.

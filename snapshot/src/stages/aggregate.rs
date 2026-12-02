@@ -11,15 +11,19 @@
 //!         excluded_contract_recipients.tsv, aggregate_summary.json
 use crate::abi::hex;
 use crate::fmtjson::{J, commas, escape};
-use alloy::primitives::keccak256;
+use alloy::primitives::{Address, keccak256};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
 const COLS: [&str; 7] = ["balance", "stake", "unbonding", "rewards", "commission", "lst_value", "escrow"];
-const ATTACKER_ADDRESSES: [&str; 2] =
-    ["0x29CD9c758239259a15792591a9aa64667a409572", "0x72852Ca943cDc2670B05238783ffBcAa0aE26d82"];
+const ATTACKER_ADDRESSES: [&str; 2] = [
+    // 8 Oct 2026 bridge theft: the stolen bridge validator key that signed the forged releases
+    "0x29CD9c758239259a15792591a9aa64667a409572",
+    // 8 Oct 2026 bridge theft: the attacker's address that received the stolen bridge funds on Ethereum
+    "0x72852Ca943cDc2670B05238783ffBcAa0aE26d82",
+];
 type Key = [u8; 32];
 
 fn kh(addr20: &[u8]) -> Key {
@@ -136,7 +140,7 @@ pub fn run(out: &Path, accounts: &Path, addr_files: &[String]) -> Result<()> {
     }
     let mut attackers = HashSet::new();
     for a in ATTACKER_ADDRESSES {
-        let a = parse_addr(&a.to_lowercase())?;
+        let a = Address::parse_checksummed(a, None).with_context(|| format!("attacker address {a}"))?.into_array();
         addr_of.insert(kh(&a), a);
         attackers.insert(kh(&a));
     }
@@ -253,4 +257,37 @@ pub fn run(out: &Path, accounts: &Path, addr_files: &[String]) -> Result<()> {
     println!("excluded contract recipients: {} ({} ZIL)", excluded.len(), commas(excluded_sum / e18));
     let _ = eoa_sum;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excludes_attacker_addresses() {
+        let dir = std::env::temp_dir().join(format!("zil-snapshot-{}-aggregate", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = |a: &str| hex(&kh(&parse_addr(&a.to_lowercase()).unwrap()));
+        let holder = "0x00000000000000000000000000000000000000aa";
+        let pool = "0x00000000000000000000000000000000000000bb";
+        let [validator, recipient] = ATTACKER_ADDRESSES;
+        let write = |name: &str, text: String| std::fs::write(dir.join(name), text).unwrap();
+        write("accounts.tsv", format!("{}\t0\t100\teoa\t0\n{}\t0\t7\teoa\t0\n", key(holder), key(validator)));
+        write(
+            "pool_positions.tsv",
+            format!("address\tpool\tstake\tunbonding\trewards\tcommission\tlst_value\n{recipient}\t{pool}\t5\t0\t0\t0\t0\n"),
+        );
+        write("direct_stake.tsv", "control_address\tbls_key\tstake\tunbonding\tcontrol_has_code\n".to_string());
+        write("escrow_balances.tsv", format!("key\taddress\tescrow_wei\tsources\n0x{}\t{validator}\t3\tDeposited\n", key(validator)));
+        run(&dir, &dir.join("accounts.tsv"), &[]).unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read("snapshot.csv"), format!("0x{},100\n", key(holder)));
+        let excluded = read("excluded_contract_recipients.tsv");
+        let line = |a: &str, total: u32, parts: &str| format!("0x{}\t{}\tattacker\t{total}\t{{{parts}}}", key(a), a.to_lowercase());
+        assert!(excluded.lines().any(|l| l == line(validator, 10, r#""balance": "7", "escrow": "3""#)), "{excluded}");
+        assert!(excluded.lines().any(|l| l == line(recipient, 5, r#""stake": "5""#)), "{excluded}");
+        assert_eq!(excluded.lines().count(), 3, "{excluded}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
