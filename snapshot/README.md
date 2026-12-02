@@ -66,8 +66,9 @@ target/release/zil-snapshot --out out --db db.sqlite3 --checkpoint-file 04017600
 **Rules** (`aggregate`): only externally owned accounts get entries, since every entry must be claimable by an
 EIP-712 signature or a proof of the seed phrase, and a contract can do neither. Contract balances are not migrated,
 except that the deposit contract's, the pools' and the escrow's holdings are attributed to the accounts they are owed
-to; amounts these owe to a contract are excluded as well and listed in `excluded_contract_recipients.tsv`; the zero
-address is excluded. All amounts are in wei (10⁻¹⁸ ZIL).
+to; amounts these owe to a contract are excluded as well and listed in `excluded_contract_recipients.tsv`, and so is
+everything held by or owed to the attacker addresses in `ATTACKER_ADDRESSES` (`src/stages/aggregate.rs`, kind
+`attacker`); the zero address is excluded. All amounts are in wei (10⁻¹⁸ ZIL).
 
 ## Outputs
 
@@ -77,7 +78,8 @@ address is excluded. All amounts are in wei (10⁻¹⁸ ZIL).
   escrow, with the address where the compilation saw it (in staking positions, escrow records or the payout file).
 - `reconciliation.json`, `aggregate_summary.json`: totals and checks; the reconciliation covers the source contracts'
   full holdings, including what they owe to contracts.
-- `excluded_contract_recipients.tsv`: the staking and escrow amounts owed to contracts, which are not in the list.
+- `excluded_contract_recipients.tsv`: the staking and escrow amounts owed to contracts, and everything held by or
+  owed to the attacker addresses, which are not in the list.
 - `CHECKPOINT`, `SNAPSHOT_BLOCK`: the checkpoint file the list was compiled from, with its SHA-256, and the snapshot
   block.
 

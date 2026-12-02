@@ -4,7 +4,8 @@
 //!         address files: any text files (glob patterns); every 0x + 40-hex token recovers key -> address.
 //! Rules : only externally owned accounts get entries (a contract can neither sign a claim nor prove a seed phrase):
 //!         native balance only for kind == eoa; zero address excluded; contract balances are not entries, and
-//!         staking/escrow amounts owed TO a contract are excluded too and listed (excluded_contract_recipients.tsv).
+//!         staking/escrow amounts owed TO a contract are excluded too and listed (excluded_contract_recipients.tsv),
+//!         and so is everything held by or owed to an attacker address (ATTACKER_ADDRESSES, kind "attacker").
 //! Out   : components.tsv (internal audit file, with addresses where known), snapshot.csv (the published list:
 //!         key,amountWei with key = keccak256(address) only),
 //!         excluded_contract_recipients.tsv, aggregate_summary.json
@@ -17,6 +18,8 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 const COLS: [&str; 7] = ["balance", "stake", "unbonding", "rewards", "commission", "lst_value", "escrow"];
+const ATTACKER_ADDRESSES: [&str; 2] =
+    ["0x29CD9c758239259a15792591a9aa64667a409572", "0x72852Ca943cDc2670B05238783ffBcAa0aE26d82"];
 type Key = [u8; 32];
 
 fn kh(addr20: &[u8]) -> Key {
@@ -131,6 +134,12 @@ pub fn run(out: &Path, accounts: &Path, addr_files: &[String]) -> Result<()> {
     for r in tsv("escrow_balances.tsv")? {
         put(&mut rows, &r[1], 6, r[2].parse()?)?;
     }
+    let mut attackers = HashSet::new();
+    for a in ATTACKER_ADDRESSES {
+        let a = parse_addr(&a.to_lowercase())?;
+        addr_of.insert(kh(&a), a);
+        attackers.insert(kh(&a));
+    }
 
     // key -> address recovery from any address-bearing file
     let mut need: HashSet<Key> = rows.keys().filter(|k| !addr_of.contains_key(*k)).copied().collect();
@@ -169,9 +178,9 @@ pub fn run(out: &Path, accounts: &Path, addr_files: &[String]) -> Result<()> {
         }
         let a = addr_of.get(k).map(|a| format!("0x{}", hex(a))).unwrap_or_default();
         let kx = hex(k);
-        if let Some(kind) = kind_of.get(k) {
+        if let Some(kind) = kind_of.get(k).map(String::as_str).or(attackers.contains(k).then_some("attacker")) {
             add(&mut excluded_sum, t)?;
-            excluded.push((kx, a, kind.clone(), t, *r));
+            excluded.push((kx, a, kind.to_string(), t, *r));
             continue;
         }
         for c in 0..7 {
