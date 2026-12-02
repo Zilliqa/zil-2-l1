@@ -331,6 +331,8 @@ mod tests {
             calldata: Bytes::from(vec![calldata]),
             accepted_hash: B256::repeat_byte(calldata),
             leaf: Default::default(),
+            allowance: B256::repeat_byte(claimant),
+            proof_inputs: None,
         }
     }
 

@@ -36,6 +36,11 @@ pub(crate) fn extract_leaf(calldata: &[u8]) -> anyhow::Result<Leaf> {
     Ok(Leaf { amount: c.leafAmount, proof: c.proof })
 }
 
+/// The proof's public inputs, [oldAddress, newAddress, domain, isHardened]: what the escrow records a paid proof by.
+pub(crate) fn public_inputs(calldata: &[u8]) -> anyhow::Result<[U256; 4]> {
+    Ok(claimCall::abi_decode_validate(calldata)?.pubSignals)
+}
+
 pub(crate) fn validate_calldata(calldata: &[u8], zk_domain: U256) -> anyhow::Result<()> {
     let c = claimCall::abi_decode_validate(calldata)?;
     #[allow(non_snake_case)]
@@ -71,10 +76,15 @@ pub(crate) fn validate_calldata(calldata: &[u8], zk_domain: U256) -> anyhow::Res
 mod tests {
     use std::str::FromStr;
 
-    use alloy::primitives::{Address, B256};
+    use alloy::{
+        network::TransactionBuilder,
+        primitives::{Address, B256, keccak256},
+        rpc::types::TransactionRequest,
+        sol_types::SolValue,
+    };
 
     use super::*;
-    use crate::{ClaimFormat, MAX_RPC_BODY_BYTES, claim_format::Rules};
+    use crate::{ClaimFormat, MAX_RPC_BODY_BYTES, claim_format::Rules, validate_send_transaction};
 
     /// The call the ZKP app produces: its proof without a leaf.
     mod zkp_app {
@@ -132,6 +142,43 @@ mod tests {
         let accounts = (Address::from_str(SOURCE).unwrap(), Address::from_str(DESTINATION).unwrap());
         assert_eq!(format.extract_accounts(&data).unwrap(), accounts);
         assert_eq!(format.extract_leaf(&data).unwrap(), a_leaf());
+    }
+
+    /// A paid proof is public: anyone can send it again. Counted by account, that would use up the allowance of the
+    /// holder's new proof, which is how a correction of a legacy account that has claimed is claimed.
+    #[test]
+    fn a_zk_claims_allowance_is_counted_by_its_public_inputs() {
+        let (source, destination) = (Address::from_str(SOURCE).unwrap(), Address::from_str(DESTINATION).unwrap());
+        // a list of this one leaf: its hash is the root
+        let leaf = Leaf { amount: U256::from(1_000u64), proof: vec![] };
+        let mut encoded = [0u8; 64];
+        encoded[..32].copy_from_slice(keccak256(source).as_slice());
+        encoded[32..].copy_from_slice(&leaf.amount.to_be_bytes::<32>());
+        let rules = Rules { root: keccak256(keccak256(encoded)), ..rules(Address::ZERO) };
+
+        let data = escrow_claim(&leaf);
+        let request = TransactionRequest::default().with_from(source).with_to(destination).with_input(data.clone());
+        let validated = validate_send_transaction(request, &rules).unwrap();
+        let inputs = [
+            U256::from_be_slice(source.as_slice()),
+            U256::from_be_slice(destination.as_slice()),
+            U256::from(0x8001),
+            U256::from(1),
+        ];
+        assert_eq!(validated.proof_inputs, Some(inputs));
+        // the escrow's own record of a paid proof: keccak256(abi.encode(pubSignals))
+        assert_eq!(validated.allowance, keccak256(inputs.abi_encode()));
+        assert_ne!(validated.allowance, validated.claimant);
+
+        let allowance = |data: &[u8]| keccak256(public_inputs(data).unwrap().abi_encode());
+        // other proof bytes for the same public inputs share the allowance (pA is the claim's first word)
+        let mut other_bytes = data.clone();
+        other_bytes[4 + 31] ^= 1;
+        assert_eq!(allowance(&other_bytes), validated.allowance);
+        // another destination has its own (pubSignals[1] is the claim's 10th word)
+        let mut other_destination = data;
+        other_destination[4 + 9 * 32 + 31] ^= 1;
+        assert_ne!(allowance(&other_destination), validated.allowance);
     }
 
     #[test]
