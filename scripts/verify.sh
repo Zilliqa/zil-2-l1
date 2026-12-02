@@ -119,13 +119,20 @@ SOLC_LONG=$("$SOLC" --version | sed -n 's/^Version: \([0-9.]*+commit\.[0-9a-f]*\
 # Sourcify through its v2 API (forge 1.2's client uses the retired one), with the same standard JSON input as the
 # check above; an exact match is required, a partial one fails the script
 sourcify() {   # <address> <path:Contract>
-  local addr=$1 name=$2 req job status match
+  local addr=$1 name=$2 req job= status match
   req=$(forge verify-contract --show-standard-json-input "$addr" "$name" --chain "$CHAIN" \
     | jq --arg v "$SOLC_LONG" --arg c "$name" --arg tx "$(creation_tx "$addr")" \
       '{stdJsonInput: ., compilerVersion: $v, contractIdentifier: $c, creationTransactionHash: $tx}')
   # through stdin: the escrow's input (~280 KB) is longer than a single command-line argument may be
-  job=$(echo "$req" | curl -fsS -X POST -H 'content-type: application/json' --data-binary @- \
-    "https://sourcify.dev/server/v2/verify/$CHAIN/$addr" | jq -er .verificationId) || fail "$name at $addr: Sourcify refused the submission"
+  # Sourcify refuses a submission now and then (a busy server, or a creation transaction it has not seen yet): retried
+  local response=
+  for _ in $(seq 6); do
+    response=$(echo "$req" | curl -sS -X POST -H 'content-type: application/json' --data-binary @- \
+      "https://sourcify.dev/server/v2/verify/$CHAIN/$addr") || response=
+    job=$(echo "$response" | jq -er .verificationId 2>/dev/null) && break
+    sleep 20
+  done
+  [ -n "$job" ] || fail "$name at $addr: Sourcify refused the submission: $response"
   for _ in $(seq 60); do
     status=$(curl -fsS "https://sourcify.dev/server/v2/verify/$job")
     [ "$(echo "$status" | jq -r .isJobCompleted)" = true ] && break
