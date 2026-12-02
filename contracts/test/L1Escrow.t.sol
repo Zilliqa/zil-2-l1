@@ -186,6 +186,48 @@ contract L1EscrowTest {
         escrow.upgradeToAndCall(address(next), "");
     }
 
+    /// An upgrade to a new implementation keeps everything in the proxy's storage: the root, what is owed, claims,
+    /// corrections, freezes, the pause, the admin and the guardian; claims and governance work on afterwards.
+    function test_upgradeKeepsTheState() public {
+        _setRoot();
+        vm.prank(direct);
+        escrow.claim(A_DIRECT, TestTree.proof(leaves, 2));
+        vm.prank(ADMIN);
+        escrow.setEntitlement(_key(other), A_OTHER, A_OTHER + 1 ether, A_OTHER, TestTree.proof(leaves, 3));
+        vm.prank(GUARDIAN);
+        escrow.freeze(_key(last));
+        vm.prank(GUARDIAN);
+        escrow.pause();
+        uint256 outstanding = escrow.outstanding();
+        uint64 frozenUntil = escrow.frozenUntil(_key(last));
+
+        L1Escrow next = new L1Escrow(IERC20(address(token)), WINDOW, FREEZE);
+        vm.prank(ADMIN);
+        escrow.upgradeToAndCall(address(next), "");
+
+        require(escrow.root() == TestTree.root(leaves), "root");
+        require(escrow.outstanding() == outstanding && outstanding == TOTAL - A_DIRECT + 1 ether, "outstanding");
+        (uint256 claimedAmount, bool claimedSet) = escrow.overrideOf(_key(direct));
+        require(claimedAmount == 0 && claimedSet, "a claim");
+        (uint256 corrected, bool correctedSet) = escrow.overrideOf(_key(other));
+        require(corrected == A_OTHER + 1 ether && correctedSet, "a correction");
+        require(escrow.frozenUntil(_key(last)) == frozenUntil && frozenUntil > block.timestamp, "a freeze");
+        require(escrow.paused(), "the pause");
+        require(
+            escrow.hasRole(escrow.DEFAULT_ADMIN_ROLE(), ADMIN) && escrow.hasRole(escrow.GUARDIAN_ROLE(), GUARDIAN),
+            "admin and guardian"
+        );
+
+        vm.prank(ADMIN);
+        escrow.unpause();
+        vm.prank(other);
+        escrow.claim(0, new bytes32[](0));
+        require(token.balanceOf(other) == A_OTHER + 1 ether, "a claim after the upgrade");
+        vm.prank(direct);
+        vm.expectRevert(L1Escrow.NothingToClaim.selector);
+        escrow.claim(A_DIRECT, TestTree.proof(leaves, 2));
+    }
+
     function test_adminRoleMovesInTwoSteps() public {
         bytes32 admin = escrow.DEFAULT_ADMIN_ROLE();
         require(escrow.defaultAdmin() == ADMIN && escrow.owner() == ADMIN, "default admin");

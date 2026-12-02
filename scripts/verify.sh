@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Publishes the source code of a deployment (deploy.sh's JSON) on Etherscan and Sourcify: the timelock, the L1Escrow
 # implementation (with the Groth16 verifier it inherits), the escrow's ERC1967 proxy and ZilToken, and on Etherscan
-# links the proxy to the implementation. Run it from the commit that was deployed, so the build matches the deployed
-# bytecode.
+# links the proxy to the implementation it runs. Run it from the commit that was deployed, so the build matches the
+# deployed bytecode. With IMPLEMENTATION, it publishes only that implementation, one that upgrade.sh deployed later
+# (run it from that implementation's commit, recorded in DEPLOYMENT); with LINK_ONLY=1, it only links the proxy on
+# Etherscan to the implementation it runs now (upgrade.sh finish, once an upgrade has executed).
 #
 # Before submitting anything, it compiles each contract from the exact input it would submit (forge's standard JSON
 # input, with solc as foundry.toml pins it) and compares the result plus the constructor arguments, byte for byte,
@@ -15,6 +17,8 @@
 #   ETHERSCAN_API_KEY  Etherscan API key (one key covers mainnet and Sepolia)
 #   DEPLOYMENT         deploy.sh's JSON [deployment.json]
 #   VERIFIERS          where to publish, of "etherscan sourcify" [etherscan sourcify]
+#   IMPLEMENTATION     publish only this implementation, one of DEPLOYMENT's upgrades [unset: the whole deployment]
+#   LINK_ONLY          1: publish nothing, only link the proxy on Etherscan to its current implementation [0]
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -34,7 +38,30 @@ get() { jq -er ".$1" "$DEPLOYMENT"; }
 TIMELOCK=$(get timelock) IMPL=$(get implementation) PROXY=$(get escrow) TOKEN=$(get token) SAFE=$(get safe)
 MIN_DELAY=$(get minDelay) CLAIM_WINDOW=$(get claimWindow) FREEZE_WINDOW=$(get freezeWindow)
 
-# address | contract | ABI-encoded constructor arguments, as deploy.sh created them
+# the implementation the proxy runs now: the one Etherscan's "Read/Write as Proxy" must show
+CURRENT_IMPL=$(cast parse-bytes32-address "$(cast storage --rpc-url "$RPC" "$PROXY" \
+  0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc)")
+
+link_proxy() {   # on Etherscan: the proxy's page offers "Read as Proxy" / "Write as Proxy" with its implementation's ABI
+  local guid result
+  guid=$(curl -fsS -X POST "https://api.etherscan.io/v2/api?chainid=$CHAIN&module=contract&action=verifyproxycontract&apikey=$ETHERSCAN_API_KEY" \
+    --data-urlencode "address=$PROXY" --data-urlencode "expectedimplementation=$CURRENT_IMPL" | jq -er .result) \
+    || fail "Etherscan refused to link the proxy $PROXY"
+  result=
+  for _ in $(seq 20); do
+    sleep 5
+    result=$(curl -fsS "https://api.etherscan.io/v2/api?chainid=$CHAIN&module=contract&action=checkproxyverification&guid=$guid&apikey=$ETHERSCAN_API_KEY" | jq -r .result)
+    [[ "$result" == *"successfully updated"* ]] && break
+  done
+  [[ "$result" == *"successfully updated"* ]] || fail "Etherscan did not link the proxy $PROXY: $result"
+  echo "Etherscan: $PROXY is linked to its implementation $CURRENT_IMPL (Read/Write as Proxy)"
+}
+if [ "${LINK_ONLY:-0}" = 1 ]; then
+  link_proxy
+  exit 0
+fi
+
+# address | contract | ABI-encoded constructor arguments, as deploy.sh (or upgrade.sh) created them
 CONTRACT_LIST=(
   "$TIMELOCK|lib/openzeppelin-contracts/contracts/governance/TimelockController.sol:TimelockController|$(cast abi-encode \
     'constructor(uint256,address[],address[],address)' "$MIN_DELAY" "[$SAFE]" "[$SAFE]" 0x0000000000000000000000000000000000000000)"
@@ -44,6 +71,14 @@ CONTRACT_LIST=(
     'constructor(address,bytes)' "$IMPL" "$(cast calldata 'initialize(address,address)' "$TIMELOCK" "$SAFE")")"
   "$TOKEN|src/ZilToken.sol:ZilToken|$(cast abi-encode 'constructor(address)' "$PROXY")"
 )
+if [ -n "${IMPLEMENTATION:-}" ]; then
+  UPGRADE=$(jq -ec --arg impl "$(echo "$IMPLEMENTATION" | tr 'A-F' 'a-f')" \
+    '.upgrades // [] | map(select(.implementation == $impl)) | first' "$DEPLOYMENT") \
+    || fail "$IMPLEMENTATION is not one of $DEPLOYMENT's upgrades (upgrade.sh deploy records them)"
+  [ "$(git -C "$HERE" rev-parse HEAD)" = "$(echo "$UPGRADE" | jq -r .commit)" ] \
+    || echo "warning: this checkout is not $(echo "$UPGRADE" | jq -r .commit), the commit $IMPLEMENTATION was deployed from" >&2
+  CONTRACT_LIST=("$(echo "$UPGRADE" | jq -r '"\(.implementation)|\(.contract)|\(.constructorArgs)"')")
+fi
 
 cd "$CONTRACTS"
 forge build -q
@@ -110,18 +145,12 @@ for v in $VERIFIERS; do
     esac
   done
 done
+# the proxy is linked to the implementation it runs; an upgrade's implementation, before the upgrade executes, is not it
 if [[ " $VERIFIERS " == *" etherscan "* ]]; then
-  # link the proxy to its implementation, so its page offers "Read as Proxy" / "Write as Proxy" with the escrow's ABI
-  guid=$(curl -fsS -X POST "https://api.etherscan.io/v2/api?chainid=$CHAIN&module=contract&action=verifyproxycontract&apikey=$ETHERSCAN_API_KEY" \
-    --data-urlencode "address=$PROXY" --data-urlencode "expectedimplementation=$IMPL" | jq -er .result) \
-    || fail "Etherscan refused to link the proxy $PROXY"
-  result=
-  for _ in $(seq 20); do
-    sleep 5
-    result=$(curl -fsS "https://api.etherscan.io/v2/api?chainid=$CHAIN&module=contract&action=checkproxyverification&guid=$guid&apikey=$ETHERSCAN_API_KEY" | jq -r .result)
-    [[ "$result" == *"successfully updated"* ]] && break
-  done
-  [[ "$result" == *"successfully updated"* ]] || fail "Etherscan did not link the proxy $PROXY: $result"
-  echo "Etherscan: $PROXY is linked to its implementation (Read/Write as Proxy)"
+  if [ -z "${IMPLEMENTATION:-}" ] || [ "$(echo "$CURRENT_IMPL" | tr 'A-F' 'a-f')" = "$(echo "$IMPLEMENTATION" | tr 'A-F' 'a-f')" ]; then
+    link_proxy
+  else
+    echo "Etherscan: the proxy still runs $CURRENT_IMPL; upgrade.sh finish links it once the upgrade has executed"
+  fi
 fi
 [ -n "$VERIFIERS" ] && echo "published on: $VERIFIERS"
