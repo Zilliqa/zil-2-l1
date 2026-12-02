@@ -124,10 +124,19 @@ sourcify() {   # <address> <path:Contract>
     | jq --arg v "$SOLC_LONG" --arg c "$name" --arg tx "$(creation_tx "$addr")" \
       '{stdJsonInput: ., compilerVersion: $v, contractIdentifier: $c, creationTransactionHash: $tx}')
   # through stdin: the escrow's input (~280 KB) is longer than a single command-line argument may be
-  if [ "$(curl -fsS "https://sourcify.dev/server/v2/contract/$CHAIN/$addr" | jq -r '.match // empty')" = exact_match ]; then
-    echo "$name at $addr: exact match on Sourcify (already)"
-    return
-  fi
+  case "$(curl -fsS "https://sourcify.dev/server/v2/contract/$CHAIN/$addr" | jq -r '.match // empty')" in
+    exact_match)
+      echo "$name at $addr: exact match on Sourcify (already)"
+      return ;;
+    match)
+      # Sourcify matches a fresh deployment of an unmodified OpenZeppelin contract (the timelock, the proxy) with
+      # another source of the same bytecode within a minute, as a partial match, and does not replace that with an
+      # exact one ("already_verified"). For our own contracts only an exact match is acceptable.
+      [[ $name == lib/openzeppelin-contracts/* ]] \
+        || fail "$name at $addr on Sourcify: only a partial match, which Sourcify does not replace"
+      echo "$name at $addr: partial match on Sourcify (another source of OpenZeppelin's bytecode; Sourcify keeps it)"
+      return ;;
+  esac
   # Sourcify refuses a submission now and then (a busy server, or a creation transaction it has not seen yet): retried
   local response=
   for _ in $(seq 6); do
