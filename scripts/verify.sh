@@ -90,9 +90,14 @@ done
 [ -n "$SOLC" ] || fail "solc $SOLC_VERSION not found (forge build installs it)"
 export ETHERSCAN_API_KEY
 
-creation_tx() {   # <address> -> its creation transaction's hash, from Etherscan
-  curl -fsS "https://api.etherscan.io/v2/api?chainid=$CHAIN&module=contract&action=getcontractcreation&contractaddresses=$1&apikey=$ETHERSCAN_API_KEY" \
-    | jq -er '.result[0].txHash'
+creation_tx() {   # <address> -> its creation transaction's hash, from Etherscan, which indexes it a while after it is mined
+  local tx
+  for _ in $(seq 30); do
+    tx=$(curl -fsS "https://api.etherscan.io/v2/api?chainid=$CHAIN&module=contract&action=getcontractcreation&contractaddresses=$1&apikey=$ETHERSCAN_API_KEY" \
+      | jq -er '.result[0].txHash' 2>/dev/null) && { echo "$tx"; return; }
+    sleep 10
+  done
+  return 1
 }
 
 echo "== compiling what would be submitted and comparing it with the deployments (nothing is published yet)"
@@ -104,7 +109,7 @@ for c in "${CONTRACT_LIST[@]}"; do
     || fail "$name: forge could not build its verification input"
   built=$(echo "$input_json" | jq '.settings.outputSelection = {"*": {"*": ["evm.bytecode.object"]}}' | "$SOLC" --standard-json \
     | jq -er --arg f "$file" --arg c "$contract" '.contracts[$f][$c].evm.bytecode.object') || fail "$name: solc failed"
-  tx=$(creation_tx "$addr") || fail "$name at $addr: Etherscan does not know its creation transaction yet; try again in a minute"
+  tx=$(creation_tx "$addr") || fail "$name at $addr: Etherscan has not indexed its creation transaction after 5 minutes"
   [ "$(cast tx --rpc-url "$RPC" "$tx" input | lower)" = "0x$(echo "$built${args#0x}" | lower)" ] \
     || fail "$name at $addr: its deployment ($tx) is not what the submitted source compiles to with these arguments"
   echo "$name at $addr: the submitted source compiles to its deployment ($tx)"
