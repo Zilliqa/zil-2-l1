@@ -67,6 +67,8 @@ class ClaimWizard extends StatelessWidget {
                     return SizedBox(
                       height: flow.currentStep == ClaimStep.instructions.index
                           ? 1000
+                          : flow.currentStep == ClaimStep.confirmation.index && flow.proofPaid
+                          ? 900 // room for the paid proof's notice
                           : flow.currentStep == ClaimStep.userInputs.index ||
                                 flow.currentStep == ClaimStep.confirmation.index
                           ? 820

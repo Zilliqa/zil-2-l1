@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../config.dart';
 import '../models/entitlement_breakdown.dart';
+import '../models/legacy_claim_calldata.dart';
 import '../models/merkle_proof.dart';
 
 /// What an account can claim from the escrow now, and the leaf its claim must carry.
@@ -14,6 +15,7 @@ class Entitlement {
     required this.leaf,
     required this.overridden,
     this.paused = false,
+    this.proofPaid = false,
     this.breakdown,
   });
 
@@ -30,13 +32,19 @@ class Entitlement {
   /// The escrow's guardian paused the claims; they resume once governance unpauses them.
   final bool paused;
 
+  /// The escrow has paid the legacy claim's proof the entitlement was read with, and refuses it from now on: a
+  /// correction of the account is claimed with a new proof, for another destination.
+  final bool proofPaid;
+
   /// Where the list entry's amount comes from, for an entry that is more than a wallet balance; null otherwise, and
   /// when the app was built without the components files.
   final EntitlementBreakdown? breakdown;
 }
 
 abstract interface class EntitlementReader {
-  Future<Entitlement> fetch({required String account});
+  /// The entitlement of [account]. With [proof], the ZKP app's calldata of a legacy account's claim, it also says
+  /// whether the escrow has paid that proof.
+  Future<Entitlement> fetch({required String account, LegacyClaimCalldata? proof});
 
   void dispose();
 }
@@ -64,6 +72,9 @@ class EntitlementService implements EntitlementReader {
   static const _overrideSelector = '23aa34a4';
   static const _pausedSelector = '5c975abb';
 
+  /// proofPaid(uint256[4]), called with a proof's four public inputs
+  static const _proofPaidSelector = 'fde53bfb';
+
   final String rpcUrl;
   final String escrowAddress;
 
@@ -76,7 +87,7 @@ class EntitlementService implements EntitlementReader {
   int _requestId = 0;
 
   @override
-  Future<Entitlement> fetch({required String account}) async {
+  Future<Entitlement> fetch({required String account, LegacyClaimCalldata? proof}) async {
     final key = MerkleProof.accountKey(account);
     final shard = MerkleProof.shardName(MerkleProof.shardOf(key));
     final results = await Future.wait([
@@ -85,8 +96,10 @@ class EntitlementService implements EntitlementReader {
       _bundle.loadString('merkle/shards/$shard.csv'),
       _top == null ? _bundle.loadString('merkle/top.txt') : Future.value(''),
       _call('0x$_pausedSelector'),
+      if (proof != null) _call('0x$_proofPaidSelector${proof.publicInputs}'),
     ]);
     final paused = BigInt.parse(results[4].substring(2), radix: 16) != BigInt.zero;
+    final proofPaid = proof != null && BigInt.parse(results[5].substring(2), radix: 16) != BigInt.zero;
     final root = MerkleProof.fromHex(results[0]);
     if (root.every((b) => b == 0)) {
       throw StateError('Claims are not open yet: the escrow has no root.');
@@ -105,13 +118,21 @@ class EntitlementService implements EntitlementReader {
     final breakdown = leaf == null ? null : await _breakdown(shard, MerkleProof.toHex(key), leaf.amount);
     if (override[63] != 0) {
       final amount = BigInt.parse(MerkleProof.toHex(override.sublist(0, 32)).substring(2), radix: 16);
-      return Entitlement(claimable: amount, leaf: leaf, overridden: true, paused: paused, breakdown: breakdown);
+      return Entitlement(
+        claimable: amount,
+        leaf: leaf,
+        overridden: true,
+        paused: paused,
+        proofPaid: proofPaid,
+        breakdown: breakdown,
+      );
     }
     return Entitlement(
       claimable: leaf?.amount ?? BigInt.zero,
       leaf: leaf,
       overridden: false,
       paused: paused,
+      proofPaid: proofPaid,
       breakdown: breakdown,
     );
   }

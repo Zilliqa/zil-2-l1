@@ -41,6 +41,14 @@ void main() {
     expect(calldata?.sourceAddress, _validLegacySource);
     expect(calldata?.destinationAddress, _validLegacyDestination);
     expect(calldata?.chainId, BigInt.from(32769));
+    // the four public inputs, as the ZKP app encoded them
+    expect(
+      calldata?.publicInputs,
+      '000000000000000000000000680ffaeb3f8d74072d1a202d57ac8df8fada5fdf'
+      '0000000000000000000000000ca4cc82200c60da9da0ddef4e7c58b1b9464fd7'
+      '0000000000000000000000000000000000000000000000000000000000008001'
+      '0000000000000000000000000000000000000000000000000000000000000001',
+    );
   });
 
   test('formats legacy source as a Zilliqa bech32 address', () {
@@ -561,7 +569,7 @@ class _FakeEntitlementReader implements EntitlementReader {
   final List<String> accounts = [];
 
   @override
-  Future<Entitlement> fetch({required String account}) async {
+  Future<Entitlement> fetch({required String account, LegacyClaimCalldata? proof}) async {
     accounts.add(account);
     return Entitlement(claimable: _leaf.amount, leaf: _leaf, overridden: false);
   }

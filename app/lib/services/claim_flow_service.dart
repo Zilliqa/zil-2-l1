@@ -100,6 +100,10 @@ class ClaimFlowService extends ChangeNotifier {
   /// The escrow's guardian paused the claims (read with the entitlement).
   bool get claimsPaused => _entitlement?.paused ?? false;
 
+  /// The escrow has paid the legacy claim's proof (read with the entitlement): it refuses the proof from now on, so
+  /// the claim is not submitted.
+  bool get proofPaid => _entitlement?.proofPaid ?? false;
+
   /// The ZKP app's calldata with the source account's leaf, once its entitlement is loaded.
   String? get _zkCalldata {
     final entitlement = _entitlement;
@@ -144,6 +148,7 @@ class ClaimFlowService extends ChangeNotifier {
         _accountType == ClaimAccountType.legacy) {
       return _legacyCalldata.trim().isNotEmpty && legacyCalldataError == null;
     }
+    if (_currentStep == ClaimStep.confirmation.index && proofPaid) return false;
     return true;
   }
 
@@ -323,7 +328,11 @@ class ClaimFlowService extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final entitlement = await _entitlementReader.fetch(account: source);
+      final entitlement = await _entitlementReader.fetch(
+        account: source,
+        // a legacy claim's proof: the escrow pays it only once
+        proof: _accountType == ClaimAccountType.legacy ? LegacyClaimCalldata.tryParse(_legacyCalldata) : null,
+      );
       if (_isDisposed || request != _entitlementRequest) return;
       _entitlement = entitlement;
     } on Object catch (error) {
@@ -364,7 +373,7 @@ class ClaimFlowService extends ChangeNotifier {
   Future<void> submitWithWallet() async {
     final account = _walletAddress;
     final transactionData = submissionCalldata;
-    if (_isSubmitting || !hasEthBalance || transactionData == null) return;
+    if (_isSubmitting || !hasEthBalance || transactionData == null || proofPaid) return;
     if (account == null) {
       _submissionError = 'Connect a wallet before submitting.';
       notifyListeners();
@@ -398,7 +407,7 @@ class ClaimFlowService extends ChangeNotifier {
   Future<void> submitManually() async {
     final calldata = submissionCalldata;
     final account = _walletAddress;
-    if (_isSubmitting || calldata == null) return;
+    if (_isSubmitting || calldata == null || proofPaid) return;
     if (account == null) {
       _submissionError = 'Connect a wallet before submitting.';
       notifyListeners();

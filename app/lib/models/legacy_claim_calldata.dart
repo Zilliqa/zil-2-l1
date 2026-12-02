@@ -3,6 +3,7 @@ class LegacyClaimCalldata {
     required this.sourceAddress,
     required this.destinationAddress,
     required this.chainId,
+    required this.publicInputs,
   });
 
   static const selector = 'cf1c9461';
@@ -11,6 +12,10 @@ class LegacyClaimCalldata {
   final String sourceAddress;
   final String destinationAddress;
   final BigInt chainId;
+
+  /// The proof's four public inputs [oldAddress, newAddress, domain, isHardened] as their ABI words (256 hex digits):
+  /// the escrow pays a proof with these inputs only once.
+  final String publicInputs;
 
   static LegacyClaimCalldata? tryParse(String calldata) {
     var hex = calldata.trim();
@@ -33,6 +38,7 @@ class LegacyClaimCalldata {
       sourceAddress: '0x${sourceWord.substring(24)}',
       destinationAddress: '0x${destinationWord.substring(24)}',
       chainId: BigInt.parse(chainWord, radix: 16),
+      publicInputs: hex.substring(firstSignal).toLowerCase(),
     );
   }
 }
