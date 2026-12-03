@@ -22,9 +22,16 @@ class EscrowConfig {
   /// The relayer's JSON-RPC endpoint (`--dart-define=RELAYER_URL=...`); by default `/rpc` on the app's own origin.
   static const relayerUrl = String.fromEnvironment('RELAYER_URL', defaultValue: '/rpc');
 
+  /// The WalletConnect (Reown) project ID (`--dart-define=WALLETCONNECT_PROJECT_ID=...`), from dashboard.reown.com,
+  /// whose allowlist must hold every origin that serves the app. Without it the app offers browser wallets only.
+  /// WalletConnect also needs `web/walletconnect.js`, which `npm ci && npm run build` in `walletconnect/` writes.
+  static const walletConnectProjectId = String.fromEnvironment('WALLETCONNECT_PROJECT_ID');
+
+  static bool get walletConnectEnabled => walletConnectProjectId.isNotEmpty;
+
   // These public RPC URLs are free and rate-limited. Replace them with
   // production RPC endpoints if the app needs higher or guaranteed capacity.
-  static const sepoliaRpc = 'https://ethereum-sepolia-rpc.publicnode.com';
+  static const sepoliaRpc = String.fromEnvironment('ANVIL_URL', defaultValue: 'https://ethereum-sepolia-rpc.publicnode.com');
   static const mainnetRpc = 'https://ethereum-rpc.publicnode.com';
   static const sepoliaChainId = 11155111;
   static const mainnetChainId = 1;

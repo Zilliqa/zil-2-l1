@@ -43,10 +43,12 @@ class _WalletStep extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const StepHeading(
+        StepHeading(
           title: 'Connect your wallet',
           description: [
             'Choose an installed EVM wallet and approve the connection request to link your account. Please link the account that will be receiving the claimed funds. This application assumes that the linked wallet is the one that will be receiving the funds.',
+            if (EscrowConfig.walletConnectEnabled)
+              'For a wallet that is not a browser extension, such as Fireblocks or a mobile wallet, choose WalletConnect: scan its QR code with the wallet, or copy its link and paste it into the wallet. A custodial wallet may hold each signature until its approvers sign it; keep this page open meanwhile.',
             'If you have multiple accounts, link them one at a time from within this app. Once linked, you may also unlink it from within this app. Alternatively, refer to your wallet documentation on how to unlink a linked application.',
             'If your wallet is not supported, consider importing your private key into one of the supported wallets.',
           ],
@@ -130,8 +132,16 @@ class _WalletStep extends StatelessWidget {
               for (final wallet in flow.wallets)
                 OutlinedButton.icon(
                   onPressed: () => flow.connectWallet(wallet),
-                  icon: const Icon(Icons.account_balance_wallet_outlined),
-                  label: Text('Connect ${wallet.name}'),
+                  icon: Icon(
+                    wallet.isWalletConnect
+                        ? Icons.qr_code_2_rounded
+                        : Icons.account_balance_wallet_outlined,
+                  ),
+                  label: Text(
+                    wallet.isWalletConnect
+                        ? 'Connect with WalletConnect'
+                        : 'Connect ${wallet.name}',
+                  ),
                   style: OutlinedButton.styleFrom(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 18,
@@ -253,7 +263,7 @@ class _UserInputsStep extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 10),
-          if (flow.legacyCalldataError case final error?)
+          if (flow.legacyCalldataError ?? flow.legacyLeafError case final error?)
             Text(
               error,
               style: const TextStyle(color: Color(0xFFB3261E), height: 1.45),
@@ -261,6 +271,11 @@ class _UserInputsStep extends StatelessWidget {
           else if (flow.legacyCalldata.trim().isEmpty)
             const Text(
               'Calldata is required to continue.',
+              style: TextStyle(color: ClaimColors.mutedInk),
+            )
+          else if (flow.isLoadingLegacyLeaf)
+            const Text(
+              'Reading the migration list...',
               style: TextStyle(color: ClaimColors.mutedInk),
             )
           else
@@ -286,7 +301,7 @@ class _UserInputsStep extends StatelessWidget {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 ),
                 SizedBox(width: 10),
-                Text('Reading your entitlement...'),
+                Text('Reading the migration list...'),
               ],
             ),
           ],
@@ -382,10 +397,31 @@ class _EntitlementSummary extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final value = switch ((flow.entitlement, flow.entitlementError)) {
-      (final entitlement?, _) =>
+    // information only: the claim's calldata does not depend on it, and an error here does not stop the claim
+    if (flow.entitlementError case final error?) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 11),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(
+              width: 140,
+              child: Text('Entitlement', style: TextStyle(color: ClaimColors.mutedInk)),
+            ),
+            Expanded(
+              child: Text(
+                error,
+                key: const Key('entitlement-error'),
+                style: const TextStyle(color: Color(0xFFB3261E), height: 1.45),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    final value = switch (flow.entitlement) {
+      final entitlement? =>
         '${entitlement.claimable} wei (${NetworkBalance.success(entitlement.claimable).formattedAmount('ZIL')})',
-      (_, final error?) => 'Unavailable: $error',
       _ when flow.isLoadingEntitlement => 'Loading entitlement...',
       _ => 'Not loaded',
     };
@@ -507,7 +543,7 @@ class _InstructionsStep extends StatelessWidget {
           const SizedBox(height: 12),
           SelectableText(
             flow.submittedToRelayer
-                ? 'The relayer accepted your claim and will submit it. If your ZIL does not arrive, look the account up under "Check an address" on the overview page and, if it is still claimable, submit the claim again.'
+                ? 'The relayer accepted your claim and will submit it. If your ZIL does not arrive after 24-hours, look the account up under "Check an address" on the overview page and, if it is still claimable, submit the claim again.'
                 : 'Transaction submitted. Hash: $txHash',
             style: const TextStyle(color: Color(0xFF218652), height: 1.45),
           ),

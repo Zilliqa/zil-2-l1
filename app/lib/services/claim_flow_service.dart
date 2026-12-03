@@ -30,7 +30,8 @@ class ClaimFlowService extends ChangeNotifier {
   final AccountBalanceReader _balanceReader;
   final ManualSubmissionService _manualSubmissionService;
 
-  /// Reads the account's leaf and proof from the published list files and its override from the escrow.
+  /// Reads the account's leaf and proof from the list files bundled with the app (for the calldata), and its
+  /// entitlement from them and the escrow (for the confirmation, as information only).
   final EntitlementReader _entitlementReader;
 
   List<WalletOption> _wallets = [];
@@ -46,7 +47,13 @@ class ClaimFlowService extends ChangeNotifier {
   String? _individualCalldata;
   int? _claimDeadline;
   LeafProof? _individualLeaf;
-  /// The entitlement of the claim's source account, with the leaf its claim carries.
+  /// The legacy source account's leaf, read from the list files once the ZKP app's calldata parses.
+  LeafProof? _legacyLeaf;
+  bool _hasLegacyLeaf = false;
+  bool _isLoadingLegacyLeaf = false;
+  String? _legacyLeafError;
+  int _legacyLeafRequest = 0;
+  /// The entitlement of the claim's source account, shown on the confirmation; the claim does not depend on it.
   Entitlement? _entitlement;
   String? _entitlementError;
   bool _isLoadingEntitlement = false;
@@ -78,6 +85,8 @@ class ClaimFlowService extends ChangeNotifier {
   Entitlement? get entitlement => _entitlement;
   String? get entitlementError => _entitlementError;
   bool get isLoadingEntitlement => _isLoadingEntitlement;
+  bool get isLoadingLegacyLeaf => _isLoadingLegacyLeaf;
+  String? get legacyLeafError => _legacyLeafError;
   bool get isSubmitting => _isSubmitting;
   String? get submissionError => _submissionError;
   String? get submissionTxHash => _submissionTxHash;
@@ -104,13 +113,12 @@ class ClaimFlowService extends ChangeNotifier {
   /// the claim is not submitted.
   bool get proofPaid => _entitlement?.proofPaid ?? false;
 
-  /// The ZKP app's calldata with the source account's leaf, once its entitlement is loaded.
+  /// The ZKP app's calldata with the source account's leaf, once the leaf is read from the list files.
   String? get _zkCalldata {
-    final entitlement = _entitlement;
-    if (entitlement == null) return null;
+    if (!_hasLegacyLeaf) return null;
     return ClaimCalldata.encodeZk(
       zkpAppCalldata: _legacyCalldata.trim(),
-      leaf: entitlement.leaf,
+      leaf: _legacyLeaf,
     );
   }
 
@@ -146,7 +154,9 @@ class ClaimFlowService extends ChangeNotifier {
     }
     if (_currentStep == ClaimStep.userInputs.index &&
         _accountType == ClaimAccountType.legacy) {
-      return _legacyCalldata.trim().isNotEmpty && legacyCalldataError == null;
+      return _legacyCalldata.trim().isNotEmpty &&
+          legacyCalldataError == null &&
+          _hasLegacyLeaf;
     }
     if (_currentStep == ClaimStep.confirmation.index && proofPaid) return false;
     return true;
@@ -186,11 +196,14 @@ class ClaimFlowService extends ChangeNotifier {
     _walletError = null;
     notifyListeners();
 
+    var linked = false;
     try {
       final account = await _walletConnector.connect(wallet.id);
       if (_isDisposed || attempt != _connectionAttempt) return;
+      linked = true;
       if (account == null || account.isEmpty) {
         _walletError = 'The wallet did not return an EVM account.';
+        _endUnusedSession(wallet);
         return;
       }
 
@@ -198,11 +211,7 @@ class ClaimFlowService extends ChangeNotifier {
       final expectedChain = '0x${escrowChainId.toRadixString(16)}';
       var chainId = await _walletConnector.getChainId();
       if (chainId.toLowerCase() != expectedChain.toLowerCase()) {
-        await _walletConnector.switchOrAddChain(
-          chainId: escrowChainId,
-          chainName: EscrowConfig.chainName,
-          rpcUrl: EscrowConfig.rpcUrl,
-        );
+        await _walletConnector.switchChain(escrowChainId);
         chainId = await _walletConnector.getChainId();
       }
       if (_isDisposed || attempt != _connectionAttempt) return;
@@ -221,12 +230,21 @@ class ClaimFlowService extends ChangeNotifier {
     } catch (error) {
       if (_isDisposed || attempt != _connectionAttempt) return;
       _walletError = 'Wallet connection failed: $error';
+      if (linked) _endUnusedSession(wallet);
     } finally {
       if (!_isDisposed && attempt == _connectionAttempt) {
         _isConnecting = false;
         notifyListeners();
       }
     }
+  }
+
+  /// A WalletConnect session that the app could not use (the wrong chain, no account) stays open, and linking again
+  /// would resume it without the QR code: end it, so that the next attempt pairs afresh. A browser wallet keeps its
+  /// permission, as before.
+  void _endUnusedSession(WalletOption wallet) {
+    if (!wallet.isWalletConnect) return;
+    unawaited(_walletConnector.revokePermissions().catchError((_) {}));
   }
 
   Future<void> disconnectWallet() async {
@@ -384,11 +402,7 @@ class ClaimFlowService extends ChangeNotifier {
       final expectedChain = '0x${chainId.toRadixString(16)}';
       final selectedChain = await _walletConnector.getChainId();
       if (selectedChain.toLowerCase() != expectedChain.toLowerCase()) {
-        await _walletConnector.switchOrAddChain(
-          chainId: chainId,
-          chainName: EscrowConfig.chainName,
-          rpcUrl: EscrowConfig.rpcUrl,
-        );
+        await _walletConnector.switchChain(chainId);
       }
       final verifiedChain = await _walletConnector.getChainId();
       if (verifiedChain.toLowerCase() != expectedChain.toLowerCase()) {
@@ -556,6 +570,36 @@ class ClaimFlowService extends ChangeNotifier {
     _legacyCalldata = value;
     _invalidateEntitlement();
     _invalidateSubmission();
+    _invalidateLegacyLeaf();
+    notifyListeners();
+    if (LegacyClaimCalldata.tryParse(value) case final calldata?) {
+      unawaited(_loadLegacyLeaf(calldata.sourceAddress));
+    }
+  }
+
+  void _invalidateLegacyLeaf() {
+    _legacyLeafRequest++;
+    _legacyLeaf = null;
+    _hasLegacyLeaf = false;
+    _isLoadingLegacyLeaf = false;
+    _legacyLeafError = null;
+  }
+
+  /// Reads the source account's leaf from the list files: a key not in the list gets a claim without one.
+  Future<void> _loadLegacyLeaf(String source) async {
+    final request = ++_legacyLeafRequest;
+    _isLoadingLegacyLeaf = true;
+    notifyListeners();
+    try {
+      final leaf = await _entitlementReader.leaf(account: source);
+      if (_isDisposed || request != _legacyLeafRequest) return;
+      _legacyLeaf = leaf;
+      _hasLegacyLeaf = true;
+    } on Object catch (error) {
+      if (_isDisposed || request != _legacyLeafRequest) return;
+      _legacyLeafError = 'Could not read the migration list: $error';
+    }
+    _isLoadingLegacyLeaf = false;
     notifyListeners();
   }
 
@@ -576,22 +620,20 @@ class ClaimFlowService extends ChangeNotifier {
     notifyListeners();
 
     try {
-      // the claim carries the account's leaf and proof, so they are read before signing
-      final entitlement = await _entitlementReader.fetch(account: account);
+      // the claim carries the account's leaf and proof, read from the list files alone: whatever the account's
+      // entitlement is (the confirmation shows it), the calldata is generated, without a leaf for a key not in the list
+      final leaf = await _entitlementReader.leaf(account: account);
       if (_isDisposed || attempt != _claimSigningAttempt) return;
-      if (entitlement.claimable == BigInt.zero) {
-        throw StateError('This account has nothing to claim.');
-      }
       if (_walletAddress?.toLowerCase() != account.toLowerCase() ||
           _accountType != ClaimAccountType.individual) {
         return;
       }
       // a direct claim pays the account that sends it: no signature; the relayer's claim is signed when it is chosen
-      _individualLeaf = entitlement.leaf;
-      _individualCalldata = ClaimCalldata.encodeDirect(leaf: entitlement.leaf);
+      _individualLeaf = leaf;
+      _individualCalldata = ClaimCalldata.encodeDirect(leaf: leaf);
     } catch (error) {
       if (_isDisposed || attempt != _claimSigningAttempt) return;
-      _individualCalldataError = 'Could not read your entitlement: $error';
+      _individualCalldataError = 'Could not read the migration list: $error';
     } finally {
       if (!_isDisposed && attempt == _claimSigningAttempt) {
         _isGeneratingIndividualCalldata = false;
@@ -605,6 +647,7 @@ class ClaimFlowService extends ChangeNotifier {
     _connectionAttempt++;
     _entitlementRequest++;
     _ethBalanceRequest++;
+    _invalidateLegacyLeaf();
     _walletConnector.disconnect();
     _wallets = [];
     _hasStarted = false;

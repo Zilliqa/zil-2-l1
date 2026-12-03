@@ -11,12 +11,6 @@ abstract interface class WalletConnector {
 
   Future<void> switchChain(int chainId);
 
-  Future<void> switchOrAddChain({
-    required int chainId,
-    required String chainName,
-    required String rpcUrl,
-  });
-
   Future<String> sendTransaction({
     required String account,
     required String to,

@@ -61,6 +61,23 @@ class _ListBundle extends CachingAssetBundle {
   }
 }
 
+/// A [_ListBundle] that counts the reads of the top file, and can fail them.
+class _CountingBundle extends _ListBundle {
+  _CountingBundle(super.files);
+
+  int topReads = 0;
+  bool failTop = false;
+
+  @override
+  Future<String> loadString(String key, {bool cache = true}) async {
+    if (key == 'merkle/top.txt') {
+      topReads++;
+      if (failTop) throw StateError('Unable to load asset: "$key".');
+    }
+    return super.loadString(key, cache: false);
+  }
+}
+
 void main() {
   group('Merkle proofs', () {
     test('match the proofs zil-snapshot computed for the fixture', () {
@@ -103,6 +120,44 @@ void main() {
       final own = MerkleProof.shardName(MerkleProof.shardOf(key));
       final tampered = published.shards[own]!.replaceFirst(RegExp(r',(\d+)'), ',1');
       expect(() => MerkleProof.prove(key: key, shardCsv: tampered, shardRoots: top), throwsStateError);
+    });
+
+    test('the async variants the app uses give the same root and proofs', () async {
+      final fixture = _fixture();
+      final published = _publish(fixture);
+      final top = MerkleProof.parseTop(published.top);
+      final tree = await MerkleProof.levelsAsync(top);
+      expect(MerkleProof.toHex(tree.root), fixture['root']);
+      expect((await MerkleProof.levelsAsync(const [])).root, Uint8List(32));
+      for (final shard in [0, 1, 2047, 4094, 4095]) {
+        expect(tree.pathOf(shard), MerkleProof.pathOf(top, shard));
+      }
+      // an odd level: the last node moves up without a sibling
+      final odd = top.sublist(0, 5);
+      final oddTree = await MerkleProof.levelsAsync(odd);
+      expect(oddTree.root, MerkleProof.rootOf(odd));
+      for (var i = 0; i < 5; i++) {
+        expect(oddTree.pathOf(i), MerkleProof.pathOf(odd, i));
+      }
+      for (final e in fixture['entries'] as List) {
+        final key = MerkleProof.fromHex(e['key'] as String);
+        final leaf = (await MerkleProof.proveAsync(
+          key: key,
+          shardCsv: published.shards[MerkleProof.shardName(MerkleProof.shardOf(key))]!,
+          top: tree,
+        ))!;
+        expect(leaf.amount, BigInt.parse(e['amount'] as String));
+        expect(leaf.proofHex, (e['proof'] as List).cast<String>());
+      }
+
+      final stranger = MerkleProof.accountKey('0x000000000000000000000000000000000000cafe');
+      final strangerShard = MerkleProof.shardName(MerkleProof.shardOf(stranger));
+      expect(await MerkleProof.proveAsync(key: stranger, shardCsv: published.shards[strangerShard]!, top: tree), isNull);
+
+      final key = MerkleProof.fromHex((fixture['entries'] as List)[0]['key'] as String);
+      final own = MerkleProof.shardName(MerkleProof.shardOf(key));
+      final tampered = published.shards[own]!.replaceFirst(RegExp(r',(\d+)'), ',1');
+      await expectLater(MerkleProof.proveAsync(key: key, shardCsv: tampered, top: tree), throwsStateError);
     });
   });
 
@@ -202,6 +257,22 @@ void main() {
       expect(result.paused, isFalse);
       expect(result.claimable, BigInt.parse(entry['amount'] as String));
       expect(result.leaf!.proofHex, (entry['proof'] as List).cast<String>());
+    });
+
+    test('the top tree is read and hashed once for every service on a bundle; a failed read is retried', () async {
+      final counting = _CountingBundle(files)..failTop = true;
+      await expectLater(
+        service(client(root: fixture['root'] as String), withBundle: counting).fetch(account: account),
+        throwsStateError,
+      );
+      counting.failTop = false;
+      final first = service(client(root: fixture['root'] as String), withBundle: counting);
+      final second = service(client(root: fixture['root'] as String), withBundle: counting);
+      final results = await Future.wait([first.fetch(account: account), second.fetch(account: account)]);
+      final leaf = await second.leaf(account: account);
+      expect(counting.topReads, 2);
+      expect([for (final r in results) r.leaf!.proofHex], everyElement((entry['proof'] as List).cast<String>()));
+      expect(leaf!.proofHex, (entry['proof'] as List).cast<String>());
     });
 
     test('reads whether the escrow is paused', () async {
