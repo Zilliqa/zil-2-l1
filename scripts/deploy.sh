@@ -11,7 +11,10 @@
 # Environment:
 #   RPC            Ethereum JSON-RPC endpoint
 #   DEPLOYER_KEY   private key of the deployer (pays the gas; has no role afterwards)
-#   SAFE           the Safe: the timelock's proposer, executor and canceller
+#   SAFE           the Safe: the timelock's proposer, executor and canceller. It must answer as a Safe (a threshold and
+#                  owners, which are printed); code alone does not show one: on mainnet a test key can have code too
+#                  (an EIP-7702 delegation)
+#   TEST_SAFE      1: SAFE is a test key, not a Safe (rehearse.sh) [0]
 #   MIN_DELAY      the timelock's minimum delay in seconds [172800, 48 h]
 #   CLAIM_WINDOW   how far ahead an EIP-712 claim's deadline may lie, in seconds [604800, 7 days]; at least the
 #                  claim app's 6-day claim lifetime (EscrowConfig.claimLifetime in app/lib/config.dart), or its claims would revert
@@ -42,7 +45,17 @@ lower() { tr 'A-F' 'a-f'; }
 
 
 DEPLOYER=$(cast wallet address --private-key "$DEPLOYER_KEY")
-[ "$(cast code --rpc-url "$RPC" "$SAFE")" != 0x ] || echo "warning: $SAFE has no code (not a Safe)" >&2
+# the Safe becomes the timelock's only proposer, executor and canceller and the escrow's guardian: an address that is
+# not a Safe on this chain (mistyped, a Safe of another chain, a test key) must not get these roles
+if [ "${TEST_SAFE:-0}" = 1 ]; then
+  echo "warning: $SAFE is not checked to be a Safe (TEST_SAFE=1)" >&2
+else
+  THRESHOLD=$(cast call --rpc-url "$RPC" "$SAFE" 'getThreshold()(uint256)' 2>/dev/null | cut -d' ' -f1) || true
+  OWNERS=$(cast call --rpc-url "$RPC" "$SAFE" 'getOwners()(address[])' 2>/dev/null) || true
+  case "$THRESHOLD" in '' | 0 | *[!0-9]*) fail "$SAFE is not a Safe on this chain: it has no threshold (TEST_SAFE=1 for a test key)" ;; esac
+  case "$OWNERS" in '' | '[]') fail "$SAFE is not a Safe on this chain: it has no owners (TEST_SAFE=1 for a test key)" ;; esac
+  echo "Safe $SAFE: threshold $THRESHOLD of $(($(echo "$OWNERS" | tr -cd , | wc -c) + 1)) owners $OWNERS" >&2
+fi
 
 create() {   # <nonce> <contract path:name> [constructor args...] -> address
   local nonce=$1 what=$2; shift 2
