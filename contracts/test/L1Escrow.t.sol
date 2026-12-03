@@ -5,7 +5,9 @@ import {L1Escrow} from "../src/L1Escrow_v1.sol";
 import {ZilToken} from "../src/ZilToken.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
-import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
+import {IAccessControlDefaultAdminRules} from
+    "@openzeppelin/contracts/access/extensions/IAccessControlDefaultAdminRules.sol";
 import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 
@@ -74,7 +76,7 @@ contract L1EscrowTest {
     Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
     uint256 private constant ACCOUNT_PRIVATE_KEY = 0xA11CE;
-    address private constant OWNER = address(0x0B0B);
+    address private constant ADMIN = address(0x0B0B);
     address private constant GUARDIAN = address(0x5AFE);
     address private constant RELAYER = address(0xBEEF);
     address private constant STRANGER = address(0xCAFE);
@@ -122,7 +124,7 @@ contract L1EscrowTest {
         L1Escrow implementation = new L1Escrow(IERC20(predictedToken), WINDOW, FREEZE);
         ERC1967Proxy proxy = new ERC1967Proxy(
             address(implementation),
-            abi.encodeCall(L1Escrow.initialize, (OWNER, GUARDIAN))
+            abi.encodeCall(L1Escrow.initialize, (ADMIN, GUARDIAN))
         );
         ZilToken t = new ZilToken(address(proxy));
         require(address(t) == predictedToken, "token address prediction");
@@ -130,7 +132,7 @@ contract L1EscrowTest {
     }
 
     function _setRoot() private {
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.setRoot(TestTree.root(leaves), TOTAL);
     }
 
@@ -170,87 +172,124 @@ contract L1EscrowTest {
         implementation.initialize(STRANGER, STRANGER);
     }
 
-    function test_upgradeRequiresOwner() public {
+    function test_upgradeRequiresAdmin() public {
         L1Escrow next = new L1Escrow(IERC20(address(token)), WINDOW, FREEZE);
         vm.prank(STRANGER);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
+        vm.expectRevert(_notAdmin(STRANGER));
         escrow.upgradeToAndCall(address(next), "");
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.upgradeToAndCall(address(next), "");
     }
 
-    function test_ownershipMovesInTwoSteps() public {
+    function test_adminRoleMovesInTwoSteps() public {
+        bytes32 admin = escrow.DEFAULT_ADMIN_ROLE();
+        require(escrow.defaultAdmin() == ADMIN && escrow.owner() == ADMIN, "default admin");
+        require(escrow.defaultAdminDelay() == 0, "admin delay");
+
+        // the default admin role moves only by a transfer, not by grantRole or revokeRole
+        vm.prank(ADMIN);
+        vm.expectRevert(IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminRules.selector);
+        escrow.grantRole(admin, STRANGER);
+        vm.prank(ADMIN);
+        vm.expectRevert(IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminRules.selector);
+        escrow.revokeRole(admin, ADMIN);
+
         vm.prank(STRANGER);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
-        escrow.transferOwnership(STRANGER);
+        vm.expectRevert(_notAdmin(STRANGER));
+        escrow.beginDefaultAdminTransfer(STRANGER);
 
-        vm.prank(OWNER);
-        escrow.transferOwnership(STRANGER);
-        require(escrow.owner() == OWNER, "owner changed before acceptance");
-        require(escrow.pendingOwner() == STRANGER, "pending owner");
+        vm.prank(ADMIN);
+        escrow.beginDefaultAdminTransfer(STRANGER);
+        (address pending, uint48 schedule) = escrow.pendingDefaultAdmin();
+        require(pending == STRANGER && schedule == block.timestamp, "pending admin");
+        require(escrow.defaultAdmin() == ADMIN, "admin changed before acceptance");
 
+        vm.warp(block.timestamp + 1);
         vm.prank(GUARDIAN);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, GUARDIAN));
-        escrow.acceptOwnership();
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControlDefaultAdminRules.AccessControlInvalidDefaultAdmin.selector, GUARDIAN)
+        );
+        escrow.acceptDefaultAdminTransfer();
 
         vm.prank(STRANGER);
-        escrow.acceptOwnership();
-        require(escrow.owner() == STRANGER, "new owner");
-        require(escrow.pendingOwner() == address(0), "pending cleared");
-        vm.prank(OWNER);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, OWNER));
-        escrow.sweepUnallocated(OWNER, 1);
+        escrow.acceptDefaultAdminTransfer();
+        require(escrow.defaultAdmin() == STRANGER && !escrow.hasRole(admin, ADMIN), "new admin");
+        (pending,) = escrow.pendingDefaultAdmin();
+        require(pending == address(0), "pending cleared");
+        vm.prank(ADMIN);
+        vm.expectRevert(_notAdmin(ADMIN));
+        escrow.sweepUnallocated(ADMIN, 1);
+        vm.prank(STRANGER);
+        escrow.sweepUnallocated(STRANGER, 1);
     }
 
-    /// Without an owner nobody could set the root, correct an entitlement, upgrade or lift a pause, which the
-    /// guardian could still start.
-    function test_ownershipCannotBeRenounced() public {
-        vm.prank(OWNER);
-        vm.expectRevert(L1Escrow.OwnerRequired.selector);
-        escrow.renounceOwnership();
-
-        vm.prank(STRANGER);
-        vm.expectRevert(L1Escrow.OwnerRequired.selector);
-        escrow.renounceOwnership();
+    /// The admin role is renounced only in the default admin rules' two steps: a transfer to address(0), then
+    /// renounceRole once the admin delay has passed. Afterwards nobody can unpause, set the root, correct or upgrade.
+    function test_adminRoleIsRenouncedOnlyInTwoSteps() public {
+        bytes32 admin = escrow.DEFAULT_ADMIN_ROLE();
+        vm.prank(ADMIN);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminDelay.selector, 0)
+        );
+        escrow.renounceRole(admin, ADMIN);
 
         _setRoot();
         vm.prank(GUARDIAN);
         escrow.pause();
-        vm.prank(OWNER);
-        vm.expectRevert(L1Escrow.OwnerRequired.selector);
-        escrow.renounceOwnership();
 
-        require(escrow.owner() == OWNER, "the owner changed");
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
+        escrow.beginDefaultAdminTransfer(address(0));
+        vm.prank(ADMIN);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminDelay.selector, block.timestamp
+            )
+        );
+        escrow.renounceRole(admin, ADMIN);
+        require(escrow.defaultAdmin() == ADMIN, "renounced before the delay");
+
+        vm.warp(block.timestamp + 1);
+        vm.prank(ADMIN);
+        escrow.renounceRole(admin, ADMIN);
+        require(escrow.defaultAdmin() == address(0) && !escrow.hasRole(admin, ADMIN), "renounced");
+        vm.prank(ADMIN);
+        vm.expectRevert(_notAdmin(ADMIN));
         escrow.unpause();
+        require(escrow.paused(), "paused for good");
+
+        // a guardian renounces its own role at once
+        bytes32 guardian = escrow.GUARDIAN_ROLE();
+        vm.prank(GUARDIAN);
+        escrow.renounceRole(guardian, GUARDIAN);
+        require(!escrow.hasRole(guardian, GUARDIAN), "guardian renounced");
     }
 
     // --- root ---
 
-    function test_setRootOnceByOwnerAndBackedByBalance() public {
+    function test_setRootOnceByAdminAndBackedByBalance() public {
         bytes32 r = TestTree.root(leaves);
 
         vm.prank(STRANGER);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
+        vm.expectRevert(_notAdmin(STRANGER));
         escrow.setRoot(r, TOTAL);
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         vm.expectRevert(L1Escrow.InvalidRoot.selector);
         escrow.setRoot(bytes32(0), TOTAL);
 
         uint256 supply = token.totalSupply();
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         vm.expectRevert(abi.encodeWithSelector(L1Escrow.ExceedsCap.selector, supply));
         escrow.setRoot(r, supply + 1);
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.setRoot(r, TOTAL);
         require(escrow.root() == r, "root");
         require(escrow.outstanding() == TOTAL, "outstanding");
         require(escrow.unallocated() == supply - TOTAL, "unallocated");
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         vm.expectRevert(L1Escrow.RootAlreadySet.selector);
         escrow.setRoot(r, TOTAL);
     }
@@ -261,7 +300,7 @@ contract L1EscrowTest {
         vm.expectRevert(L1Escrow.RootNotSet.selector);
         escrow.claim(A_DIRECT, proof);
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         vm.expectRevert(L1Escrow.RootNotSet.selector);
         escrow.setEntitlement(_key(direct), 0, 1 ether, 0, new bytes32[](0));
     }
@@ -428,7 +467,7 @@ contract L1EscrowTest {
         bytes32[] memory proof = TestTree.proof(leaves, 2);
         uint256 lowered = A_DIRECT - 500 ether;
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.setEntitlement(_key(direct), A_DIRECT, lowered, A_DIRECT, proof);
         require(escrow.outstanding() == TOTAL - 500 ether, "outstanding lowered");
         require(escrow.claimable(_key(direct), A_DIRECT, proof) == lowered, "override replaces the leaf");
@@ -444,7 +483,7 @@ contract L1EscrowTest {
         vm.prank(direct);
         escrow.claim(A_DIRECT, TestTree.proof(leaves, 2));
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.setEntitlement(_key(direct), 0, 100 ether, 0, new bytes32[](0));
         require(escrow.outstanding() == TOTAL - A_DIRECT + 100 ether, "outstanding raised");
 
@@ -455,7 +494,7 @@ contract L1EscrowTest {
 
     function test_correctionAddsAKeyNotInTheList() public {
         _setRoot();
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.setEntitlement(_key(STRANGER), 0, 7 ether, 0, new bytes32[](0));
 
         vm.prank(STRANGER);
@@ -467,14 +506,14 @@ contract L1EscrowTest {
         _setRoot();
         bytes32 key = _key(direct);
         bytes32[] memory proof = TestTree.proof(leaves, 2);
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.setEntitlement(key, A_DIRECT, 10 ether, A_DIRECT, proof);
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         vm.expectRevert(abi.encodeWithSelector(L1Escrow.BalanceChanged.selector, 10 ether));
         escrow.setEntitlement(key, A_DIRECT, 20 ether, A_DIRECT, proof);
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.setEntitlement(key, 10 ether, 20 ether, 0, new bytes32[](0));
         require(escrow.claimable(key, 0, new bytes32[](0)) == 20 ether, "second correction");
     }
@@ -485,7 +524,7 @@ contract L1EscrowTest {
         vm.prank(direct);
         escrow.claim(A_DIRECT, proof);
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         vm.expectRevert(abi.encodeWithSelector(L1Escrow.BalanceChanged.selector, 0));
         escrow.setEntitlement(_key(direct), A_DIRECT, A_DIRECT + 1 ether, A_DIRECT, proof);
     }
@@ -494,15 +533,15 @@ contract L1EscrowTest {
         _setRoot();
         bytes32[] memory proof = TestTree.proof(leaves, 2);
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         vm.expectRevert(L1Escrow.InvalidMerkleProof.selector);
         escrow.setEntitlement(_key(direct), A_DIRECT + 1, 0, A_DIRECT + 1, proof);
 
         vm.prank(STRANGER);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
+        vm.expectRevert(_notAdmin(STRANGER));
         escrow.setEntitlement(_key(direct), A_DIRECT, 0, A_DIRECT, proof);
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         vm.expectRevert(L1Escrow.AmountTooLarge.selector);
         escrow.setEntitlement(_key(direct), A_DIRECT, uint256(type(uint128).max) + 1, A_DIRECT, proof);
     }
@@ -511,38 +550,46 @@ contract L1EscrowTest {
         _setRoot();
         uint256 free = escrow.unallocated();
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         vm.expectRevert(abi.encodeWithSelector(L1Escrow.ExceedsCap.selector, free));
         escrow.setEntitlement(_key(STRANGER), 0, free + 1, 0, new bytes32[](0));
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.setEntitlement(_key(STRANGER), 0, free, 0, new bytes32[](0));
         require(escrow.unallocated() == 0, "all allocated");
     }
 
     // --- pause ---
 
-    function test_guardianIsSetAtInitializationAndReplacedByTheOwner() public {
-        require(escrow.guardian() == GUARDIAN, "guardian");
+    function test_rolesAreGrantedAtInitializationAndGuardiansManagedByTheAdmin() public {
+        bytes32 admin = escrow.DEFAULT_ADMIN_ROLE();
+        bytes32 guardian = escrow.GUARDIAN_ROLE();
+        require(escrow.hasRole(admin, ADMIN) && !escrow.hasRole(guardian, ADMIN), "admin");
+        require(escrow.hasRole(guardian, GUARDIAN) && !escrow.hasRole(admin, GUARDIAN), "guardian");
+        require(escrow.getRoleAdmin(guardian) == admin, "guardian role's admin");
         require(!escrow.paused(), "paused at start");
 
         uint64 nonce = vm.getNonce(address(this));
         L1Escrow implementation = new L1Escrow(IERC20(_create(address(this), nonce + 2)), WINDOW, FREEZE);
         vm.expectRevert(L1Escrow.ZeroAddress.selector);
-        new ERC1967Proxy(address(implementation), abi.encodeCall(L1Escrow.initialize, (OWNER, address(0))));
+        new ERC1967Proxy(address(implementation), abi.encodeCall(L1Escrow.initialize, (ADMIN, address(0))));
+        vm.expectRevert(L1Escrow.ZeroAddress.selector);
+        new ERC1967Proxy(address(implementation), abi.encodeCall(L1Escrow.initialize, (address(0), GUARDIAN)));
 
         vm.prank(STRANGER);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
-        escrow.setGuardian(STRANGER);
-        vm.prank(OWNER);
-        vm.expectRevert(L1Escrow.ZeroAddress.selector);
-        escrow.setGuardian(address(0));
-
-        vm.prank(OWNER);
-        escrow.setGuardian(STRANGER);
-        require(escrow.guardian() == STRANGER, "replaced");
+        vm.expectRevert(_notAdmin(STRANGER));
+        escrow.grantRole(guardian, STRANGER);
         vm.prank(GUARDIAN);
-        vm.expectRevert(L1Escrow.NotGuardian.selector);
+        vm.expectRevert(_notAdmin(GUARDIAN));
+        escrow.grantRole(guardian, STRANGER);
+
+        vm.prank(ADMIN);
+        escrow.grantRole(guardian, STRANGER);
+        vm.prank(ADMIN);
+        escrow.revokeRole(guardian, GUARDIAN);
+        require(escrow.hasRole(guardian, STRANGER) && !escrow.hasRole(guardian, GUARDIAN), "replaced");
+        vm.prank(GUARDIAN);
+        vm.expectRevert(_notGuardian(GUARDIAN));
         escrow.pause();
         vm.prank(STRANGER);
         escrow.pause();
@@ -551,11 +598,11 @@ contract L1EscrowTest {
 
     function test_onlyTheGuardianPausesAndItStopsEveryClaimPath() public {
         _setRoot();
-        vm.prank(OWNER);
-        vm.expectRevert(L1Escrow.NotGuardian.selector);
+        vm.prank(ADMIN);
+        vm.expectRevert(_notGuardian(ADMIN));
         escrow.pause();
         vm.prank(STRANGER);
-        vm.expectRevert(L1Escrow.NotGuardian.selector);
+        vm.expectRevert(_notGuardian(STRANGER));
         escrow.pause();
 
         vm.prank(GUARDIAN);
@@ -578,16 +625,16 @@ contract L1EscrowTest {
         require(escrow.outstanding() == TOTAL, "nothing paid");
     }
 
-    function test_onlyTheOwnerUnpauses() public {
+    function test_onlyAnAdminUnpauses() public {
         _setRoot();
         vm.prank(GUARDIAN);
         escrow.pause();
 
         vm.prank(GUARDIAN);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, GUARDIAN));
+        vm.expectRevert(_notAdmin(GUARDIAN));
         escrow.unpause();
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.unpause();
         vm.prank(direct);
         escrow.claim(A_DIRECT, TestTree.proof(leaves, 2));
@@ -599,16 +646,16 @@ contract L1EscrowTest {
         escrow.pause();
 
         _setRoot();
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.setEntitlement(_key(direct), A_DIRECT, 1 ether, A_DIRECT, TestTree.proof(leaves, 2));
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.sweepUnallocated(STRANGER, 1 ether);
         L1Escrow next = new L1Escrow(IERC20(address(token)), WINDOW, FREEZE);
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.upgradeToAndCall(address(next), "");
 
         require(escrow.paused(), "still paused after the upgrade");
-        require(escrow.guardian() == GUARDIAN, "guardian kept");
+        require(escrow.hasRole(escrow.GUARDIAN_ROLE(), GUARDIAN), "guardian kept");
         require(escrow.claimable(_key(direct), 0, new bytes32[](0)) == 1 ether, "corrected");
     }
 
@@ -616,11 +663,11 @@ contract L1EscrowTest {
 
     function test_onlyTheGuardianFreezesAKey() public {
         _setRoot();
-        vm.prank(OWNER);
-        vm.expectRevert(L1Escrow.NotGuardian.selector);
+        vm.prank(ADMIN);
+        vm.expectRevert(_notGuardian(ADMIN));
         escrow.freeze(_key(direct));
         vm.prank(direct);
-        vm.expectRevert(L1Escrow.NotGuardian.selector);
+        vm.expectRevert(_notGuardian(direct));
         escrow.freeze(_key(direct));
 
         require(escrow.frozenUntil(_key(direct)) == 0, "frozen at start");
@@ -700,7 +747,7 @@ contract L1EscrowTest {
         escrow.claim(A_DIRECT, proof);
 
         vm.warp(block.timestamp + 2 days); // a timelock's delay
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         escrow.setEntitlement(_key(direct), A_DIRECT, 10 ether, A_DIRECT, proof);
         require(escrow.frozenUntil(_key(direct)) == 0, "the correction did not end the freeze");
 
@@ -720,20 +767,20 @@ contract L1EscrowTest {
         uint256 free = escrow.unallocated();
 
         vm.prank(STRANGER);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, STRANGER));
+        vm.expectRevert(_notAdmin(STRANGER));
         escrow.sweepUnallocated(STRANGER, 1);
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         vm.expectRevert(L1Escrow.ZeroAddress.selector);
         escrow.sweepUnallocated(address(0), 1);
 
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         vm.expectRevert(abi.encodeWithSelector(L1Escrow.ExceedsCap.selector, free));
-        escrow.sweepUnallocated(OWNER, free + 1);
+        escrow.sweepUnallocated(ADMIN, free + 1);
 
-        vm.prank(OWNER);
-        escrow.sweepUnallocated(OWNER, free);
-        require(token.balanceOf(OWNER) == free, "swept");
+        vm.prank(ADMIN);
+        escrow.sweepUnallocated(ADMIN, free);
+        require(token.balanceOf(ADMIN) == free, "swept");
         require(token.balanceOf(address(escrow)) == TOTAL, "what is owed stays");
 
         vm.prank(direct);
@@ -748,7 +795,7 @@ contract L1EscrowTest {
     function test_acceptsTheProofsOfTheSnapshotTool() public {
         string memory json = vm.readFile(string.concat(vm.projectRoot(), "/test/fixtures/merkle.json"));
         L1Escrow e = _deploy();
-        vm.prank(OWNER);
+        vm.prank(ADMIN);
         e.setRoot(vm.parseJsonBytes32(json, ".root"), vm.parseUint(vm.parseJsonString(json, ".total")));
 
         for (uint256 i; i < 10; ++i) {
@@ -783,6 +830,17 @@ contract L1EscrowTest {
     function _signClaim(address signer, uint64 deadline) private returns (bytes memory) {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(ACCOUNT_PRIVATE_KEY, escrow.claimDigest(signer, deadline));
         return abi.encodePacked(r, s, v);
+    }
+
+    // constants, not calls to the escrow, which would consume a pending vm.prank
+    function _notAdmin(address a) private pure returns (bytes memory) {
+        return abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, a, bytes32(0));
+    }
+
+    function _notGuardian(address a) private pure returns (bytes memory) {
+        return abi.encodeWithSelector(
+            IAccessControl.AccessControlUnauthorizedAccount.selector, a, keccak256("GUARDIAN_ROLE")
+        );
     }
 
     function _key(address a) private pure returns (bytes32) {
