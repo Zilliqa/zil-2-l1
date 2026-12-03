@@ -270,7 +270,7 @@ mod tests {
 
     /// a database whose canonical block 7 has `hash` and `root`
     fn database(hash: B256, root: B256) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("zil-snapshot-db-test-{}-{root}.sqlite3", std::process::id()));
+        let path = std::env::temp_dir().join(format!("zil-snapshot-db-test-{}-{hash}-{root}.sqlite3", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch("CREATE TABLE blocks (height INTEGER, block_hash BLOB, state_root_hash BLOB, is_canonical BOOLEAN)").unwrap();
