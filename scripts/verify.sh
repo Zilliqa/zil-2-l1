@@ -163,8 +163,12 @@ for v in $VERIFIERS; do
     IFS='|' read -r addr name args <<< "$c"
     case "$v" in
       etherscan)
+        # submitted even when Etherscan already shows the contract as verified: for a contract whose bytecode it has
+        # seen at another address, that is only a Similar Match, which is not this contract's own verification and
+        # with which Etherscan refuses to link the proxy. A contract with its own verification answers "already
+        # verified", and forge exits 0
         forge verify-contract "$addr" "$name" --chain "$CHAIN" --verifier etherscan --constructor-args "$args" \
-          --watch --retries 10 --delay 15 || fail "$name at $addr on Etherscan" ;;
+          --skip-is-verified-check --watch --retries 10 --delay 15 || fail "$name at $addr on Etherscan" ;;
       sourcify) sourcify "$addr" "$name" ;;
       *) fail "unknown verifier $v" ;;
     esac
