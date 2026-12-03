@@ -57,6 +57,13 @@ MIN_DELAY=${MIN_DELAY:-172800}
 CLAIM_WINDOW=${CLAIM_WINDOW:-604800}
 FREEZE_WINDOW=${FREEZE_WINDOW:-604800}
 OUT=${DEPLOYMENT:-${OUT:-deployment.json}}
+# the settings' form, before anything else: a malformed one would fail only after the confirmation
+bad() { echo "deploy.sh: $*" >&2; exit 2; }
+[[ $SAFE =~ ^0x[0-9a-fA-F]{40}$ ]] || bad "SAFE is an address, 0x and 40 hex digits, not $SAFE"
+[[ $DEPLOYER_KEY =~ ^0x[0-9a-fA-F]{64}$ ]] || bad "DEPLOYER_KEY is a private key, 0x and 64 hex digits"
+for v in MIN_DELAY CLAIM_WINDOW FREEZE_WINDOW; do
+  [[ ${!v} =~ ^[0-9]+$ ]] || bad "$v is a number of seconds, not ${!v}"
+done
 RECORD=$DEPLOYMENT.incomplete
 fail() { echo "CHECK FAILED: $*" >&2; exit 1; }
 [ ! -e "$OUT" ] || fail "$OUT exists: that deployment is complete (scripts/verify.sh publishes its source). Move the file away to deploy another one"

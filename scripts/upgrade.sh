@@ -33,6 +33,8 @@
 #   KEYS           account keys (keccak256 of the address, space-separated) whose override and freeze the dry run
 #                  compares too, e.g. corrected or claimed ones [none]
 #   ALLOW_CHANGES  1: the dry run reports a changed view instead of failing, for an upgrade that changes one on purpose
+#   CONFIRM        for deploy: 1 deploys without the prompt (after the dry run, it shows what it will deploy and
+#                  asks to type "deploy") [0]
 #   VERIFY         for deploy: 1 publishes the source (verify.sh; ETHERSCAN_API_KEY, mainnet and Sepolia only) [0]
 #   ETHERSCAN_API_KEY
 #                  for finish: links the proxy on Etherscan, on mainnet and Sepolia (skipped without it)
@@ -164,6 +166,18 @@ case $1 in
     [ "$(create "$FORK")" = "$IMPL_AT" ] || fail "the fork's deployment is not at $IMPL_AT"
     FORK_CODE=$(cast code --rpc-url "$FORK" "$IMPL_AT")
     dry_run "$IMPL_AT"
+    [ "$FORK_CODE" != "$(cast code --rpc-url "$RPC" "$(implementation "$RPC")")" ] \
+      || echo "warning: the new implementation's code is the same as the current implementation's: this upgrade changes nothing" >&2
+    {
+      echo "about to deploy the new implementation on chain $CHAIN: $CONTRACT from commit $COMMIT, at $IMPL_AT"
+      echo "  deployer $DEPLOYER (balance $(cast balance --ether --rpc-url "$RPC" "$DEPLOYER") ETH), claim window $CLAIM_WINDOW s, freeze window $FREEZE_WINDOW s"
+      echo "  it has no role until the Safe schedules and executes governance.sh upgrade $IMPL_AT"
+    } >&2
+    if [ "${CONFIRM:-0}" != 1 ]; then
+      [ -t 0 ] || fail "no confirmation: run it in a terminal and type deploy at the prompt, or set CONFIRM=1"
+      read -r -p "type deploy to go ahead: " answer
+      [ "$answer" = deploy ] || fail "not confirmed: nothing was sent"
+    fi
 
     echo "== deploying on chain $CHAIN"
     IMPL=$(create "$RPC") || fail "the deployment failed"

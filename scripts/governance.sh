@@ -83,7 +83,7 @@
 #
 # Environment: RPC (of the deployment's chain, which is checked), DEPLOYMENT (deploy.sh's JSON) [deployment.json];
 # DELAY, in seconds, for schedule: this operation's delay, at least the timelock's minimum delay (MIN_DELAY in
-# deploy.sh) [that minimum]; SALT [0x0…0]: a schedule and its execute must use the same, and repeating an identical
+# deploy.sh) and at most 30 days unless LONG_DELAY=1 [that minimum]; SALT [0x0…0]: a schedule and its execute must use the same, and repeating an identical
 # call needs a new one. For upgrade, the dry run's settings (upgrade.sh -h): FORK_PORT, KEYS, ALLOW_CHANGES. LIST, for set-entitlement: the migration list, as its published
 # files (a directory, as zil-snapshot merkle or fetch writes it) or as the list itself (snapshot.csv); ZIL_SNAPSHOT,
 # the binary that reads it and turns addresses into keys [../snapshot/target/release/zil-snapshot, built with cargo
@@ -101,7 +101,8 @@ usage() { echo "governance.sh: $*. governance.sh -h for help" >&2; exit 2; }
 case "${1:-}" in
   -h | --help | help) help; exit 0 ;;
   '') help >&2; exit 2 ;;
-  pause | freeze | accept-admin | schedule | execute | cancel) ;;
+  pause | freeze | accept-admin) ;;
+  schedule | execute | cancel) [ $# -ge 2 ] || usage "$1 needs an action: $1 <action> [args] (the actions are listed in governance.sh -h)" ;;
   *) usage "unknown command $1: schedule, execute or cancel <action>, or pause, freeze or accept-admin" ;;
 esac
 [ -n "${RPC:-}" ] || { echo "governance.sh: RPC is required (governance.sh -h lists the settings)" >&2; exit 2; }
@@ -120,6 +121,13 @@ CHAIN=$(cast chain-id --rpc-url "$RPC") || die "the RPC $RPC does not answer"
 [ "$(cast code --rpc-url "$RPC" "$ESCROW")" != 0x ] || die "no escrow at $ESCROW on chain $CHAIN: is $DEPLOYMENT this chain's deployment?"
 zil() { echo "$(cast to-unit "$(dec "$1")" ether) ZIL"; }   # an amount in wei, as ZIL
 when() { date -u -d "@$1" '+%Y-%m-%d %H:%M UTC'; }
+is_address() { [[ $1 =~ ^0x[0-9a-fA-F]{40}$ ]] || die "$2 is an address, 0x and 40 hex digits, not $1"; }
+is_amount() {   # <value> <name>: an amount in wei as cast reads it (decimal, 0x… hex, or 1e21), not negative
+  [[ $1 =~ ^(0x[0-9a-fA-F]+|[0-9]+(e[0-9]+)?)$ ]] && cast to-dec "$(cast abi-encode 'f(uint256)' "$1" 2>/dev/null)" >/dev/null 2>&1 \
+    || die "$2 is an amount in wei (1 ZIL = 1000000000000000000), not $1"
+}
+is_seconds() { [[ $1 =~ ^[0-9]+$ ]] || die "$2 is a number of seconds, not $1"; }
+ZERO_ADDRESS=0x0000000000000000000000000000000000000000
 
 role() {   # guardian -> the role's bytes32; the admin role moves with transfer-admin
   case $1 in
@@ -206,6 +214,8 @@ direct() {   # <sender for UNLOCKED> <calldata>: a call straight to the escrow, 
 case $1 in
   pause)   # the Safe as guardian
     [ $# = 1 ] || usage "pause takes no arguments (it is the guardian's own call, not a timelock action)"
+    [ "$(escrow_call 'paused()(bool)')" = false ] || die "the escrow is paused already: nothing to pause (claims resume with schedule and execute unpause)"
+    echo "pause: stops all claims at once; they resume only through the timelock (schedule unpause, then execute it after the delay)" >&2
     direct "$SAFE" "$(cast calldata 'pause()')"
     echo "pause: paused=$(escrow_call 'paused()(bool)')"
     exit 0 ;;
@@ -247,6 +257,7 @@ case $ACTION in
     TARGET=$ESCROW DATA=$(cast calldata 'setRoot(bytes32,uint256)' "$(jq -r .root "$1")" "$(jq -r .total "$1")") ;;
   set-entitlement)
     [ $# = 3 ] || usage "set-entitlement takes three arguments: set-entitlement <account> <expected wei> <amount wei>"
+    is_amount "$2" "<expected>"; is_amount "$3" "<amount>"
     KEY=$(account_key "$1")
     list_leaf "$KEY"
     [ "$PHASE" != schedule ] || check_correction "$KEY" "$2"
@@ -255,27 +266,51 @@ case $ACTION in
     DATA=$(cast calldata 'setEntitlement(bytes32,uint256,uint256,uint256,bytes32[])' "$KEY" "$2" "$3" "$LEAF" "$PROOF") ;;
   sweep)
     [ $# = 2 ] || usage "sweep takes two arguments: sweep <to> <amount wei>"
-    [ "$PHASE" != schedule ] || echo "sweep: $(zil "$2") to $1, of $(zil "$(escrow_call 'unallocated()(uint256)')") unallocated now" >&2
+    is_address "$1" "<to>"; is_amount "$2" "<amount>"
+    [ "$1" != "$ZERO_ADDRESS" ] || die "sweep to the zero address reverts (ZeroAddress)"
+    FREE=$(escrow_call 'unallocated()(uint256)')
+    echo "sweep: $(zil "$2") to $1, of $(zil "$FREE") unallocated now" >&2
+    [ "$PHASE" = cancel ] || ! below "$FREE" "$2" \
+      || die "the escrow has only $(zil "$FREE") unallocated: a sweep of $(zil "$2") would revert (ExceedsCap)"
     TARGET=$ESCROW DATA=$(cast calldata 'sweepUnallocated(address,uint256)' "$1" "$2") ;;
   update-delay)
     [ $# = 1 ] || usage "update-delay takes one argument: update-delay <seconds>"
+    is_seconds "$1" "<seconds>"
+    echo "update-delay: the timelock's minimum delay from $(cast call --rpc-url "$RPC" "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1) s to $1 s ($(($1 / 3600)) h)" >&2
+    [ "$1" -ge 172800 ] || echo "WARNING: a delay under 48 h shortens the time anyone has to see a governance action (an upgrade, a sweep) before it executes" >&2
     TARGET=$TIMELOCK DATA=$(cast calldata 'updateDelay(uint256)' "$1") ;;
   upgrade)
     [ $# = 1 ] || usage "upgrade takes one argument: upgrade <implementation> (deployed by upgrade.sh deploy)"
+    is_address "$1" "<implementation>"
+    echo "upgrade: the escrow's implementation becomes $1 (the escrow's address and state stay)" >&2
     [ "$PHASE" = cancel ] || RPC=$RPC DEPLOYMENT=$DEPLOYMENT "$(dirname "$0")/upgrade.sh" check "$1" >&2 \
       || die "the upgrade's dry run failed"
     TARGET=$ESCROW DATA=$(cast calldata 'upgradeToAndCall(address,bytes)' "$1" 0x) ;;
   unpause)
     [ $# = 0 ] || usage "unpause takes no arguments"
+    echo "unpause: claims resume" >&2
+    if [ "$(escrow_call 'paused()(bool)')" = false ]; then
+      [ "$PHASE" != execute ] || die "the escrow is not paused: unpause would revert (ExpectedPause)"
+      [ "$PHASE" != schedule ] || echo "warning: the escrow is not paused now; this unpause executes only if it is paused by then" >&2
+    fi
     TARGET=$ESCROW DATA=$(cast calldata 'unpause()') ;;
   transfer-admin)
     [ $# = 1 ] || usage "transfer-admin takes one argument: transfer-admin <new admin>"
+    is_address "$1" "<new admin>"
+    if [ "$1" = "$ZERO_ADDRESS" ]; then
+      echo "WARNING: transfer-admin to the zero address is the first step of renouncing the admin role for good: without an admin, nobody can ever set the root, correct, sweep, upgrade or unpause again" >&2
+    else
+      echo "transfer-admin: $1 becomes the pending admin; the timelock stays the admin until $1 accepts (accept-admin)" >&2
+    fi
     TARGET=$ESCROW DATA=$(cast calldata 'beginDefaultAdminTransfer(address)' "$1") ;;
   cancel-admin-transfer)
     [ $# = 0 ] || usage "cancel-admin-transfer takes no arguments"
+    echo "cancel-admin-transfer: withdraws the pending admin" >&2
     TARGET=$ESCROW DATA=$(cast calldata 'cancelDefaultAdminTransfer()') ;;
   grant-role|revoke-role)
     [ $# = 2 ] || usage "$ACTION takes two arguments: $ACTION guardian <address>"
+    is_address "$2" "<address>"
+    echo "$ACTION: $2 $([ "$ACTION" = grant-role ] && echo "becomes a guardian (it can pause the claims and freeze keys at once)" || echo "is no longer a guardian")" >&2
     TARGET=$ESCROW DATA=$(cast calldata "${ACTION%-role}Role(bytes32,address)" "$(role "$1")" "$2") ;;
   *) usage "unknown action $ACTION" ;;
 esac
@@ -291,13 +326,19 @@ case $PHASE:$OP_STATE in
   schedule:0 | execute:2 | cancel:1 | cancel:2) ;;
   schedule:1 | schedule:2) die "operation $ID is scheduled already, executable from $(when "$OP_READY"): execute it ($SAME), or SALT=<new value> to schedule the same call again" ;;
   *:3) die "operation $ID has executed already: nothing to $PHASE (SALT=<new value> schedules the same call again)" ;;
-  execute:0 | cancel:0) die "operation $ID is not scheduled: schedule it first ($SAME)" ;;
+  execute:0) die "operation $ID is not scheduled: schedule it first ($SAME)" ;;
+  cancel:0) die "operation $ID is not scheduled: nothing to cancel (is it the same action, arguments and SALT as the schedule?)" ;;
   execute:1) die "operation $ID is not executable before $(when "$OP_READY") (the timelock's delay); execute it then" ;;
   *) die "operation $ID is in an unknown state $OP_STATE" ;;
 esac
 case $PHASE in
   schedule)
-    DELAY=${DELAY:-$(cast call --rpc-url "$RPC" "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1)}
+    MIN=$(cast call --rpc-url "$RPC" "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1)
+    DELAY=${DELAY:-$MIN}
+    is_seconds "$DELAY" DELAY
+    [ "$DELAY" -ge "$MIN" ] || die "DELAY $DELAY is below the timelock's minimum delay of $MIN s: the schedule would revert"
+    [ "$DELAY" -le 2592000 ] || [ "${LONG_DELAY:-0}" = 1 ] \
+      || die "DELAY $DELAY s is more than 30 days ($((DELAY / 86400)) days): the operation could not execute before then; LONG_DELAY=1 if that is intended"
     [ "$ACTION" != set-entitlement ] || check_freeze "$KEY" "$2" "$3" "$DELAY"
     TX=$(cast calldata 'schedule(address,uint256,bytes,bytes32,bytes32,uint256)' "$TARGET" 0 "$DATA" "$PREDECESSOR" "$SALT" "$DELAY") ;;
   execute)

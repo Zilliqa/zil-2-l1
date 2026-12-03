@@ -137,7 +137,8 @@ expect_refusal() {   # <reason> <governance.sh args>
 }
 expect_refusal "not executable before" execute set-root "$WORK/merkle/root.json"
 expect_refusal "scheduled already" schedule set-root "$WORK/merkle/root.json"
-expect_refusal "not scheduled" execute unpause
+expect_refusal "not scheduled" execute update-delay 172800
+expect_refusal "unpause would revert" execute unpause
 expect_refusal "not a timelock action" schedule pause
 expect_refusal "set-root takes one argument" schedule set-root
 gov execute set-root "$WORK/merkle/root.json" 2>/dev/null && fail "the root executed before its delay"
@@ -149,6 +150,14 @@ send "setRoot (via timelock)" $SAFE_KEY "$(jq -r .timelock "$DEPLOYMENT")" "$EXE
 [ "$(call "$ESCROW" 'root()(bytes32)')" = "$(jq -r .root "$WORK/merkle/root.json")" ] || fail root
 [ "$(call "$ESCROW" 'outstanding()(uint256)')" = "$(jq -r .total "$WORK/merkle/root.json")" ] || fail outstanding
 expect_refusal "executed already" execute set-root "$WORK/merkle/root.json"
+DELAY=60 expect_refusal "below the timelock's minimum delay" schedule unpause
+DELAY=1x expect_refusal "DELAY is a number of seconds" schedule unpause
+expect_refusal "would revert (ExceedsCap)" schedule sweep "$SAFE" 1e30
+expect_refusal "zero address reverts" schedule sweep 0x0000000000000000000000000000000000000000 1
+expect_refusal "is an amount in wei" schedule set-entitlement "$DIRECT" 2000ZIL 1
+expect_refusal "is an address" schedule transfer-admin 0x1234
+expect_refusal "nothing to cancel" cancel unpause
+expect_refusal "needs an action" schedule
 SALT=0x$(printf '%064x' 9) expect_refusal "root is set already" schedule set-root "$WORK/merkle/root.json"
 # the Safe's transaction names its chain and Safe, and what to enter in the Safe app
 OUT=$(LIST=$WORK/merkle "$HERE/governance.sh" schedule unpause 2>/dev/null)
@@ -327,6 +336,7 @@ echo "a key whose freeze ran out without a correction: its lowering is refused (
 
 step "5e. the Safe pauses the claims at once (guardian); they resume only through the timelock, in 6"
 gov pause
+expect_refusal "paused already" pause
 [ "$(call "$ESCROW" 'paused()(bool)')" = true ] || fail "not paused"
 cast send -q --rpc-url "$RPC" --private-key $RELAYED2_KEY "$ESCROW" "$(proof "$RELAYED2" | jq -r .directClaimCalldata)" 2>/dev/null \
   && fail "a claim went through while paused"
@@ -433,7 +443,7 @@ OTHER_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" -
 refused_upgrade "$OTHER_IMPL" "is not built for the deployment's token"
 echo "refused before scheduling: an upgrade to the token, and to an escrow implementation for another token"
 OLD_IMPL=$(running)
-DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH "$HERE/upgrade.sh" deploy >"$WORK/upgrade.log" 2>&1 \
+DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH CONFIRM=1 "$HERE/upgrade.sh" deploy >"$WORK/upgrade.log" 2>&1 \
   || { cat "$WORK/upgrade.log" >&2; fail "upgrade.sh deploy"; }
 NEW_IMPL=$(jq -r '.upgrades[-1].implementation' "$DEPLOYMENT")
 grep "dry run" "$WORK/upgrade.log"
