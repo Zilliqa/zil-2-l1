@@ -5,9 +5,9 @@ Ethereum, from Zilliqa 2 data only, offline, and builds the Merkle tree whose ro
 and compare the result with the published list and the escrow's root.
 
 ```bash
-curl -fLO <checkpoint URL>   # a Zilliqa 2 checkpoint <N>.ckpt (Inputs)
+curl -fLO <checkpoint URL>   # a Zilliqa 2 checkpoint <N>.ckpt, or a zil-state-export file (Inputs)
 curl -fLO https://raw.githubusercontent.com/Zilliqa/zq2/98a74f8642da502fec1e2088c8edb55f0c7be37b/blocked_recipients/staked_zils_001.bin
-DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAKED_ZILS_FILE=staked_zils_001.bin ./compile.sh   # -> out/snapshot.csv; prints its SHA-256 and the checkpoint's
+DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600; an export: N> STAKED_ZILS_FILE=staked_zils_001.bin ./compile.sh   # -> out/snapshot.csv; prints its SHA-256 and the checkpoint's
 ```
 
 It needs Rust (`cargo`; the first build downloads crates) and, once the inputs are downloaded, no network: the state
@@ -71,7 +71,8 @@ copy of a live SQLite file can be torn, and a read-only RocksDB reader does not 
 
 2. Export block N (`42940800` is mainnet's `sunset_zq2` height). `/data` is mounted read-only and the container has no
    network: the tool writes nothing to the node's directory (it opens `db.sqlite3` as immutable without a
-   `db.sqlite3-wal`, read-only with one). It prints the block's hash and state root and refuses a block that is not
+   `db.sqlite3-wal`; with one, read-only without locks and with the WAL's index in memory, so it needs no
+   `db.sqlite3-shm`). It prints the block's hash and state root and refuses a block that is not
    canonical. Mainnet's state of block 40,172,400 (6.4M accounts) took 9 minutes and 220 MB:
 
    ```bash
@@ -80,7 +81,8 @@ copy of a live SQLite file can be torn, and a read-only RocksDB reader does not 
    docker run --rm --network none -v /data:/data:ro -v ~/export:/out zil-state-export /data/32769 $N /out/$N.ckpt
    ```
 
-   The file is owned by root; `--user "$(id -u):$(id -g)"` writes it as you, if that user can read `/data`.
+   The file is owned by root; `--user "$(id -u):$(id -g)"` writes it as you, if that user can read `/data`. Use it
+   from the first run, or remove a root-owned `$N.ckpt` before rerunning with it.
 
 3. Upload the export with its SHA-256 (the one published with the list) and the database. Upload `db.sqlite3-wal`
    whenever it exists: it can hold transactions not yet in `db.sqlite3`, and SQLite applies it when the database is

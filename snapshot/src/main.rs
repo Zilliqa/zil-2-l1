@@ -184,7 +184,7 @@ impl Cfg {
             return Ok(());
         }
         let ckpt = self.cli.checkpoint_file.as_deref().context(
-            "--checkpoint-file (CHECKPOINT_FILE) is required: the Zilliqa 2 checkpoint file whose state is the snapshot state",
+            "--checkpoint-file (CHECKPOINT_FILE) is required: the Zilliqa 2 checkpoint file (or zil-state-export file) whose state is the snapshot state",
         )?;
         let file = ckpt.display().to_string();
         // the record is "<file> <SHA-256>": the file is everything before the last space

@@ -2,7 +2,7 @@ use alloy_primitives::{B256, hex, keccak256};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use eth_trie::{EthTrie, TrieError};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -66,19 +66,25 @@ impl eth_trie::DB for Nodes {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let mode = if cli.dir.join("db.sqlite3-wal").exists() { "mode=ro" } else { "immutable=1" };
+    let wal = cli.dir.join("db.sqlite3-wal").exists();
+    let mode = if wal { "vfs=unix-none&mode=ro" } else { "immutable=1" };
     let sqlite = Connection::open_with_flags(
         format!("file:{}?{mode}", cli.dir.join("db.sqlite3").display()),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
     )
     .with_context(|| format!("{}/db.sqlite3", cli.dir.display()))?;
+    if wal {
+        sqlite.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        sqlite.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    }
     let (hash, root): (Vec<u8>, Vec<u8>) = sqlite
         .query_row(
             "SELECT block_hash, state_root_hash FROM blocks WHERE height = ?1 AND is_canonical",
             [cli.block],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
+        .optional()
+        .with_context(|| format!("{}/db.sqlite3", cli.dir.display()))?
         .with_context(|| format!("block {} is not a canonical block of the database", cli.block))?;
     let sqlite_trie = sqlite.query_row(
         "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'state_trie'",
