@@ -60,6 +60,9 @@ OUT=${DEPLOYMENT:-${OUT:-deployment.json}}
 # the settings' form, before anything else: a malformed one would fail only after the confirmation
 bad() { echo "deploy.sh: $*" >&2; exit 2; }
 [[ $SAFE =~ ^0x[0-9a-fA-F]{40}$ ]] || bad "SAFE is an address, 0x and 40 hex digits, not $SAFE"
+if [[ ${SAFE#0x} =~ [a-f] && ${SAFE#0x} =~ [A-F] ]]; then
+  [ "$(cast to-check-sum-address "$SAFE")" = "$SAFE" ] || bad "SAFE $SAFE has a wrong checksum (EIP-55): a mistyped address?"
+fi
 [[ $DEPLOYER_KEY =~ ^0x[0-9a-fA-F]{64}$ ]] || bad "DEPLOYER_KEY is a private key, 0x and 64 hex digits"
 for v in MIN_DELAY CLAIM_WINDOW FREEZE_WINDOW; do
   [[ ${!v} =~ ^[0-9]+$ ]] || bad "$v is a number of seconds, not ${!v}"

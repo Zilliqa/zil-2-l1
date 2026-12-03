@@ -137,7 +137,7 @@ expect_refusal() {   # <reason> <governance.sh args>
 }
 expect_refusal "not executable before" execute set-root "$WORK/merkle/root.json"
 expect_refusal "scheduled already" schedule set-root "$WORK/merkle/root.json"
-expect_refusal "not scheduled" execute update-delay 172800
+expect_refusal "not scheduled" execute update-delay 1800
 expect_refusal "unpause would revert" execute unpause
 expect_refusal "not a timelock action" schedule pause
 expect_refusal "set-root takes one argument" schedule set-root
@@ -158,11 +158,19 @@ expect_refusal "is an amount in wei" schedule set-entitlement "$DIRECT" 2000ZIL 
 expect_refusal "is an address" schedule transfer-admin 0x1234
 expect_refusal "nothing to cancel" cancel unpause
 expect_refusal "needs an action" schedule
+# a mistyped (wrong-checksum) address, a sweep to the token, a delay that would lock governance, a malformed SALT
+expect_refusal "wrong checksum" schedule transfer-admin "$(cast to-check-sum-address "$SIGNER" | sed 's/\([a-f]\)/\U\1/')"
+expect_refusal "not a recipient" schedule sweep "$TOKEN" 1
+expect_refusal "more than 30 days" schedule update-delay 99999999999
+expect_refusal "freeze window" schedule update-delay 10800
+SALT=0x1 expect_refusal "SALT is 32 bytes" schedule unpause
 SALT=0x$(printf '%064x' 9) expect_refusal "root is set already" schedule set-root "$WORK/merkle/root.json"
 # the Safe's transaction names its chain and Safe, and what to enter in the Safe app
 OUT=$(LIST=$WORK/merkle "$HERE/governance.sh" schedule unpause 2>/dev/null)
 [ "$(echo "$OUT" | jq -r '.chainId, .safe | tostring' | tr 'A-F' 'a-f' | paste -sd' ')" = "1 $(echo "$SAFE" | tr 'A-F' 'a-f')" ] \
   || fail "the Safe transaction does not name its chain and Safe: $OUT"
+REFUSAL=$(SEND_KEY=$SIGNER_KEY "$HERE/governance.sh" schedule unpause 2>&1) && fail "a transaction was sent from a key that is not the Safe's"
+echo "$REFUSAL" | grep -q "must come from" || fail "a key that is not the Safe's was refused for another reason: $REFUSAL"
 echo "for the Safe, governance.sh refuses a phase that would revert, a guardian call as an operation and a missing argument, and names the chain and the Safe"
 
 step "3b. a holder's check: fetch the published files, recompute the root and the total offline, compare them with the escrow's"
@@ -447,6 +455,8 @@ DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH CONFIRM=1 "$HERE/upgrade.sh" depl
   || { cat "$WORK/upgrade.log" >&2; fail "upgrade.sh deploy"; }
 NEW_IMPL=$(jq -r '.upgrades[-1].implementation' "$DEPLOYMENT")
 grep "dry run" "$WORK/upgrade.log"
+# the rehearsal deploys the same code again: upgrade.sh must say that this upgrade changes nothing
+grep -q "changes nothing" "$WORK/upgrade.log" || fail "upgrade.sh did not flag an implementation with the current one's code"
 BEFORE=$(escrow_state)
 gov schedule upgrade "$NEW_IMPL" 2>/dev/null
 gov execute upgrade "$NEW_IMPL" 2>/dev/null && fail "the upgrade executed before the delay"

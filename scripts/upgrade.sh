@@ -166,8 +166,11 @@ case $1 in
     [ "$(create "$FORK")" = "$IMPL_AT" ] || fail "the fork's deployment is not at $IMPL_AT"
     FORK_CODE=$(cast code --rpc-url "$FORK" "$IMPL_AT")
     dry_run "$IMPL_AT"
-    [ "$FORK_CODE" != "$(cast code --rpc-url "$RPC" "$(implementation "$RPC")")" ] \
-      || echo "warning: the new implementation's code is the same as the current implementation's: this upgrade changes nothing" >&2
+    # UUPS implementations hold their own address in their code (an immutable): compared without it
+    CURRENT_IMPL=$(implementation "$RPC")
+    own_code() { cast code --rpc-url "$1" "$2" | lower | sed "s/$(echo "${2#0x}" | lower)/<self>/g"; }
+    [ "$(own_code "$FORK" "$IMPL_AT")" != "$(own_code "$RPC" "$CURRENT_IMPL")" ] \
+      || echo "warning: the new implementation's code is the same as the current implementation's ($CURRENT_IMPL): this upgrade changes nothing" >&2
     {
       echo "about to deploy the new implementation on chain $CHAIN: $CONTRACT from commit $COMMIT, at $IMPL_AT"
       echo "  deployer $DEPLOYER (balance $(cast balance --ether --rpc-url "$RPC" "$DEPLOYER") ETH), claim window $CLAIM_WINDOW s, freeze window $FREEZE_WINDOW s"

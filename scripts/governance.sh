@@ -83,7 +83,8 @@
 #
 # Environment: RPC (of the deployment's chain, which is checked), DEPLOYMENT (deploy.sh's JSON) [deployment.json];
 # DELAY, in seconds, for schedule: this operation's delay, at least the timelock's minimum delay (MIN_DELAY in
-# deploy.sh) and at most 30 days unless LONG_DELAY=1 [that minimum]; SALT [0x0…0]: a schedule and its execute must use the same, and repeating an identical
+# deploy.sh) and at most 30 days unless LONG_DELAY=1 [that minimum]; LONG_DELAY=1 also lets update-delay set more than
+# 30 days or not less than the escrow's freeze window, both refused otherwise; SALT [0x0…0]: a schedule and its execute must use the same, and repeating an identical
 # call needs a new one. For upgrade, the dry run's settings (upgrade.sh -h): FORK_PORT, KEYS, ALLOW_CHANGES. LIST, for set-entitlement: the migration list, as its published
 # files (a directory, as zil-snapshot merkle or fetch writes it) or as the list itself (snapshot.csv); ZIL_SNAPSHOT,
 # the binary that reads it and turns addresses into keys [../snapshot/target/release/zil-snapshot, built with cargo
@@ -121,13 +122,25 @@ CHAIN=$(cast chain-id --rpc-url "$RPC") || die "the RPC $RPC does not answer"
 [ "$(cast code --rpc-url "$RPC" "$ESCROW")" != 0x ] || die "no escrow at $ESCROW on chain $CHAIN: is $DEPLOYMENT this chain's deployment?"
 zil() { echo "$(cast to-unit "$(dec "$1")" ether) ZIL"; }   # an amount in wei, as ZIL
 when() { date -u -d "@$1" '+%Y-%m-%d %H:%M UTC'; }
-is_address() { [[ $1 =~ ^0x[0-9a-fA-F]{40}$ ]] || die "$2 is an address, 0x and 40 hex digits, not $1"; }
+is_address() {   # <value> <name>: 0x and 40 hex digits; a mixed-case address must have a valid EIP-55 checksum
+  [[ $1 =~ ^0x[0-9a-fA-F]{40}$ ]] || die "$2 is an address, 0x and 40 hex digits, not $1"
+  if [[ ${1#0x} =~ [a-f] && ${1#0x} =~ [A-F] ]]; then
+    [ "$(cast to-check-sum-address "$1")" = "$1" ] || die "$2 $1 has a wrong checksum (EIP-55): a mistyped address? It would be $(cast to-check-sum-address "$1") if the letters' case were right"
+  fi
+}
 is_amount() {   # <value> <name>: an amount in wei as cast reads it (decimal, 0x… hex, or 1e21), not negative
   [[ $1 =~ ^(0x[0-9a-fA-F]+|[0-9]+(e[0-9]+)?)$ ]] && cast to-dec "$(cast abi-encode 'f(uint256)' "$1" 2>/dev/null)" >/dev/null 2>&1 \
     || die "$2 is an amount in wei (1 ZIL = 1000000000000000000), not $1"
 }
 is_seconds() { [[ $1 =~ ^[0-9]+$ ]] || die "$2 is a number of seconds, not $1"; }
 ZERO_ADDRESS=0x0000000000000000000000000000000000000000
+sender_is() {   # <address>: SEND_KEY (rehearsals) must be that account's key, or the transaction would revert
+  local from
+  from=$(cast wallet address --private-key "$SEND_KEY" 2>/dev/null) || die "SEND_KEY is not a private key"
+  [ "$(echo "$from" | tr 'A-F' 'a-f')" = "$(echo "$1" | tr 'A-F' 'a-f')" ] \
+    || die "SEND_KEY is the key of $from, but this transaction must come from $1 (the Safe in $DEPLOYMENT, or the pending admin)"
+}
+[[ $SALT =~ ^0x[0-9a-fA-F]{64}$ ]] || die "SALT is 32 bytes, 0x and 64 hex digits, not $SALT"
 
 role() {   # guardian -> the role's bytes32; the admin role moves with transfer-admin
   case $1 in
@@ -201,6 +214,7 @@ check_freeze() {   # <key> <expected> <amount> <delay>: a lowering is frozen dur
 }
 direct() {   # <sender for UNLOCKED> <calldata>: a call straight to the escrow, not through the timelock
   if [ -n "${SEND_KEY:-}" ]; then
+    sender_is "$1"
     cast send -q --rpc-url "$RPC" --private-key "$SEND_KEY" "$ESCROW" "$2"
   elif [ "${UNLOCKED:-0}" = 1 ]; then
     cast send -q --rpc-url "$RPC" --unlocked --from "$1" "$ESCROW" "$2"
@@ -268,6 +282,9 @@ case $ACTION in
     [ $# = 2 ] || usage "sweep takes two arguments: sweep <to> <amount wei>"
     is_address "$1" "<to>"; is_amount "$2" "<amount>"
     [ "$1" != "$ZERO_ADDRESS" ] || die "sweep to the zero address reverts (ZeroAddress)"
+    for c in "$(jq -r .token "$DEPLOYMENT"):the token contract (the ZIL would be lost)" "$ESCROW:the escrow itself" "$TIMELOCK:the timelock"; do
+      [ "$(echo "$1" | tr 'A-F' 'a-f')" != "$(echo "${c%%:*}" | tr 'A-F' 'a-f')" ] || die "sweep to ${c#*:}: not a recipient"
+    done
     FREE=$(escrow_call 'unallocated()(uint256)')
     echo "sweep: $(zil "$2") to $1, of $(zil "$FREE") unallocated now" >&2
     [ "$PHASE" = cancel ] || ! below "$FREE" "$2" \
@@ -276,6 +293,11 @@ case $ACTION in
   update-delay)
     [ $# = 1 ] || usage "update-delay takes one argument: update-delay <seconds>"
     is_seconds "$1" "<seconds>"
+    FREEZE=$(escrow_call 'FREEZE_WINDOW()(uint64)')
+    if [ "$PHASE" = schedule ] && [ "${LONG_DELAY:-0}" != 1 ]; then
+      [ "$1" -le 2592000 ] || die "update-delay $1 s is more than 30 days: every later operation (unpause, upgrade, correction) would wait that long; LONG_DELAY=1 if that is intended"
+      [ "$1" -lt "$FREEZE" ] || die "update-delay $1 s is not shorter than the escrow's freeze window of $FREEZE s: a frozen key's lowering could no longer execute before its freeze ends, which leaves lowerings unprotected until an upgrade; LONG_DELAY=1 if that is intended"
+    fi
     echo "update-delay: the timelock's minimum delay from $(cast call --rpc-url "$RPC" "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1) s to $1 s ($(($1 / 3600)) h)" >&2
     [ "$1" -ge 172800 ] || echo "WARNING: a delay under 48 h shortens the time anyone has to see a governance action (an upgrade, a sweep) before it executes" >&2
     TARGET=$TIMELOCK DATA=$(cast calldata 'updateDelay(uint256)' "$1") ;;
@@ -310,6 +332,8 @@ case $ACTION in
   grant-role|revoke-role)
     [ $# = 2 ] || usage "$ACTION takes two arguments: $ACTION guardian <address>"
     is_address "$2" "<address>"
+    [ "$ACTION" != revoke-role ] || [ "$(echo "$2" | tr 'A-F' 'a-f')" != "$(echo "$SAFE" | tr 'A-F' 'a-f')" ] \
+      || echo "WARNING: this revokes the Safe's own guardian role: unless another address holds it, nobody can pause the claims or freeze a key" >&2
     echo "$ACTION: $2 $([ "$ACTION" = grant-role ] && echo "becomes a guardian (it can pause the claims and freeze keys at once)" || echo "is no longer a guardian")" >&2
     TARGET=$ESCROW DATA=$(cast calldata "${ACTION%-role}Role(bytes32,address)" "$(role "$1")" "$2") ;;
   *) usage "unknown action $ACTION" ;;
@@ -351,6 +375,7 @@ esac
 FREEZE_TX=
 [ "$FREEZE_FIRST" = 0 ] || FREEZE_TX=$(cast calldata 'freeze(bytes32)' "$KEY")
 if [ -n "${SEND_KEY:-}" ]; then
+  sender_is "$SAFE"
   [ -z "$FREEZE_TX" ] || cast send -q --rpc-url "$RPC" --private-key "$SEND_KEY" "$ESCROW" "$FREEZE_TX"
   cast send -q --rpc-url "$RPC" --private-key "$SEND_KEY" "$TIMELOCK" "$TX"
 elif [ "${UNLOCKED:-0}" = 1 ]; then
