@@ -66,6 +66,44 @@ class MerkleProof {
     return path;
   }
 
+  /// Hashes between two yields to the event loop in the async variants: about 5 ms of keccak in a release web build,
+  /// where the hashing runs on the UI thread.
+  static const _hashesPerYield = 128;
+
+  static Future<void> _yield() => Future<void>.delayed(Duration.zero);
+
+  static Future<List<Uint8List>> _upAsync(List<Uint8List> level) async {
+    final next = <Uint8List>[];
+    for (var i = 0; i < level.length; i += 2) {
+      next.add(i + 1 < level.length ? pair(level[i], level[i + 1]) : level[i]);
+      if (next.length % _hashesPerYield == 0) await _yield();
+    }
+    return next;
+  }
+
+  /// [rootOf], yielding to the event loop as it hashes so that the UI keeps running.
+  static Future<Uint8List> rootOfAsync(List<Uint8List> leaves) async {
+    if (leaves.isEmpty) return Uint8List(32);
+    var level = leaves;
+    while (level.length > 1) {
+      level = await _upAsync(level);
+    }
+    return level.first;
+  }
+
+  /// [pathOf], yielding to the event loop as it hashes so that the UI keeps running.
+  static Future<List<Uint8List>> pathOfAsync(List<Uint8List> leaves, int index) async {
+    final path = <Uint8List>[];
+    var level = leaves;
+    while (level.length > 1) {
+      final sibling = index ^ 1;
+      if (sibling < level.length) path.add(level[sibling]);
+      level = await _upAsync(level);
+      index ~/= 2;
+    }
+    return path;
+  }
+
   /// OpenZeppelin's MerkleProof.verify.
   static bool verify(List<Uint8List> proof, Uint8List root, Uint8List leaf) {
     var hash = leaf;
@@ -115,6 +153,31 @@ class MerkleProof {
     return LeafProof(
       amount: rows[index].$2,
       proof: [...pathOf(leaves, index), ...pathOf(shardRoots, shard)],
+    );
+  }
+
+  /// [prove], yielding to the event loop as it hashes so that the UI keeps running (the app's lookups use it).
+  static Future<LeafProof?> proveAsync({
+    required Uint8List key,
+    required String shardCsv,
+    required List<Uint8List> shardRoots,
+  }) async {
+    final shard = shardOf(key);
+    final rows = parseShard(shardCsv);
+    final leaves = <Uint8List>[];
+    for (final (k, a) in rows) {
+      leaves.add(leaf(k, a));
+      // two hashes a leaf
+      if (leaves.length % (_hashesPerYield ~/ 2) == 0) await _yield();
+    }
+    if (_compare(await rootOfAsync(leaves), shardRoots[shard]) != 0) {
+      throw StateError('Shard ${shardName(shard)} does not match the top file.');
+    }
+    final index = rows.indexWhere((row) => _compare(row.$1, key) == 0);
+    if (index < 0) return null;
+    return LeafProof(
+      amount: rows[index].$2,
+      proof: [...await pathOfAsync(leaves, index), ...await pathOfAsync(shardRoots, shard)],
     );
   }
 

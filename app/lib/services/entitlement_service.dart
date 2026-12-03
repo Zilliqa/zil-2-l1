@@ -106,7 +106,7 @@ class EntitlementService implements EntitlementReader {
       throw StateError('Claims are not open yet: the escrow has no root.');
     }
     final top = await _loadTop();
-    if (MerkleProof.toHex(MerkleProof.rootOf(top)) != MerkleProof.toHex(root)) {
+    if (MerkleProof.toHex(await MerkleProof.rootOfAsync(top)) != MerkleProof.toHex(root)) {
       throw StateError('The app\'s list files do not match the escrow\'s root.');
     }
     final leaf = await _leafOf(key);
@@ -144,7 +144,7 @@ class EntitlementService implements EntitlementReader {
     final shard = MerkleProof.shardName(MerkleProof.shardOf(key));
     final top = await _loadTop();
     final shardCsv = await _bundle.loadString('merkle/shards/$shard.csv');
-    return MerkleProof.prove(key: key, shardCsv: shardCsv, shardRoots: top);
+    return MerkleProof.proveAsync(key: key, shardCsv: shardCsv, shardRoots: top);
   }
 
   /// The shard roots of the top file, read once.

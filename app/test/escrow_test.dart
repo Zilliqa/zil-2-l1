@@ -104,6 +104,33 @@ void main() {
       final tampered = published.shards[own]!.replaceFirst(RegExp(r',(\d+)'), ',1');
       expect(() => MerkleProof.prove(key: key, shardCsv: tampered, shardRoots: top), throwsStateError);
     });
+
+    test('the async variants the app uses give the same root and proofs', () async {
+      final fixture = _fixture();
+      final published = _publish(fixture);
+      final top = MerkleProof.parseTop(published.top);
+      expect(MerkleProof.toHex(await MerkleProof.rootOfAsync(top)), fixture['root']);
+      expect(await MerkleProof.rootOfAsync(const []), Uint8List(32));
+      for (final e in fixture['entries'] as List) {
+        final key = MerkleProof.fromHex(e['key'] as String);
+        final leaf = (await MerkleProof.proveAsync(
+          key: key,
+          shardCsv: published.shards[MerkleProof.shardName(MerkleProof.shardOf(key))]!,
+          shardRoots: top,
+        ))!;
+        expect(leaf.amount, BigInt.parse(e['amount'] as String));
+        expect(leaf.proofHex, (e['proof'] as List).cast<String>());
+      }
+
+      final stranger = MerkleProof.accountKey('0x000000000000000000000000000000000000cafe');
+      final strangerShard = MerkleProof.shardName(MerkleProof.shardOf(stranger));
+      expect(await MerkleProof.proveAsync(key: stranger, shardCsv: published.shards[strangerShard]!, shardRoots: top), isNull);
+
+      final key = MerkleProof.fromHex((fixture['entries'] as List)[0]['key'] as String);
+      final own = MerkleProof.shardName(MerkleProof.shardOf(key));
+      final tampered = published.shards[own]!.replaceFirst(RegExp(r',(\d+)'), ',1');
+      await expectLater(MerkleProof.proveAsync(key: key, shardCsv: tampered, shardRoots: top), throwsStateError);
+    });
   });
 
   group('claim calldata', () {

@@ -83,6 +83,7 @@ void main() {
       await tester.tap(_button);
       await tester.pump();
       expect(find.text('Checking...'), findsOneWidget);
+      expect(find.byKey(const Key('entitlement-check-spinner')), findsOneWidget);
       expect(_enabled(tester), isFalse);
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pump();
@@ -90,6 +91,7 @@ void main() {
       pending.single.complete('done');
       await tester.pumpAndSettle();
       expect(find.text('done'), findsOneWidget);
+      expect(find.byKey(const Key('entitlement-check-spinner')), findsNothing);
       expect(_enabled(tester), isTrue);
     });
   });

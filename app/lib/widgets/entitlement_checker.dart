@@ -128,7 +128,21 @@ class _EntitlementCheckerState extends State<EntitlementChecker> {
             OutlinedButton(
               key: const Key('entitlement-check-button'),
               onPressed: _valid && !_checking ? _check : null,
-              child: const Text('Check'),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (_checking) ...[
+                    const SizedBox(
+                      key: Key('entitlement-check-spinner'),
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  const Text('Check'),
+                ],
+              ),
             ),
           ],
         ),
