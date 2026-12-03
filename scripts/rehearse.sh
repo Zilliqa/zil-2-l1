@@ -98,7 +98,7 @@ ANVIL_ARGS=(--port "$PORT" --silent --chain-id 1)
 anvil "${ANVIL_ARGS[@]}" & ANVIL_PID=$!
 for _ in $(seq 60); do cast chain-id --rpc-url "$RPC" >/dev/null 2>&1 && break; sleep 1; done
 export DEPLOYMENT=$WORK/deployment.json
-RPC=$RPC DEPLOYER_KEY=$DEPLOYER_KEY SAFE=$SAFE MIN_DELAY=3600 FREEZE_WINDOW=10800 OUT=$DEPLOYMENT "$HERE/deploy.sh" >/dev/null
+RPC=$RPC DEPLOYER_KEY=$DEPLOYER_KEY SAFE=$SAFE TEST_SAFE=1 MIN_DELAY=3600 FREEZE_WINDOW=10800 OUT=$DEPLOYMENT "$HERE/deploy.sh" >/dev/null
 ESCROW=$(jq -r .escrow "$DEPLOYMENT") TOKEN=$(jq -r .token "$DEPLOYMENT")
 echo "escrow $ESCROW, token $TOKEN, timelock $(jq -r .timelock "$DEPLOYMENT")"
 

@@ -3,6 +3,8 @@ src = "src"
 out = "out"
 libs = ["lib"]
 solc_version = "0.8.28"
+# pinned, so that every Foundry version builds the deployed bytecode: its default EVM version changes between releases
+evm_version = "cancun"
 # L1Escrow is close to the 24,576-byte runtime limit (EIP-170) without the optimizer. deploy.sh, verify.sh and the
 # tests all compile with these settings: change them only together with a redeployment, or verification fails.
 optimizer = true
