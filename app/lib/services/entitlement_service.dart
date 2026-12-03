@@ -86,7 +86,6 @@ class EntitlementService implements EntitlementReader {
   final AssetBundle _bundle;
   final http.Client _client;
   final bool _ownsClient;
-  List<Uint8List>? _top;
   int _requestId = 0;
 
   @override
@@ -106,7 +105,7 @@ class EntitlementService implements EntitlementReader {
       throw StateError('Claims are not open yet: the escrow has no root.');
     }
     final top = await _loadTop();
-    if (MerkleProof.toHex(await MerkleProof.rootOfAsync(top)) != MerkleProof.toHex(root)) {
+    if (MerkleProof.toHex(top.root) != MerkleProof.toHex(root)) {
       throw StateError('The app\'s list files do not match the escrow\'s root.');
     }
     final leaf = await _leafOf(key);
@@ -144,12 +143,25 @@ class EntitlementService implements EntitlementReader {
     final shard = MerkleProof.shardName(MerkleProof.shardOf(key));
     final top = await _loadTop();
     final shardCsv = await _bundle.loadString('merkle/shards/$shard.csv');
-    return MerkleProof.proveAsync(key: key, shardCsv: shardCsv, shardRoots: top);
+    return MerkleProof.proveAsync(key: key, shardCsv: shardCsv, top: top);
   }
 
-  /// The shard roots of the top file, read once.
-  Future<List<Uint8List>> _loadTop() async =>
-      _top ??= MerkleProof.parseTop(await _bundle.loadString('merkle/top.txt'));
+  /// The tree over the top file's shard roots, read and hashed once per bundle: the app's lookups (the landing page's
+  /// check and the claim flow's, each with its own service) share it. A failed load is not kept.
+  Future<MerkleLevels> _loadTop() {
+    final bundle = _bundle;
+    if (_topLevels[bundle] case final cached?) return cached;
+    Future<MerkleLevels> loading() async =>
+        MerkleProof.levelsAsync(MerkleProof.parseTop(await bundle.loadString('merkle/top.txt')));
+    final top = loading();
+    _topLevels[bundle] = top;
+    top.then<void>((_) {}, onError: (Object _) {
+      if (identical(_topLevels[bundle], top)) _topLevels[bundle] = null;
+    });
+    return top;
+  }
+
+  static final _topLevels = Expando<Future<MerkleLevels>>('top tree');
 
   /// The entry's breakdown from `merkle/components/<shard>.csv`; null when it has none, and when the app was built
   /// without the components files (the lookup does not depend on them).

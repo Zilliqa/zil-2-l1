@@ -81,27 +81,13 @@ class MerkleProof {
     return next;
   }
 
-  /// [rootOf], yielding to the event loop as it hashes so that the UI keeps running.
-  static Future<Uint8List> rootOfAsync(List<Uint8List> leaves) async {
-    if (leaves.isEmpty) return Uint8List(32);
-    var level = leaves;
-    while (level.length > 1) {
-      level = await _upAsync(level);
+  /// The tree over [leaves], hashed once, yielding to the event loop as it hashes so that the UI keeps running.
+  static Future<MerkleLevels> levelsAsync(List<Uint8List> leaves) async {
+    final levels = [leaves];
+    while (levels.last.length > 1) {
+      levels.add(await _upAsync(levels.last));
     }
-    return level.first;
-  }
-
-  /// [pathOf], yielding to the event loop as it hashes so that the UI keeps running.
-  static Future<List<Uint8List>> pathOfAsync(List<Uint8List> leaves, int index) async {
-    final path = <Uint8List>[];
-    var level = leaves;
-    while (level.length > 1) {
-      final sibling = index ^ 1;
-      if (sibling < level.length) path.add(level[sibling]);
-      level = await _upAsync(level);
-      index ~/= 2;
-    }
-    return path;
+    return MerkleLevels._(levels);
   }
 
   /// OpenZeppelin's MerkleProof.verify.
@@ -156,11 +142,12 @@ class MerkleProof {
     );
   }
 
-  /// [prove], yielding to the event loop as it hashes so that the UI keeps running (the app's lookups use it).
+  /// [prove] from the top file's tree ([levelsAsync] of its shard roots, which a caller hashes once for all its
+  /// lookups), yielding to the event loop as it hashes so that the UI keeps running. The app's lookups use it.
   static Future<LeafProof?> proveAsync({
     required Uint8List key,
     required String shardCsv,
-    required List<Uint8List> shardRoots,
+    required MerkleLevels top,
   }) async {
     final shard = shardOf(key);
     final rows = parseShard(shardCsv);
@@ -170,14 +157,15 @@ class MerkleProof {
       // two hashes a leaf
       if (leaves.length % (_hashesPerYield ~/ 2) == 0) await _yield();
     }
-    if (_compare(await rootOfAsync(leaves), shardRoots[shard]) != 0) {
+    final tree = await levelsAsync(leaves);
+    if (_compare(tree.root, top.leaves[shard]) != 0) {
       throw StateError('Shard ${shardName(shard)} does not match the top file.');
     }
     final index = rows.indexWhere((row) => _compare(row.$1, key) == 0);
     if (index < 0) return null;
     return LeafProof(
       amount: rows[index].$2,
-      proof: [...await pathOfAsync(leaves, index), ...await pathOfAsync(shardRoots, shard)],
+      proof: [...tree.pathOf(index), ...top.pathOf(shard)],
     );
   }
 
@@ -210,6 +198,25 @@ class MerkleProof {
     }
     return a.length - b.length;
   }
+}
+
+/// A tree's levels, from its leaves up to its root ([MerkleProof.levelsAsync]): its root and any leaf's path without
+/// hashing again.
+class MerkleLevels {
+  const MerkleLevels._(this._levels);
+
+  final List<List<Uint8List>> _levels;
+
+  List<Uint8List> get leaves => _levels.first;
+
+  /// [MerkleProof.rootOf]: zero for no leaves.
+  Uint8List get root => leaves.isEmpty ? Uint8List(32) : _levels.last.first;
+
+  /// [MerkleProof.pathOf].
+  List<Uint8List> pathOf(int index) => [
+    for (var level = 0; level < _levels.length - 1; level++)
+      if ((index >> level) ^ 1 case final sibling when sibling < _levels[level].length) _levels[level][sibling],
+  ];
 }
 
 /// A leaf of the migration list and its Merkle proof up to the root.
