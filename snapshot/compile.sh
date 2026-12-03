@@ -24,7 +24,8 @@ if [ "${FORCE:-0}" != 1 ] && [ -f out/snapshot.csv ]; then
   # out/CHECKPOINT is "<file> <SHA-256> <state root> <decoded|external>": the file is everything before the last three
   # fields; a record without a checked state root counts as none
   record=$(cat out/CHECKPOINT 2>/dev/null || true)
-  file="${record% * * *}" root=$(echo "$record" | awk '{print $(NF-1)}')
+  rest="${record% *}" file="${record% * * *}"
+  root="${rest##* }"
   [[ $record == *" decoded" && $root =~ ^0x[0-9a-f]{64}$ ]] || file="(no checked checkpoint)"
   recorded="$file $(cat out/SNAPSHOT_BLOCK 2>/dev/null || true)"
   [ "$recorded" = "$CHECKPOINT_FILE $SNAPSHOT_BLOCK" ] \
