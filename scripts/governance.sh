@@ -77,6 +77,8 @@
 #   - the key's freeze is used up (it ran out, or ends before the correction can execute): schedule refuses, since the
 #     escrow allows another freeze only after a correction of the key. Schedule and execute a correction that keeps
 #     the current amount (<amount> = <expected>) first; the key can claim during its delay. Then lower it, frozen.
+# The correction must execute before the freeze ends: schedule requires its DELAY plus FREEZE_MARGIN (in seconds, for
+# signing and sending the execute) [86400, 1 day] to end before the freeze does, and says by when to act.
 # NO_FREEZE=1 schedules a lowering without the freeze: the key can claim its current amount during the delay, and
 # the correction then reverts (BalanceChanged).
 # A legacy account that has claimed is paid a correction only on a new proof from the ZKP app, for another destination:
@@ -199,23 +201,28 @@ check_correction() {   # <key> <expected>: see "set-entitlement" above (LEAF and
 }
 FREEZE_FIRST=0
 check_freeze() {   # <key> <expected> <amount> <delay>: a lowering is frozen during its delay (see "set-entitlement")
-  local key=$1 until now
+  local key=$1 until now window margin
   below "$3" "$2" || return 0
   if [ "${NO_FREEZE:-0}" = 1 ]; then
     echo "warning: a lowering without a freeze (NO_FREEZE=1): $key can claim $2 until the correction executes" >&2
     return 0
   fi
+  # the escrow lets a key claim from the moment its freeze ends, and the correction can execute only once its delay has
+  # passed: there must be time between the two for the Safe to sign and send the execute
+  margin=${FREEZE_MARGIN:-86400}
+  is_seconds "$margin" FREEZE_MARGIN
   until=$(escrow_call 'frozenUntil(bytes32)(uint64)' "$key")
   now=$(cast block --rpc-url "$RPC" -f timestamp latest)
   if [ "$until" = 0 ]; then
-    local window
     window=$(escrow_call 'FREEZE_WINDOW()(uint64)')
-    [ "$4" -lt "$window" ] \
-      || die "a lowering's freeze lasts $window s, but its DELAY is $4 s: the freeze would end before the correction can execute, and the key could claim first. Schedule it with a DELAY below $window s"
+    [ $(($4 + margin)) -le "$window" ] \
+      || die "a lowering's freeze lasts $window s, but its DELAY is $4 s: that leaves less than FREEZE_MARGIN ($margin s) to execute the correction before the freeze ends and the key can claim. Schedule it with a DELAY of at most $((window - margin)) s"
     FREEZE_FIRST=1
-    echo "a lowering: the key is frozen in the same Safe transaction, before the correction is scheduled" >&2
-  elif [ "$until" -le $((now + $4)) ]; then
-    die "a lowering of $key needs a freeze during its delay, but the key's freeze is used up (frozen until $(date -u -d "@$until" '+%Y-%m-%d %H:%M UTC')), and the escrow allows another freeze only after a correction of the key. Schedule and execute a correction that keeps the current amount first (set-entitlement <account> $2 $2; the key can claim during its delay), then this one; or NO_FREEZE=1 to lower it unprotected"
+    echo "a lowering: the key is frozen in the same Safe transaction, before the correction is scheduled; execute the correction within $((window - $4)) s after it becomes executable, before the freeze ends" >&2
+  elif [ "$until" -le $((now + $4 + margin)) ]; then
+    die "a lowering of $key needs a freeze until well after its delay, but the key's freeze is used up (it ends $(when "$until")), and the escrow allows another freeze only after a correction of the key. Schedule and execute a correction that keeps the current amount first (set-entitlement <account> $2 $2; the key can claim during its delay), then this one; or NO_FREEZE=1 to lower it unprotected"
+  else
+    echo "the key is frozen until $(when "$until"): the Safe's transaction must be mined before $(when $((until - $4 - margin))), and the correction executed before $(when "$until")" >&2
   fi
 }
 direct() {   # <sender for UNLOCKED> <calldata>: a call straight to the escrow, not through the timelock

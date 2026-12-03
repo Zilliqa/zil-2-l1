@@ -113,6 +113,14 @@ dry_run() {   # <implementation>, deployed on the fork (it may exist only there)
     || fail "$impl is not a UUPS implementation (proxiableUUID)"
   [ "$(cast call --rpc-url "$FORK" "$impl" 'TOKEN()(address)' 2>/dev/null | lower)" = "$(echo "$TOKEN" | lower)" ] \
     || fail "$impl is not built for the deployment's token $TOKEN"
+  # the windows are immutables of the implementation: the same rules as deploy.sh's, whatever ALLOW_CHANGES says
+  local claim freeze delay
+  claim=$(cast call --rpc-url "$FORK" "$impl" 'CLAIM_WINDOW()(uint64)' | cut -d' ' -f1)
+  freeze=$(cast call --rpc-url "$FORK" "$impl" 'FREEZE_WINDOW()(uint64)' | cut -d' ' -f1)
+  delay=$(cast call --rpc-url "$FORK" "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1)
+  [ "$claim" -ge 518400 ] || fail "$impl's CLAIM_WINDOW is $claim s, shorter than the claim app's 6-day claim lifetime: its claims would revert"
+  [ "$freeze" -gt "$delay" ] \
+    || fail "$impl's FREEZE_WINDOW is $freeze s, not longer than the timelock's delay of $delay s: a frozen key's correction could not execute before its freeze ends"
   previous=$(implementation "$FORK")
   [ "$impl" != "$previous" ] || fail "the escrow already runs $impl"
   before=$(state "$FORK")

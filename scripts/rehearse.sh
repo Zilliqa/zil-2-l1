@@ -109,6 +109,8 @@ ANVIL_ARGS=(--port "$PORT" --silent --chain-id 1)
 anvil "${ANVIL_ARGS[@]}" & ANVIL_PID=$!
 for _ in $(seq 60); do cast chain-id --rpc-url "$RPC" >/dev/null 2>&1 && break; sleep 1; done
 export DEPLOYMENT=$WORK/deployment.json
+# the rehearsal's short windows (a 3 h freeze, a 1 h delay) leave less than governance.sh's default day of margin
+export FREEZE_MARGIN=1800
 RPC=$RPC DEPLOYER_KEY=$DEPLOYER_KEY SAFE=$SAFE TEST_SAFE=1 MIN_DELAY=3600 FREEZE_WINDOW=10800 DEPLOYMENT=$DEPLOYMENT CONFIRM=1 \
   "$HERE/deploy.sh" >/dev/null
 ESCROW=$(jq -r .escrow "$DEPLOYMENT") TOKEN=$(jq -r .token "$DEPLOYMENT")
@@ -337,7 +339,7 @@ cast send -q --rpc-url "$RPC" --private-key $SMALL_KEY "$ESCROW" 'claim(uint256,
 echo "the frozen key cannot claim its leaf; after the delay its correction executes, ends the freeze, and it is paid the lowered amount"
 # a lowering frozen in the same transaction must execute before its freeze ends: a DELAY of the freeze window or more
 # is refused
-DELAY=10800 expect_refusal "the freeze would end before the correction" schedule set-entitlement "$RELAYED2" $A_RELAYED2 1
+DELAY=9001 expect_refusal "less than FREEZE_MARGIN" schedule set-entitlement "$RELAYED2" $A_RELAYED2 1
 # VECTOR, by its zil1 address: frozen by itself, its freeze runs out without a correction, so a lowering is refused
 gov freeze "$VECTOR_ZIL1"
 warp 10801
@@ -453,6 +455,9 @@ refused_upgrade "$TOKEN" "is not a UUPS implementation"
 OTHER_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" --private-key $DEPLOYER_KEY --json \
   src/L1Escrow_v1.sol:L1Escrow --constructor-args "$SAFE" 604800 10800 | jq -r .deployedTo)
 refused_upgrade "$OTHER_IMPL" "is not built for the deployment's token"
+SHORT_FREEZE_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" --private-key $DEPLOYER_KEY --json \
+  src/L1Escrow_v1.sol:L1Escrow --constructor-args "$TOKEN" 604800 3600 | jq -r .deployedTo)
+refused_upgrade "$SHORT_FREEZE_IMPL" "not longer than the timelock's delay"
 echo "refused before scheduling: an upgrade to the token, and to an escrow implementation for another token"
 OLD_IMPL=$(running)
 DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH CONFIRM=1 "$HERE/upgrade.sh" deploy >"$WORK/upgrade.log" 2>&1 \
