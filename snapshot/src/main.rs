@@ -41,7 +41,8 @@ struct Cli {
     #[arg(long, env = "DB", global = true)]
     db: Option<PathBuf>,
     /// Block whose state is snapshotted: the block whose state the checkpoint holds, the checkpoint's block minus 3600
-    /// (<N>.ckpt -> N - 3600); required by every stage that reads chain state
+    /// (<N>.ckpt -> N - 3600), or the exported block of a zil-state-export file; required by every stage that reads
+    /// chain state
     #[arg(long, env = "SNAPSHOT_BLOCK", global = true)]
     block: Option<u64>,
     /// Output directory
@@ -53,8 +54,8 @@ struct Cli {
     /// eth_getLogs calls per JSON-RPC batch request
     #[arg(long, env = "LOG_WINDOWS_PER_REQ", default_value_t = 1, global = true)]
     windows_per_req: u64,
-    /// Zilliqa 2 checkpoint file whose state is the snapshot state; required by `checkpoint` and `all` unless
-    /// --accounts names an accounts.tsv
+    /// Zilliqa 2 checkpoint file (or zil-state-export file) whose state is the snapshot state; required by `checkpoint`
+    /// and `all` unless --accounts names an accounts.tsv
     #[arg(long, env = "CHECKPOINT_FILE", global = true)]
     checkpoint_file: Option<PathBuf>,
     /// accounts.tsv (key, nonce, balance, kind, storage_records) of the snapshot state [default: <out>/accounts.tsv,
@@ -211,7 +212,7 @@ impl Cfg {
         Ok(f)
     }
     fn block(&self) -> Result<u64> {
-        self.cli.block.context("--block (SNAPSHOT_BLOCK) is required: the block whose state the checkpoint holds (<N>.ckpt -> N - 3600)")
+        self.cli.block.context("--block (SNAPSHOT_BLOCK) is required: the block whose state the checkpoint holds (<N>.ckpt -> N - 3600, an export: its block)")
     }
     /// RPC client answered from the checkpoint (state at the snapshot block) and the database (blocks and logs)
     fn rpc(&self) -> Result<rpc::Rpc> {

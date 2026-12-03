@@ -53,6 +53,7 @@ Prerequisites: Rust, Foundry, Flutter, `jq`. Clone with `--recurse-submodules`.
 (cd contracts && forge build && forge test)
 (cd relayer && cargo build --locked --all-targets && cargo test --locked)
 (cd snapshot && cargo build --locked --all-targets && cargo test --locked)
+(cd snapshot/state-export && cargo build --locked --all-targets && cargo test --locked)
 (cd app && flutter test)
 git ls-files '*.sh' | xargs -n1 bash -n
 

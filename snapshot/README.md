@@ -21,16 +21,24 @@ already in `out/`.
 
 | Input | Source | Check |
 |---|---|---|
-| Account balances at the snapshot block | a Zilliqa 2 checkpoint file (`CHECKPOINT_FILE` or `--checkpoint-file`; mainnet's are published as `https://storage.googleapis.com/zq2-mainnet-checkpoint/previous/<N>.ckpt`, ~550 MB) | its SHA-256, printed and recorded in `out/CHECKPOINT`, to publish with the list |
+| Account balances at the snapshot block | a Zilliqa 2 checkpoint file (`CHECKPOINT_FILE` or `--checkpoint-file`; mainnet's are published as `https://storage.googleapis.com/zq2-mainnet-checkpoint/previous/<N>.ckpt`, ~550 MB), or a node's state exported by `zil-state-export` (below) | its SHA-256, printed and recorded in `out/CHECKPOINT`, to publish with the list |
 | Zilliqa 1 staking payout of the `invalidate_zq1_staking_contract` hard fork | `staked_zils_001.bin` (`STAKED_ZILS_FILE` or `--staked-zils-file`) from the zq2 repository: `https://raw.githubusercontent.com/Zilliqa/zq2/98a74f8642da502fec1e2088c8edb55f0c7be37b/blocked_recipients/staked_zils_001.bin` | SHA-256 `f7431f69e9488602af1c9be35bfe404aacc9590354058dae90a3679589322d18`, as documented in zq2's `blocked_recipients/README.md`; the tool refuses another file |
 | Contract state at the snapshot block (deposit contract, delegation pools, liquid staking tokens, Zilliqa 2 escrow) | the checkpoint: contract calls are executed with revm over its state | as the checkpoint |
 | Blocks and event logs of the Zilliqa 2 escrow, the deposit contract and the delegation pools and liquid staking tokens | a zq2 mainnet node's SQLite database (`DB` or `--db`, opened read-only; ~27 GB), its canonical blocks and receipts, from block 4,770,088, mainnet's first | its canonical blocks must be contiguous from 4,770,088 (or earlier) through the snapshot block, and its snapshot block's hash must be the checkpoint's |
 
 A checkpoint `<N>.ckpt` holds the state of block N − 3,600, the snapshot block (`SNAPSHOT_BLOCK` or `--block`); the
 tool refuses a checkpoint whose block is not the snapshot block or whose hash differs from the database's block.
-That check binds the checkpoint's block (`epoch_parent.bincode`), not its state (`state.bincode`): the checkpoint's
-SHA-256, published with the list, is what identifies the state. The database's earlier blocks and logs are not
-authenticated either; a missing position would fail the escrow's, the deposit contract's or the pools' balance checks.
+That check binds the checkpoint's block (`epoch_parent.bincode`, or `block.json` of an export), not its state
+(`state.bincode`): the checkpoint's SHA-256, published with the list, is what identifies the state. The database's
+earlier blocks and logs are not authenticated either; a missing position would fail the escrow's, the deposit
+contract's or the pools' balance checks.
+
+**A node's own state.** `zil-state-export` (`state-export/`) writes the state of any canonical block of a stopped zq2
+node, that block's own rather than the state 3,600 blocks earlier, as a checkpoint file holding only the accounts:
+`state.bincode` in the checkpoint's format and `block.json` (number, hash, state root) in place of the blocks. It walks
+the block's state trie from its root in `state.rocksdb` (and the legacy `state_trie` table of `db.sqlite3`), checks
+that every node hashes to its key, and writes the accounts in key order, so the same block always gives the same file
+(steps: [Exporting a node's state](#exporting-a-nodes-state)).
 
 **Event logs.** The logs are only used to find the addresses that hold positions; every amount is read from contract
 state at the snapshot block. They are read from the database's receipts (escrow: from block 36,383,378, the escrow's
@@ -46,6 +54,51 @@ the page cache):
 target/release/zil-snapshot --out out --db db.sqlite3 --checkpoint-file 040176000.ckpt --block 40172400 \
   --staked-zils-file staked_zils_001.bin all
 ```
+
+## Exporting a node's state
+
+On the machine that holds the node's data directory (here `/data`; mainnet's shard is `/data/32769`), with Docker,
+`gcloud` allowed to write to the bucket, and access to github.com and crates.io for the build. Stop the node first: a
+copy of a live SQLite file can be torn, and a read-only RocksDB reader does not follow a running writer. After the
+`sunset_zq2` fork the state no longer changes, so stopping it loses nothing.
+
+1. Build the image. Its build context is `state-export/` alone (clone the repository, or copy that directory without
+   `target/`); RocksDB compiles from source, which takes about 5 to 10 minutes:
+
+   ```bash
+   docker build -t zil-state-export state-export
+   ```
+
+2. Export block N (`42940800` is mainnet's `sunset_zq2` height). `/data` is mounted read-only and the container has no
+   network: the tool writes nothing to the node's directory (it opens `db.sqlite3` as immutable without a
+   `db.sqlite3-wal`, read-only with one). It prints the block's hash and state root and refuses a block that is not
+   canonical. Mainnet's state of block 40,172,400 (6.4M accounts) took 9 minutes and 220 MB:
+
+   ```bash
+   N=42940800
+   mkdir -p ~/export
+   docker run --rm --network none -v /data:/data:ro -v ~/export:/out zil-state-export /data/32769 $N /out/$N.ckpt
+   ```
+
+   The file is owned by root; `--user "$(id -u):$(id -g)"` writes it as you, if that user can read `/data`.
+
+3. Upload the export with its SHA-256 (the one published with the list) and the database. Upload `db.sqlite3-wal`
+   whenever it exists: it can hold transactions not yet in `db.sqlite3`, and SQLite applies it when the database is
+   opened from a directory holding both, under these names:
+
+   ```bash
+   B=gs://<bucket>/<prefix>
+   (cd ~/export && sha256sum $N.ckpt | tee $N.ckpt.sha256)
+   gcloud storage cp ~/export/$N.ckpt ~/export/$N.ckpt.sha256 $B/
+   gcloud storage cp /data/32769/db.sqlite3 $B/
+   [ -f /data/32769/db.sqlite3-wal ] && gcloud storage cp /data/32769/db.sqlite3-wal $B/
+   ```
+
+4. Compile the list from the downloaded files, as above, with `DB=<dir>/db.sqlite3 CHECKPOINT_FILE=$N.ckpt
+   SNAPSHOT_BLOCK=$N`.
+
+Without Docker: `(cd state-export && cargo build --release)` (it needs libclang), then
+`state-export/target/release/zil-state-export <data_dir>/<shard_id> <N> <N>.ckpt`.
 
 ## Stages
 
