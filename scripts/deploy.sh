@@ -28,10 +28,12 @@
 # If the script stops (a failed transaction, an RPC error, a check that fails), run it again with the same settings.
 # Before its first transaction it records the deployer's nonce and the settings in OUT.incomplete, and a later run
 # continues from that record: a nonce makes an address once, so it creates only the contracts that do not exist yet,
-# never a second set, and then repeats the checks. A check that fails every time means the deployment is wrong: do not
-# use it. Removing OUT.incomplete abandons the deployment it records (its contracts stay on the chain, unused), and the
-# next run deploys a new set. An existing OUT is a complete deployment and is not overwritten. The deployer must send
-# no other transaction until the deployment is complete: its next four nonces are the four contracts.
+# never a second set, and then repeats the checks. It continues only with the contracts the deployment was begun with:
+# the record holds a hash of their build, and a run from other code is refused. A check that fails every time means
+# the deployment is wrong: do not use it; find and fix the cause, then remove OUT.incomplete and run the script again.
+# Removing OUT.incomplete abandons the deployment it records (its contracts stay on the chain, unused), and the next
+# run deploys a new set. An existing OUT is a complete deployment and is not overwritten. The deployer must send no
+# other transaction until the deployment is complete: its next four nonces are the four contracts.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -54,6 +56,13 @@ lower() { tr 'A-F' 'a-f'; }
   || fail "the optimizer is off: contracts/foundry.toml sets optimizer = true; unset any FOUNDRY_OPTIMIZER override"
 
 
+# what this checkout builds: a deployment that stopped is continued only with the same contracts
+BUILD=$(cd "$CONTRACTS" && forge build -q >&2 && jq -r .bytecode.object out/TimelockController.sol/TimelockController.json \
+  out/L1Escrow_v1.sol/L1Escrow.json out/ERC1967Proxy.sol/ERC1967Proxy.json out/ZilToken.sol/ZilToken.json | sha256sum | cut -d' ' -f1)
+COMMIT=$(git -C "$HERE" rev-parse HEAD 2>/dev/null) || COMMIT=unknown
+[ -z "$(git -C "$HERE/.." status --porcelain -- contracts 2>/dev/null)" ] || COMMIT="$COMMIT with uncommitted changes in contracts/"
+echo "contracts: commit $COMMIT, build ${BUILD:0:16}" >&2
+
 DEPLOYER=$(cast wallet address --private-key "$DEPLOYER_KEY")
 # the Safe becomes the timelock's only proposer, executor and canceller and the escrow's guardian: an address that is
 # not a Safe on this chain (mistyped, a Safe of another chain, a test key) must not get these roles
@@ -70,22 +79,24 @@ fi
 # The deployment is recorded before its first transaction, and a later run continues it (see the top of this file).
 CHAIN=$(cast chain-id --rpc-url "$RPC")
 settings() {   # <nonce> -> what identifies this deployment
-  jq -n --arg deployer "$DEPLOYER" --arg safe "$SAFE" --argjson chainId "$CHAIN" --argjson nonce "$1" \
+  jq -n --arg deployer "$DEPLOYER" --arg safe "$SAFE" --arg build "$BUILD" --argjson chainId "$CHAIN" --argjson nonce "$1" \
     --argjson minDelay "$MIN_DELAY" --argjson window "$CLAIM_WINDOW" --argjson freeze "$FREEZE_WINDOW" \
     '{chainId: $chainId, deployer: ($deployer | ascii_downcase), nonce: $nonce, safe: ($safe | ascii_downcase),
-      minDelay: $minDelay, claimWindow: $window, freezeWindow: $freeze}'
+      minDelay: $minDelay, claimWindow: $window, freezeWindow: $freeze, build: $build}'
 }
 if [ -e "$RECORD" ]; then
-  NONCE=$(jq -r .nonce "$RECORD")
-  case "$NONCE" in '' | *[!0-9]*) fail "$RECORD is not a deployment's record: remove it" ;; esac
-  [ "$(settings "$NONCE" | jq -cS .)" = "$(jq -cS . "$RECORD")" ] \
+  NONCE=$(jq -r .nonce "$RECORD" 2>/dev/null) || NONCE=
+  case "$NONCE" in '' | *[!0-9]*) fail "$RECORD is damaged: it is not the JSON this script wrote. It records a deployment that may be half done, so restore it rather than remove it. If it cannot be restored, look at the deployer's transactions before removing it: a deployment whose token exists must not be repeated" ;; esac
+  [ "$(jq -r .build "$RECORD")" = "$BUILD" ] \
+    || fail "this checkout does not build the contracts that the deployment in $RECORD was begun with (commit $(jq -r .commit "$RECORD")). Run the script from that code, or remove $RECORD to abandon that deployment"
+  [ "$(settings "$NONCE" | jq -cS .)" = "$(jq -cS 'del(.commit)' "$RECORD")" ] \
     || fail "$RECORD records a deployment that was begun with other settings: $(jq -c . "$RECORD"). Run the script with those, or remove the file to abandon that deployment"
   echo "continuing the deployment begun at the deployer's nonce $NONCE ($RECORD)" >&2
 else
   # the nonce is read once, before the first transaction: a load-balanced RPC can answer a later read from a node that
   # has not seen the last transaction yet, which would shift every address
   NONCE=$(cast nonce --block pending --rpc-url "$RPC" "$DEPLOYER")
-  settings "$NONCE" > "$RECORD.tmp"
+  settings "$NONCE" | jq --arg commit "$COMMIT" '. + {commit: $commit}' > "$RECORD.tmp"
   mv "$RECORD.tmp" "$RECORD"
 fi
 stop() { echo "STOPPED: $*" >&2; exit 1; }
