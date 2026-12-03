@@ -164,6 +164,7 @@ expect_refusal "not a recipient" schedule sweep "$TOKEN" 1
 expect_refusal "more than 30 days" schedule update-delay 99999999999
 expect_refusal "freeze window" schedule update-delay 10800
 SALT=0x1 expect_refusal "SALT is 32 bytes" schedule unpause
+expect_refusal "wrong checksum" schedule set-entitlement "$(cast to-check-sum-address "$DIRECT" | sed 's/\([a-f]\)/\U\1/')" 0 1
 SALT=0x$(printf '%064x' 9) expect_refusal "root is set already" schedule set-root "$WORK/merkle/root.json"
 # the Safe's transaction names its chain and Safe, and what to enter in the Safe app
 OUT=$(LIST=$WORK/merkle "$HERE/governance.sh" schedule unpause 2>/dev/null)
@@ -334,6 +335,9 @@ cast send -q --rpc-url "$RPC" --private-key $SMALL_KEY "$ESCROW" 'claim(uint256,
   || fail "the corrected key's claim reverted"
 [ "$(balance "$SMALL")" = $A_SMALL_LOWERED ] || fail "the frozen key was paid $(balance "$SMALL"), not the corrected amount"
 echo "the frozen key cannot claim its leaf; after the delay its correction executes, ends the freeze, and it is paid the lowered amount"
+# a lowering frozen in the same transaction must execute before its freeze ends: a DELAY of the freeze window or more
+# is refused
+DELAY=10800 expect_refusal "the freeze would end before the correction" schedule set-entitlement "$RELAYED2" $A_RELAYED2 1
 # VECTOR, by its zil1 address: frozen by itself, its freeze runs out without a correction, so a lowering is refused
 gov freeze "$VECTOR_ZIL1"
 warp 10801

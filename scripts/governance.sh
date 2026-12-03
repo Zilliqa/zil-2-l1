@@ -71,7 +71,8 @@
 #
 # A lowering (<amount> below <expected>) is protected by a freeze, so that a claim cannot outrun it during the delay:
 #   - the key is not frozen: schedule outputs one Safe transaction of two calls, the guardian's freeze and then the
-#     timelock's schedule (with SEND_KEY or UNLOCKED it sends both, in that order);
+#     timelock's schedule (with SEND_KEY or UNLOCKED it sends both, in that order); its DELAY must be shorter than the
+#     escrow's freeze window, or the freeze would end before the correction can execute;
 #   - the key is frozen until after the correction can execute: schedule outputs the schedule alone;
 #   - the key's freeze is used up (it ran out, or ends before the correction can execute): schedule refuses, since the
 #     escrow allows another freeze only after a correction of the key. Schedule and execute a correction that keeps
@@ -163,6 +164,7 @@ need_zil_snapshot() {
 account_key() {   # <account> -> its key; prints the address and the key to stderr, to check before signing
   local out
   if [[ $1 =~ ^0x[0-9a-fA-F]{64}$ ]]; then echo "$1"; return; fi
+  [[ ! $1 =~ ^0x[0-9a-fA-F]{40}$ ]] || is_address "$1" "<account>"
   need_zil_snapshot
   out=$("$ZIL_SNAPSHOT" key "$1" 2>/dev/null) \
     || die "<account> is a key (0x + 64 hex digits), an address (0x…) or a legacy address (zil1…), not $1"
@@ -206,6 +208,10 @@ check_freeze() {   # <key> <expected> <amount> <delay>: a lowering is frozen dur
   until=$(escrow_call 'frozenUntil(bytes32)(uint64)' "$key")
   now=$(cast block --rpc-url "$RPC" -f timestamp latest)
   if [ "$until" = 0 ]; then
+    local window
+    window=$(escrow_call 'FREEZE_WINDOW()(uint64)')
+    [ "$4" -lt "$window" ] \
+      || die "a lowering's freeze lasts $window s, but its DELAY is $4 s: the freeze would end before the correction can execute, and the key could claim first. Schedule it with a DELAY below $window s"
     FREEZE_FIRST=1
     echo "a lowering: the key is frozen in the same Safe transaction, before the correction is scheduled" >&2
   elif [ "$until" -le $((now + $4)) ]; then
@@ -276,6 +282,8 @@ case $ACTION in
     list_leaf "$KEY"
     [ "$PHASE" != schedule ] || check_correction "$KEY" "$2"
     echo "set-entitlement: $KEY from $(zil "$2") to $(zil "$3")" >&2
+    [ "$LEAF" != 0 ] || [ "$(cast call --rpc-url "$RPC" "$ESCROW" 'overrideOf(bytes32)(uint256,bool)' "$KEY" | sed -n 2p)" = true ] \
+      || echo "note: $KEY is not in the list and has no correction yet: this gives it a new entitlement" >&2
     TARGET=$ESCROW
     DATA=$(cast calldata 'setEntitlement(bytes32,uint256,uint256,uint256,bytes32[])' "$KEY" "$2" "$3" "$LEAF" "$PROOF") ;;
   sweep)
