@@ -53,9 +53,6 @@ class _Wallet implements WalletConnector {
   @override
   Future<void> switchChain(int id) async => chainId = '0x${id.toRadixString(16)}';
   @override
-  Future<void> switchOrAddChain({required int chainId, required String chainName, required String rpcUrl}) =>
-      switchChain(chainId);
-  @override
   Future<String> sendTransaction({required String account, required String to, required String data}) async {
     sentTo = to;
     sentData = data;

@@ -201,11 +201,7 @@ class ClaimFlowService extends ChangeNotifier {
       final expectedChain = '0x${escrowChainId.toRadixString(16)}';
       var chainId = await _walletConnector.getChainId();
       if (chainId.toLowerCase() != expectedChain.toLowerCase()) {
-        await _walletConnector.switchOrAddChain(
-          chainId: escrowChainId,
-          chainName: EscrowConfig.chainName,
-          rpcUrl: EscrowConfig.rpcUrl,
-        );
+        await _walletConnector.switchChain(escrowChainId);
         chainId = await _walletConnector.getChainId();
       }
       if (_isDisposed || attempt != _connectionAttempt) return;
@@ -396,11 +392,7 @@ class ClaimFlowService extends ChangeNotifier {
       final expectedChain = '0x${chainId.toRadixString(16)}';
       final selectedChain = await _walletConnector.getChainId();
       if (selectedChain.toLowerCase() != expectedChain.toLowerCase()) {
-        await _walletConnector.switchOrAddChain(
-          chainId: chainId,
-          chainName: EscrowConfig.chainName,
-          rpcUrl: EscrowConfig.rpcUrl,
-        );
+        await _walletConnector.switchChain(chainId);
       }
       final verifiedChain = await _walletConnector.getChainId();
       if (verifiedChain.toLowerCase() != expectedChain.toLowerCase()) {

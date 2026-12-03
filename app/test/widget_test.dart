@@ -215,9 +215,6 @@ void main() {
     await tester.tap(find.text('Connect MetaMask'));
     await tester.pumpAndSettle();
     expect(find.text('EVM account linked'), findsOneWidget);
-    expect(walletConnector.addedChainId, EscrowConfig.chainId);
-    expect(walletConnector.addedChainName, EscrowConfig.chainName);
-    expect(walletConnector.addedChainRpcUrl, EscrowConfig.rpcUrl);
     expect(walletConnector.switchedChainId, EscrowConfig.chainId);
     expect(balanceReader.queriedAddresses, isEmpty);
     walletConnector.emitAccountsChanged([
@@ -544,9 +541,6 @@ class _FakeWalletConnector implements WalletConnector {
   void Function(List<String>)? _onAccountsChanged;
   int revokePermissionCount = 0;
   int? switchedChainId;
-  int? addedChainId;
-  String? addedChainName;
-  String? addedChainRpcUrl;
   String? submittedTo;
   String? submittedData;
   Map<String, Object?>? signedTypedData;
@@ -592,18 +586,6 @@ class _FakeWalletConnector implements WalletConnector {
     if (switchChainError case final error?) throw error;
     switchedChainId = chainId;
     this.chainId = '0x${chainId.toRadixString(16)}';
-  }
-
-  @override
-  Future<void> switchOrAddChain({
-    required int chainId,
-    required String chainName,
-    required String rpcUrl,
-  }) async {
-    addedChainId = chainId;
-    addedChainName = chainName;
-    addedChainRpcUrl = rpcUrl;
-    await switchChain(chainId);
   }
 
   @override

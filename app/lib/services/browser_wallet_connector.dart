@@ -241,53 +241,6 @@ class BrowserWalletConnector implements WalletConnector {
   }
 
   @override
-  Future<void> switchOrAddChain({
-    required int chainId,
-    required String chainName,
-    required String rpcUrl,
-  }) async {
-    try {
-      await switchChain(chainId);
-      return;
-    } catch (error) {
-      final msg = error.toString();
-      if (!msg.contains('4902') && // metamask
-          !msg.contains("wallet_addEthereumChain") && // trust
-          !msg.contains("object Object") // bearby, binance
-          ) {
-        rethrow;
-      }
-    }
-
-    final provider = _activeProvider;
-    if (provider == null) {
-      throw StateError('No wallet is connected.');
-    }
-
-    await provider
-        .request(
-          {
-                'method': 'wallet_addEthereumChain',
-                'params': [
-                  {
-                    'chainId': '0x${chainId.toRadixString(16)}',
-                    'chainName': chainName,
-                    'rpcUrls': [rpcUrl],
-                    'nativeCurrency': {
-                      'name': 'Ether',
-                      'symbol': 'ETH',
-                      'decimals': 18,
-                    },
-                  },
-                ],
-              }.jsify()
-              as JSObject,
-        )
-        .toDart;
-    await switchChain(chainId);
-  }
-
-  @override
   Future<String> sendTransaction({
     required String account,
     required String to,
