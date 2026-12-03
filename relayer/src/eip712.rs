@@ -206,6 +206,9 @@ mod tests {
         let validated = validate_send_transaction(transaction.clone(), &rules).unwrap();
         assert_eq!(validated.sender, account);
         assert_eq!(validated.claimant, keccak256(account));
+        // a signed claim's allowance is the account's; it has no proof
+        assert_eq!(validated.allowance, keccak256(account));
+        assert_eq!(validated.proof_inputs, None);
         assert_eq!(validated.calldata, data);
         assert_eq!(validated.accepted_hash, keccak256(&data));
 

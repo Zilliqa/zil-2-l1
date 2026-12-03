@@ -11,6 +11,7 @@ use alloy::{
     rpc::types::TransactionRequest,
     signers::{Signer, local::PrivateKeySigner},
     sol,
+    sol_types::SolValue,
     transports::http::reqwest::Url,
 };
 use anyhow::{Context, bail, ensure};
@@ -40,9 +41,10 @@ use crate::{
 /// limit. Once the queue is full, requests are refused (-32000) until it drains, before they use the account's 24 h
 /// allowance.
 const QUEUE_CAPACITY: usize = 86_400;
-/// One request per claimant per window, whatever becomes of it: the allowance is never given back, and a claim that
-/// fails is resubmitted the next day. With the Merkle check, it bounds the RPC calls the requests can cause to one
-/// claim's worth per listed key per day.
+/// One request per window, whatever becomes of it: the allowance is never given back, and a claim that fails is
+/// resubmitted the next day. It is counted by account, and for a ZK claim by the proof's public inputs
+/// (`ValidatedClaim::allowance`). With the Merkle check, it bounds the RPC calls the requests can cause to one claim's
+/// worth per listed key, or per proof of one, per day.
 const RATE_LIMIT_WINDOW: Duration = Duration::from_hours(24);
 /// The on-chain check of a request is tried this often, a short pause apart, before an RPC error refuses the request.
 const CHECK_ATTEMPTS: u32 = 3;
@@ -123,6 +125,7 @@ sol! {
         function DOMAIN() external view returns (uint256);
         function CLAIM_WINDOW() external view returns (uint64);
         function claimable(bytes32 accountKey, uint256 leafAmount, bytes32[] proof) external view returns (uint256);
+        function proofPaid(uint256[4] pubSignals) external view returns (bool);
     }
 }
 
@@ -133,6 +136,12 @@ struct ValidatedClaim {
     accepted_hash: B256,
     /// The leaf the claim carries.
     leaf: Leaf,
+    /// What the request's allowance is counted by: the account's key, and for a ZK claim the hash of the proof's
+    /// public inputs. A paid proof is public: counted by account, anyone could send it again and use up the
+    /// allowance of the holder's new proof.
+    allowance: B256,
+    /// A ZK claim's public inputs, by which the escrow records a paid proof.
+    proof_inputs: Option<[U256; 4]>,
 }
 
 #[derive(Clone)]
@@ -144,9 +153,9 @@ struct Relayer {
 }
 
 impl Relayer {
-    /// What the claimant can claim now, read on-chain (corrections count); an RPC error is retried
-    /// (`CHECK_ATTEMPTS`).
-    async fn claimable_now(&self, claim: &ValidatedClaim) -> anyhow::Result<U256> {
+    /// What the claimant can claim now, read on-chain (corrections count), and whether a ZK claim's proof has been
+    /// paid before; an RPC error is retried (`CHECK_ATTEMPTS`).
+    async fn claimable_now(&self, claim: &ValidatedClaim) -> anyhow::Result<(U256, bool)> {
         let mut attempt = 1;
         loop {
             match self.read_claimable(claim).await {
@@ -160,28 +169,28 @@ impl Relayer {
         }
     }
 
-    async fn read_claimable(&self, claim: &ValidatedClaim) -> anyhow::Result<U256> {
-        IL1Escrow::new(self.rules.escrow, &self.upstream)
+    async fn read_claimable(&self, claim: &ValidatedClaim) -> anyhow::Result<(U256, bool)> {
+        let escrow = IL1Escrow::new(self.rules.escrow, &self.upstream);
+        let amount = escrow
             .claimable(claim.claimant, claim.leaf.amount, claim.leaf.proof.clone())
             .call()
             .await
-            .context("failed to query what the claimant can claim")
+            .context("failed to query what the claimant can claim")?;
+        // a paid proof only matters once a correction gives its account something to claim again
+        let proof_paid = match claim.proof_inputs {
+            Some(inputs) if !amount.is_zero() => escrow
+                .proofPaid(inputs)
+                .call()
+                .await
+                .context("failed to query whether the proof has been paid")?,
+            _ => false,
+        };
+        Ok((amount, proof_paid))
     }
 
-    /// Refuses an entitlement the relayer does not sponsor.
-    fn check_entitlement(&self, amount: U256) -> anyhow::Result<()> {
-        ensure!(!amount.is_zero(), "nothing to claim");
-        ensure!(
-            amount >= self.rules.min_entitlement,
-            "entitlement {amount} wei is below the relayer's minimum {}; claim it directly",
-            self.rules.min_entitlement
-        );
-        Ok(())
-    }
-
-    /// Consumes the claimant's rate-limit allowance (1 request per 24h window).
-    fn acquire_rate_limit(&self, claimant: &B256) -> anyhow::Result<()> {
-        if let Decision::Denied { retry_after } = self.limiter.try_acquire(claimant)? {
+    /// Consumes the request's rate-limit allowance (1 request per 24h window).
+    fn acquire_rate_limit(&self, allowance: &B256) -> anyhow::Result<()> {
+        if let Decision::Denied { retry_after } = self.limiter.try_acquire(allowance)? {
             bail!("Retry after {} seconds", retry_after.as_secs());
         }
         Ok(())
@@ -203,6 +212,20 @@ impl Relayer {
         info!(%sender, %accepted_hash, "accepted claim into relayer queue");
         accepted_hash.to_string()
     }
+}
+
+/// Refuses an entitlement the relayer does not sponsor, and a proof the escrow has paid before: it would revert.
+fn check_entitlement(amount: U256, proof_paid: bool, min_entitlement: U256) -> anyhow::Result<()> {
+    ensure!(!amount.is_zero(), "nothing to claim");
+    ensure!(
+        !proof_paid,
+        "this proof has been paid before: a correction is claimed with a new proof from the ZKP app, for another destination"
+    );
+    ensure!(
+        amount >= min_entitlement,
+        "entitlement {amount} wei is below the relayer's minimum {min_entitlement}; claim it directly"
+    );
+    Ok(())
 }
 
 /// Validates an incoming `zil_sendTransaction` request against calldata format,
@@ -248,6 +271,9 @@ fn validate_send_transaction(
 
     format.validate_calldata(&calldata, rules)?;
 
+    let proof_inputs = format.public_inputs(&calldata)?;
+    // the escrow's key of a paid proof: keccak256(abi.encode(pubSignals))
+    let allowance = proof_inputs.map_or(claimant, |inputs| keccak256(inputs.abi_encode()));
     let accepted_hash = keccak256(&calldata);
     Ok(ValidatedClaim {
         sender,
@@ -255,6 +281,8 @@ fn validate_send_transaction(
         calldata,
         accepted_hash,
         leaf,
+        allowance,
+        proof_inputs,
     })
 }
 
@@ -271,16 +299,15 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
         .map_err(|e| rpc_error(RPC_QUEUE_CLOSED, e))?;
 
     relayer
-        .acquire_rate_limit(&claim.claimant)
+        .acquire_rate_limit(&claim.allowance)
         .map_err(|e| rpc_error(RPC_RATE_LIMITED, e))?;
 
-    // from here the account's allowance is used, whatever becomes of the claim
-    let amount = relayer
+    // from here the allowance is used, whatever becomes of the claim
+    let (amount, proof_paid) = relayer
         .claimable_now(&claim)
         .await
         .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
-    relayer
-        .check_entitlement(amount)
+    check_entitlement(amount, proof_paid, relayer.rules.min_entitlement)
         .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
 
     Ok(Relayer::enqueue_claim(permit, claim))
@@ -475,7 +502,22 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use alloy::primitives::U256;
+
+    use super::check_entitlement;
     use crate::claim_format::ClaimFormat;
+
+    #[test]
+    fn sponsors_an_entitlement_at_the_minimum_whose_proof_has_not_been_paid() {
+        let minimum = U256::from(1_000u64);
+        let refusal = |amount: u64, proof_paid| check_entitlement(U256::from(amount), proof_paid, minimum).unwrap_err().to_string();
+        assert!(check_entitlement(minimum, false, minimum).is_ok());
+        assert_eq!(refusal(0, false), "nothing to claim");
+        assert!(refusal(999, false).contains("below the relayer's minimum"));
+        // a correction of a legacy account that has claimed: its paid proof is refused, whatever the amount
+        assert!(refusal(1_000, true).contains("this proof has been paid"));
+        assert!(refusal(999, true).contains("this proof has been paid"));
+    }
 
     #[test]
     fn claim_format_rejects_short_or_unknown_selector() {

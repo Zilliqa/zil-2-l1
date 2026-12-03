@@ -10,8 +10,8 @@ For each incoming `zil_sendTransaction` request:
 2. **Eligibility, locally** — the claim's leaf must prove `keccak256(from)` against the escrow's root (read once at startup; the relayer refuses to start before the root is set) with an amount of at least `--min-entitlement`; the amount checked is the leaf's, not a correction's. A key that is not in the list fails here, before any RPC call; so does a key added by a correction only, which is claimed directly.
 3. **Cryptographic validation** — the signature or zero-knowledge proof must be valid and bound to the escrow: the EIP-712 domain (name `L1Escrow`, `chain_id`, escrow address) and a deadline within the escrow's `CLAIM_WINDOW`, or the ZK proof's `domain` equal to the escrow's `DOMAIN`. The relayer reads both from the escrow at startup.
 4. **Queue place** — a place in the queue is reserved without waiting; a full queue refuses the request (error -32000) before step 5, so the account's allowance is not used.
-5. **Rate limit** (`acquire_rate_limit`) — one request per account per 24 hours (error -32002), held in memory. From here the request has used the account's allowance, and it stays used whatever becomes of the claim: refused in step 6, paid, or dropped by the worker (a revert in simulation, an RPC error, a transaction that failed, reverted or was not mined in time). A claim that fails is resubmitted the next day. With step 2, requests can cause at most one claim's worth of RPC calls per listed account per day.
-6. **Entitlement check** (`check_entitlement`) — what the account can claim now, read on-chain (`claimable(key, leafAmount, proof)`, which counts corrections), must be at least `--min-entitlement`; smaller entitlements are claimed directly. An RPC error is retried twice, half a second apart, before the request is refused.
+5. **Rate limit** (`acquire_rate_limit`) — one request per account per 24 hours (error -32002), held in memory. A ZK claim's allowance is counted by its proof's public inputs instead: a paid proof is public, and anyone sending it again would otherwise use up the allowance of the holder's new proof. From here the request has used the allowance, and it stays used whatever becomes of the claim: refused in step 6, paid, or dropped by the worker (a revert in simulation, an RPC error, a transaction that failed, reverted or was not mined in time). A claim that fails is resubmitted the next day. With step 2, requests can cause at most one claim's worth of RPC calls per listed account, or per proof of one, per day.
+6. **Entitlement check** (`check_entitlement`) — what the account can claim now, read on-chain (`claimable(key, leafAmount, proof)`, which counts corrections), must be at least `--min-entitlement`; smaller entitlements are claimed directly. A ZK claim whose proof the escrow has paid before (`proofPaid(pubSignals)`) is refused, because it would revert: a correction of a legacy account that has claimed is claimed with a new proof, for another destination. An RPC error is retried twice, half a second apart, before the request is refused.
 7. **Enqueue** (`enqueue_claim`) — the claim goes into its reserved place in the bounded channel (capacity: 86,400; claims wait in it while the escrow is paused or gas is above the ceiling); the RPC returns `keccak256(data)` as the acceptance hash.
 
 The worker (`worker::spawn_worker`):
@@ -31,8 +31,8 @@ Error codes:
 | Code | Meaning |
 |------|---------|
 | `-32602` | Invalid params (bad shape, mismatched from/to, bad calldata, invalid deadline, a leaf that does not prove the key, or a leaf amount below the minimum) |
-| `-32002` | Rate limited: one request per account per 24 hours |
-| `-32603` | Internal error (e.g., nothing to claim, an on-chain entitlement below the minimum, or an upstream RPC error) |
+| `-32002` | Rate limited: one request per account, or per proof for a ZK claim, per 24 hours |
+| `-32603` | Internal error (e.g., nothing to claim, a proof that has been paid before, an on-chain entitlement below the minimum, or an upstream RPC error) |
 | `-32000` | Queue full or closed |
 
 ## Configuration

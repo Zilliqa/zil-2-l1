@@ -81,6 +81,14 @@ impl ClaimFormat {
         }
     }
 
+    /// A ZK claim's public inputs; a signed claim has none.
+    pub fn public_inputs(self, data: &[u8]) -> anyhow::Result<Option<[U256; 4]>> {
+        match self {
+            Self::Eip712 => Ok(None),
+            Self::Groth16 => groth16::public_inputs(data).map(Some),
+        }
+    }
+
     pub fn validate_calldata(self, data: &[u8], rules: &Rules) -> anyhow::Result<()> {
         match self {
             Self::Eip712 => eip712::validate_calldata(data, rules),

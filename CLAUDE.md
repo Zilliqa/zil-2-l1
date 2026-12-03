@@ -31,7 +31,7 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
 |---|---|---|
 | `contracts/` | `L1Escrow_v1.sol`, `ZilToken.sol`, the Groth16 verifier; tests and the shared Merkle fixture (`test/fixtures/merkle.json`); OpenZeppelin v5.7 as submodules in `lib/` | Foundry (GPL-3.0) |
 | `scripts/` | `deploy.sh`, `verify.sh` (Etherscan and Sourcify, after a bytecode check), `governance.sh` (schedule, execute or cancel the Safe's timelock calls; pause; freeze; accept the admin role), `rehearse.sh` (end to end on anvil or a mainnet fork) | Bash, cast |
-| `relayer/` | the relayer: JSON-RPC `zil_sendTransaction` (any path; the app uses `/rpc`) and `GET /health`; local checks (Merkle proof, minimum, signature or proof), one request a day per account whatever becomes of the claim, batches through Multicall3 (`allowFailure`) while the base fee is under the gas ceiling and the escrow is not paused; does not serve the app | Rust (jsonrpsee, alloy) |
+| `relayer/` | the relayer: JSON-RPC `zil_sendTransaction` (any path; the app uses `/rpc`) and `GET /health`; local checks (Merkle proof, minimum, signature or proof), one request a day per account (per proof for a ZK claim) whatever becomes of the claim, a proof the escrow has paid before is refused, batches through Multicall3 (`allowFailure`) while the base fee is under the gas ceiling and the escrow is not paused; does not serve the app | Rust (jsonrpsee, alloy) |
 | `app/` | the claim app: a landing page with a read-only address check (`0x…` or `zil1…`) and a five-step flow: wallet linking (EIP-6963), account type, the direct claim's calldata or the ZKP app's, review, submission with the wallet or the relayer (`RELAYER_URL`, by default `/rpc` on the app's origin; an EVM account then signs the EIP-712 claim). Merkle proofs from the shards bundled as assets; a static site, built with `--dart-define=ESCROW_ADDRESS=…` | Flutter (web) |
 | `snapshot/` | `zil-snapshot`: compiles the list from a Zilliqa 2 checkpoint and a zq2 node's database, `merkle` writes the published files; holders' tools: `fetch`, `verify`, `proof` (also a legacy account's ZK claim) | Rust |
 | `Dockerfile` | the relayer and a build of the app in one image; the relayer no longer serves the app (nothing reads `FLUTTER_HTDOCS`), so the app is hosted separately. `relayer/Dockerfile` builds the relayer alone | Docker |
@@ -73,6 +73,10 @@ DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600> STAK
 - The escrow's ZK domain is the chain ID (`DOMAIN()` returns `block.chainid`), so a ZKP-app proof is only valid on the
   chain it was made for. The fixture proof carries domain 1: the contract tests run on chain ID 1 and `rehearse.sh`
   starts anvil with `--chain-id 1`.
+- A ZKP-app proof is paid once: the escrow records the public inputs of every proof it pays (`proofPaid`), so a legacy
+  account that has claimed needs a new proof, for another destination, to claim a correction. The relayer and the
+  claim app read `proofPaid` and do not send a paid proof. The contract tests and `rehearse.sh` use two fixture proofs
+  of the same account (`_zkFixture`, `_zkFixture2`).
 - The relayer reads the escrow's root, `DOMAIN` and `CLAIM_WINDOW` only at startup: restart it after an executed
   upgrade. Its queue and 24 h allowances are in memory.
 - The app bundles the list's Merkle files as assets (`app/merkle/shards/<prefix>.csv`, `app/merkle/top.txt`, and the

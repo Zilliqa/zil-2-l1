@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:claim_app/models/claim_calldata.dart';
+import 'package:claim_app/models/legacy_claim_calldata.dart';
 import 'package:claim_app/models/merkle_proof.dart';
 import 'package:claim_app/services/entitlement_service.dart';
 
@@ -17,6 +18,8 @@ const _direct = '0x2f52ebb700000000000000000000000000000000000000000000000000000
 // the ZKP app's proof of the contract tests (contracts/test/L1Escrow.t.sol), and the same proof with a leaf appended
 const _zkpAppCalldata = '0xcf1c94611e8b379dcd92526ee5767559eb18f482301b6a452181580444666c4f203cae582751a05cd8a7b18e32de7f7966e87e22bd05f8d10ad3a57205a3516a6141aaea183bec4c43763668c7b0534ab3e41a2b05f0bc2edf34bcdb267b76f41ee254050c03797d6dbb4b2a62c985010e0509d7b13032d956092cc5ec068e2a682ad4f112028efa8be2e1537a79ea1de92e1abdb0e44a0c61804b4a296f2e4852eba046086bea21af1019b8952ba49f3d7fdef859266a91fab11d750b72c6e8e79252671d22394c2d7511eb60ff7f58f73665278d971f093fa847ee09a5a4af5a01e4ab131e567bc398131d10f912f1fd12561ea8ed8dd14854ebbba58b05119e8800d20000000000000000000000004d69cbf7cda2e4e47513afe79a19f4dd3949fa1300000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b0700000000000000000000000000000000000000000000000000000000000080010000000000000000000000000000000000000000000000000000000000000001';
 const _zk = '0xdbe45fa31e8b379dcd92526ee5767559eb18f482301b6a452181580444666c4f203cae582751a05cd8a7b18e32de7f7966e87e22bd05f8d10ad3a57205a3516a6141aaea183bec4c43763668c7b0534ab3e41a2b05f0bc2edf34bcdb267b76f41ee254050c03797d6dbb4b2a62c985010e0509d7b13032d956092cc5ec068e2a682ad4f112028efa8be2e1537a79ea1de92e1abdb0e44a0c61804b4a296f2e4852eba046086bea21af1019b8952ba49f3d7fdef859266a91fab11d750b72c6e8e79252671d22394c2d7511eb60ff7f58f73665278d971f093fa847ee09a5a4af5a01e4ab131e567bc398131d10f912f1fd12561ea8ed8dd14854ebbba58b05119e8800d20000000000000000000000004d69cbf7cda2e4e47513afe79a19f4dd3949fa1300000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b070000000000000000000000000000000000000000000000000000000000008001000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000003e800000000000000000000000000000000000000000000000000000000000001c0000000000000000000000000000000000000000000000000000000000000000201010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202';
+// the escrow's proofPaid(uint256[4]) for that proof's public inputs
+const _proofPaidCall = '0xfde53bfb0000000000000000000000004d69cbf7cda2e4e47513afe79a19f4dd3949fa1300000000000000000000000038467f10a56226e8147bd5c8977cefc61a027b0700000000000000000000000000000000000000000000000000000000000080010000000000000000000000000000000000000000000000000000000000000001';
 
 LeafProof _leaf() => LeafProof(
   amount: BigInt.from(1000),
@@ -153,14 +156,18 @@ void main() {
       'merkle/components/$shard.csv': '$keyHex,${amount - staked},$staked,0,0,0,0,0\n',
     });
 
-    http.Client client({required String root, String overrideWord = '', bool paused = false}) =>
+    // every eth_call's data, in the order the service made them
+    final calls = <String>[];
+    http.Client client({required String root, String overrideWord = '', bool paused = false, bool proofPaid = false}) =>
         MockClient((request) async {
       final body = jsonDecode(request.body) as Map<String, dynamic>;
       final data = ((body['params'] as List)[0] as Map)['data'] as String;
+      calls.add(data);
       final result = switch (data) {
         '0xebf0c717' => root,
         _ when data == overrideCall && overrideWord.isNotEmpty => '0x$overrideWord',
         '0x5c975abb' when paused => '0x${'1'.padLeft(64, '0')}',
+        _proofPaidCall when proofPaid => '0x${'1'.padLeft(64, '0')}',
         _ => '0x${'0' * 128}',
       };
       return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': body['id'], 'result': result}), 200);
@@ -201,6 +208,31 @@ void main() {
       final result = await service(client(root: fixture['root'] as String, paused: true)).fetch(account: account);
       expect(result.paused, isTrue);
       expect(result.claimable, BigInt.parse(entry['amount'] as String));
+    });
+
+    test('with a legacy claim\'s proof, reads whether the escrow has paid it, by its public inputs', () async {
+      final proof = LegacyClaimCalldata.tryParse(_zkpAppCalldata)!;
+      final paid = await service(client(root: fixture['root'] as String, proofPaid: true))
+          .fetch(account: account, proof: proof);
+      expect(paid.proofPaid, isTrue);
+      expect(paid.claimable, amount);
+
+      final unpaid = await service(client(root: fixture['root'] as String)).fetch(account: account, proof: proof);
+      expect(unpaid.proofPaid, isFalse);
+
+      // a proof of the same account for another destination has other public inputs
+      final other = LegacyClaimCalldata.tryParse(
+        _zkpAppCalldata.replaceFirst('38467f10a56226e8147bd5c8977cefc61a027b07', '73866fdd138728d9999183704b0eb0306d9111c6'),
+      )!;
+      final otherResult = await service(client(root: fixture['root'] as String, proofPaid: true))
+          .fetch(account: account, proof: other);
+      expect(otherResult.proofPaid, isFalse);
+
+      // without a proof the escrow is not asked
+      calls.clear();
+      final none = await service(client(root: fixture['root'] as String, proofPaid: true)).fetch(account: account);
+      expect(none.proofPaid, isFalse);
+      expect(calls.where((call) => call.startsWith('0xfde53bfb')), isEmpty);
     });
 
     test('an override replaces the leaf\'s amount; the claim still carries the leaf for the relayer', () async {

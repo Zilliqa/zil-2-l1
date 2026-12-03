@@ -29,7 +29,9 @@ holds the public RPC endpoints, which are free and rate-limited; replace them wh
   `claim(leafAmount, proof)`, which pays the account that sends it; nothing is signed. A legacy claim takes the ZKP
   app's calldata (`claim(uint256[2],uint256[2][2],uint256[2],uint256[4])`) and checks its selector, its domain (the
   app's chain ID, as the escrow requires) and that its destination is the linked wallet.
-- **Confirmation:** the source and destination accounts, the entitlement and the claim calldata.
+- **Confirmation:** the source and destination accounts, the entitlement and the claim calldata. For a legacy claim
+  the app also reads whether the escrow has paid the proof (`proofPaid`), which it does only once: a paid proof is
+  not submitted, and the app says that a correction is claimed with a new proof, for another destination.
 - **Submission:** the calldata and the escrow's address to copy; **Submit on Ethereum** sends the claim from the
   linked wallet, which pays the gas (enabled when the account holds ETH and claims are not paused); **Gasless
   Submission** sends it to the relayer, which submits it and pays the gas, for entitlements of at least 1,000 ZIL.

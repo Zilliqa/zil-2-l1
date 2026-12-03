@@ -8,6 +8,8 @@ import 'package:http/testing.dart';
 import 'package:claim_app/config.dart';
 import 'package:claim_app/models/claim_account_type.dart';
 import 'package:claim_app/models/claim_calldata.dart';
+import 'package:claim_app/models/claim_step.dart';
+import 'package:claim_app/models/legacy_claim_calldata.dart';
 import 'package:claim_app/models/merkle_proof.dart';
 import 'package:claim_app/models/network_balance.dart';
 import 'package:claim_app/models/wallet_option.dart';
@@ -86,11 +88,24 @@ class _Balances implements AccountBalanceReader {
 
 class _Entitlements implements EntitlementReader {
   final accounts = <String>[];
+
+  /// The proof each entitlement was read with: a legacy claim's, null for an EVM account's claim.
+  final proofs = <LegacyClaimCalldata?>[];
   bool paused = false;
+
+  /// The escrow has paid every proof it is asked about.
+  bool proofsPaid = false;
   @override
-  Future<Entitlement> fetch({required String account}) async {
+  Future<Entitlement> fetch({required String account, LegacyClaimCalldata? proof}) async {
     accounts.add(account.toLowerCase());
-    return Entitlement(claimable: _leaf.amount, leaf: _leaf, overridden: false, paused: paused);
+    proofs.add(proof);
+    return Entitlement(
+      claimable: _leaf.amount,
+      leaf: _leaf,
+      overridden: false,
+      paused: paused,
+      proofPaid: proof != null && proofsPaid,
+    );
   }
   @override
   void dispose() {}
@@ -159,6 +174,7 @@ void main() {
 
     expect(wallet.typedData, isNull);
     expect(entitlements.accounts, [_signer]);
+    expect(entitlements.proofs, [null]);
     expect(flow.individualCalldata, ClaimCalldata.encodeDirect(leaf: _leaf));
 
     flow.continueFlow(); // confirmation: the entitlement from the list files
@@ -216,6 +232,9 @@ void main() {
     flow.continueFlow(); // confirmation: the source's entitlement
     await _settle();
     expect(entitlements.accounts, [_source]);
+    // read with the proof, so the app learns whether the escrow has paid it
+    expect(entitlements.proofs.single!.publicInputs, _zkpAppCalldata.substring(_zkpAppCalldata.length - 4 * 64));
+    expect(flow.proofPaid, isFalse);
     expect(flow.submissionCalldata, ClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf));
 
     flow.continueFlow(); // submission
@@ -223,6 +242,80 @@ void main() {
     await flow.submitWithWallet();
     expect(wallet.sentTo, EscrowConfig.address);
     expect(wallet.sentData, startsWith('0x${ClaimCalldata.zkSelector}'));
+  });
+
+  testWidgets('a legacy claim whose proof the escrow has paid stops at the confirmation, which says what to do', (
+    tester,
+  ) async {
+    late ClaimFlowService flow;
+    await tester.runAsync(() async {
+      final (connected, _, entitlements, _) = await _connected(_destination);
+      flow = connected;
+      entitlements.proofsPaid = true;
+      flow.selectAccountType(ClaimAccountType.legacy);
+      flow.continueFlow(); // account type
+      flow.updateLegacyCalldata(_zkpAppCalldata);
+      flow.continueFlow(); // calldata
+      flow.continueFlow(); // confirmation: the source's entitlement, and whether its proof has been paid
+      await _settle();
+    });
+    expect(flow.currentStep, ClaimStep.confirmation.index);
+    expect(flow.proofPaid, isTrue);
+    expect(flow.canContinue, isFalse);
+    flow.continueFlow();
+    expect(flow.currentStep, ClaimStep.confirmation.index);
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SingleChildScrollView(child: ClaimStepContent(step: flow.currentStep, flow: flow))),
+    ));
+    expect(find.byKey(const Key('proof-paid-notice')), findsOneWidget);
+    expect(
+      find.textContaining('generate a new proof in the ZKP app for another destination address'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('a paid proof is not submitted, even when the submission step was reached before the escrow answered', (
+    tester,
+  ) async {
+    late ClaimFlowService flow;
+    late _Wallet wallet;
+    var relayed = 0;
+    await tester.runAsync(() async {
+      final relayer = ManualSubmissionService(
+        client: MockClient((_) async {
+          relayed++;
+          return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
+        }),
+      );
+      final (connected, connectedWallet, entitlements, _) = await _connected(_destination, relayer: relayer);
+      flow = connected;
+      wallet = connectedWallet;
+      entitlements.proofsPaid = true;
+      flow.selectAccountType(ClaimAccountType.legacy);
+      flow.continueFlow(); // account type
+      flow.updateLegacyCalldata(_zkpAppCalldata);
+      flow.continueFlow(); // calldata
+      flow.continueFlow(); // confirmation: the entitlement is being read
+      flow.continueFlow(); // submission, before it arrived
+      await _settle();
+      await flow.submitWithWallet();
+      await flow.submitManually();
+    });
+    expect(flow.currentStep, ClaimStep.last);
+    expect(flow.proofPaid, isTrue);
+    expect(flow.hasEthBalance, isTrue);
+    expect(flow.submissionCalldata, isNotNull);
+    expect(wallet.sentData, isNull);
+    expect(relayed, 0);
+    expect(flow.submissionError, isNull);
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SingleChildScrollView(child: ClaimStepContent(step: flow.currentStep, flow: flow))),
+    ));
+    expect(find.byKey(const Key('proof-paid-notice')), findsOneWidget);
+    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Submit on Ethereum')).onPressed, isNull);
+    expect(tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Gasless Submission')).onPressed, isNull);
   });
 
   testWidgets('after a Gasless Submission, the relayer\'s acceptance is shown, not its hash', (tester) async {

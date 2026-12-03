@@ -8,7 +8,8 @@
 #      equal the escrow's root and the total it was set with
 #   4. one claim per path: direct, EIP-712 in a relayer batch through Multicall3 (a duplicate in the same batch fails
 #      without sinking it), ZK proof
-#      and a correction raced by the ZK claim, which must revert and is then cancelled
+#      and a correction raced by the ZK claim, which must revert and is then cancelled; after a correction up for
+#      the legacy account the proof that was paid is refused, and only a new proof for another destination is paid (in 6)
 #   5. corrections: up after a claim, down for an unclaimed key of the real list, and an entitlement for a key that is
 #      not in the list; governance.sh refuses to schedule a correction that does not match the key's entitlement; the
 #      Safe freezes one key at once, which cannot claim until its correction down has waited for the delay; the Safe
@@ -16,7 +17,8 @@
 #   6. the relayer (its default 1000 ZIL minimum) against the same chain: claims wait while the base fee is above
 #      the gas ceiling, then while the escrow is paused, and go out together once it is unpaused (one Multicall3
 #      batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
-#      request of an account within 24 h
+#      request of an account within 24 h; a proof that has been paid is refused without using up the allowance of the
+#      legacy account's new proof, which is paid to its destination
 #   7. the two-step admin transfer: the timelock names a new admin, who must accept
 #   8. a gas report
 #
@@ -60,14 +62,21 @@ SMALL=$(cast wallet address --private-key $SMALL_KEY)
 SAFE=$(cast wallet address --private-key $SAFE_KEY)
 SIGNER=$(cast wallet address --private-key $SIGNER_KEY)
 DIRECT=$(cast wallet address --private-key $DIRECT_KEY)
-# the ZKP-app proof of the contract tests: SOURCE's seed phrase holder sends to DESTINATION, domain 1 (Ethereum)
+# the ZKP-app proofs of the contract tests: SOURCE's seed phrase holder sends to DESTINATION, domain 1 (Ethereum),
+# and a second proof of the same account for DESTINATION2
 SOURCE=0x6d71564D78b96419c5322B6bc4079d09f1b6cBdD
 DESTINATION=0x38467F10a56226E8147bD5C8977CeFC61A027B07
-ZK_CALLDATA=$(cast sig 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4])')$(grep -o 'hex"[0-9a-f]\{768\}"' "$ROOT/contracts/test/L1Escrow.t.sol" | head -1 | tr -d '"' | cut -c4-)
+DESTINATION2=0x73866fDd138728D9999183704B0Eb0306d9111c6
+fixture() {   # <function of the contract tests> -> its proof as the ZKP app's calldata
+  echo "$(cast sig 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4])')$(awk "/function $1\\(\\)/,/^    }/" \
+    "$ROOT/contracts/test/L1Escrow.t.sol" | grep -o 'hex"[0-9a-f]\{768\}"' | tr -d '"' | cut -c4-)"
+}
+ZK_CALLDATA=$(fixture _zkFixture) ZK_CALLDATA2=$(fixture _zkFixture2)
 MULTICALL3=0xcA11bde05977b3631167028862bE2a173976CA11
 # wei amounts as strings: they overflow bash's 64-bit arithmetic
 A_SIGNER=1000000000000000000000 A_DIRECT=2000000000000000000000 A_SOURCE=3000000000000000000000
 A_SOURCE_HALF=1500000000000000000000 RAISE=100000000000000000000 A_DIRECT_RAISED=2100000000000000000000
+A_SOURCE_RAISE=1200000000000000000000   # above the relayer's minimum
 # the relayer's default minimum is 1000 ZIL: two claims above it, one just below
 A_RELAYED=1500000000000000000000 A_RELAYED2=1600000000000000000000 A_SMALL=999000000000000000000
 
@@ -182,6 +191,22 @@ SALT=0x$(printf '%064x' 1) SEND_KEY=$SAFE_KEY "$HERE/governance.sh" cancel set-e
   $A_SOURCE "$SOURCE_PROOF" | grep -q '(none)$' || fail "the stale correction was not cancelled"
 echo "the raced correction reverts with BalanceChanged(0) and is cancelled"
 
+step "4e. a correction up for the legacy account: the proof that was paid is refused"
+SALT=0x$(printf '%064x' 4) gov schedule set-entitlement "$SOURCE_KEY" 0 $A_SOURCE_RAISE
+warp 3600
+SALT=0x$(printf '%064x' 4) gov execute set-entitlement "$SOURCE_KEY" 0 $A_SOURCE_RAISE
+[ "$(call "$ESCROW" 'proofPaid(uint256[4])(bool)' "${ZK[3]}")" = true ] || fail "the paid proof is not recorded"
+# anyone can send the paid proof again, with the leaf or, now that the key has an override, without it
+for RESENT in "$TOOL_ZK" "$(cast calldata 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4],uint256,bytes32[])' "${ZK[@]}" 0 '[]')"; do
+  OUTCOME=$(cast call --rpc-url "$RPC" --from "$SAFE" "$ESCROW" "$RESENT" 2>&1) && fail "the paid proof would be paid again"
+  echo "$OUTCOME" | grep -q "$(cast sig 'ProofAlreadyPaid()')" || fail "the paid proof was refused for another reason: $OUTCOME"
+done
+# the holder's new proof, for another destination: its claim from the ZKP app's calldata, paid by the relayer in 6
+TOOL_ZK2=$("$ZS" proof "$SOURCE" "$WORK/fetched" --zkp-calldata "$ZK_CALLDATA2" --escrow "$ESCROW" --eth-rpc "$RPC" \
+  | jq -er 'select(.rootMatches and .zkDomainMatches) | .zkClaimCalldata') || fail "zil-snapshot proof --zkp-calldata, second proof"
+cast call --rpc-url "$RPC" --from "$SAFE" "$ESCROW" "$TOOL_ZK2" >/dev/null || fail "the new proof would not be paid"
+echo "the correction is owed; the paid proof reverts with ProofAlreadyPaid, the new proof would be paid"
+
 step "5a. correction up after a claim, claimed without a proof"
 DIRECT_KEYHASH=$(cast keccak "$DIRECT")
 gov schedule set-entitlement "$DIRECT_KEYHASH" 0 $RAISE
@@ -273,9 +298,9 @@ JSONRPC=$RPC PRIVATE_KEY=$RELAYER_KEY ESCROW_ADDRESS=$ESCROW MAX_FEE_PER_GAS=$CE
 relayer_log() { sed 's/\x1b\[[0-9;]*m//g' "$WORK/relayer.log"; }   # without the colours
 for _ in $(seq 30); do curl -sf "http://127.0.0.1:$RELAYER_PORT/health" >/dev/null 2>&1 && break; sleep 1; done
 curl -sf "http://127.0.0.1:$RELAYER_PORT/health" >/dev/null 2>&1 || fail "the relayer did not start"
-submit() {   # <account> <calldata> -> the relayer's JSON-RPC answer
+submit() {   # <account> <calldata> [<destination of a ZK claim>] -> the relayer's JSON-RPC answer
   curl -s "http://127.0.0.1:$RELAYER_PORT/rpc" -H 'content-type: application/json' -d "$(jq -nc --arg a "$1" --arg d "$2" \
-    '{jsonrpc: "2.0", id: 1, method: "zil_sendTransaction", params: [{from: $a, to: $a, data: $d}]}')"
+    --arg t "${3:-$1}" '{jsonrpc: "2.0", id: 1, method: "zil_sendTransaction", params: [{from: $a, to: $t, data: $d}]}')"
 }
 # the chain's clock runs ahead of the wall clock by the warps above; the relayer checks deadlines against the wall
 # clock, the escrow against the chain's: an hour after the chain's time satisfies both
@@ -313,6 +338,19 @@ echo "both paid once unpaused, in $BATCHES transaction(s)"
 # once paid, a second request of the account within 24 h is still refused before any RPC call
 submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"
 GAS+=("relayer: last transaction ($([ "$BATCHES" = 1 ] && echo "2 claims batched" || echo "1 claim"))|$(relayer_log | grep -o 'gas_used=[0-9]*' | tail -1 | cut -d= -f2)")
+# the legacy account after its correction (4e): the proof that was paid is refused, which does not use up the
+# allowance of the new proof; the relayer pays that one to its destination
+submit "$SOURCE" "$TOOL_ZK" "$DESTINATION" | jq -e '.error.message | test("has been paid before")' >/dev/null \
+  || fail "the relayer accepted a proof that has been paid"
+R=$(submit "$SOURCE" "$TOOL_ZK2" "$DESTINATION2"); echo "$R" | jq -e .result >/dev/null || fail "the relayer refused the new proof: $R"
+for _ in $(seq 30); do [ "$(balance "$DESTINATION2")" = $A_SOURCE_RAISE ] && break; sleep 1; done
+[ "$(balance "$DESTINATION2")" = $A_SOURCE_RAISE ] || fail "the new proof's destination was paid $(balance "$DESTINATION2")"
+[ "$(balance "$DESTINATION")" = $A_SOURCE ] || fail "the old destination was paid again"
+[ "$(call "$ESCROW" 'proofPaid(uint256[4])(bool)' "$(cast calldata-decode 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4])' "$ZK_CALLDATA2" \
+  | sed -n 4p | sed -E 's/ \[[0-9.e]+\]//g; s/ //g')")" = true ] || fail "the new proof is not recorded as paid"
+submit "$SOURCE" "$TOOL_ZK2" "$DESTINATION2" | jq -e '.error.code == -32002' >/dev/null || fail "a second request of a proof within 24 h was accepted"
+echo "the relayer refuses the paid proof and pays the correction to the new proof's destination"
+GAS+=("relayer: ZK claim, a correction on a new proof|$(relayer_log | grep -o 'gas_used=[0-9]*' | tail -1 | cut -d= -f2)")
 
 step "7. admin: the timelock names a new admin, who must accept"
 TIMELOCK=$(jq -r .timelock "$DEPLOYMENT")

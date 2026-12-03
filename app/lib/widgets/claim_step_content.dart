@@ -360,6 +360,10 @@ class _ConfirmationStep extends StatelessWidget {
               : walletAddress,
         ),
         _EntitlementSummary(flow: flow),
+        if (flow.proofPaid) ...[
+          const SizedBox(height: 12),
+          const _ProofPaidNotice(),
+        ],
         const SizedBox(height: 18),
         _CopyableSubmissionValue(
           label: 'Claim calldata',
@@ -419,6 +423,10 @@ class _InstructionsStep extends StatelessWidget {
           ),
           const SizedBox(height: 16),
         ],
+        if (flow.proofPaid) ...[
+          const _ProofPaidNotice(),
+          const SizedBox(height: 16),
+        ],
         if (calldata != null)
           _CopyableSubmissionValue(label: 'Claim calldata', value: calldata)
         else
@@ -433,7 +441,8 @@ class _InstructionsStep extends StatelessWidget {
             onPressed:
                 !submitting &&
                     flow.submissionTxHash == null &&
-                    calldata != null
+                    calldata != null &&
+                    !flow.proofPaid
                 ? flow.submitManually
                 : null,
             icon: const Icon(Icons.cloud_upload_outlined),
@@ -461,6 +470,7 @@ class _InstructionsStep extends StatelessWidget {
                     flow.submissionTxHash == null &&
                     calldata != null &&
                     !flow.claimsPaused &&
+                    !flow.proofPaid &&
                     flow.hasEthBalance
                 ? flow.submitWithWallet
                 : null,
@@ -503,6 +513,20 @@ class _InstructionsStep extends StatelessWidget {
           ),
         ],
       ],
+    );
+  }
+}
+
+/// For a legacy claim whose proof the escrow has paid: the claim cannot be submitted, and what to do instead.
+class _ProofPaidNotice extends StatelessWidget {
+  const _ProofPaidNotice();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Text(
+      'The escrow has already paid this proof, and it pays a proof only once. To claim a correction, generate a new proof in the ZKP app for another destination address and link that address here.',
+      key: Key('proof-paid-notice'),
+      style: TextStyle(color: Color(0xFFB3261E), height: 1.45),
     );
   }
 }
