@@ -28,10 +28,13 @@ already in `out/`.
 
 A checkpoint `<N>.ckpt` holds the state of block N − 3,600, the snapshot block (`SNAPSHOT_BLOCK` or `--block`); the
 tool refuses a checkpoint whose block is not the snapshot block or whose hash differs from the database's block.
-That check binds the checkpoint's block (`epoch_parent.bincode`, or `block.json` of an export), not its state
-(`state.bincode`): the checkpoint's SHA-256, published with the list, is what identifies the state. The database's
-earlier blocks and logs are not authenticated either; a missing position would fail the escrow's, the deposit
-contract's or the pools' balance checks.
+The state is checked too: the `checkpoint` stage recomputes the state root from `state.bincode` (every account's
+storage trie, checked against the storage root the account records, then the account trie) and refuses a file whose
+root is not the database's state root of that block. So the state file need not be trusted, whoever made it (a zq2
+checkpoint or an export): anyone can recompute its root (`state-root` below) and compare it with the state root a
+block explorer or any node shows for the block. The database's blocks and logs are not authenticated by it: logs only
+name the accounts, the amounts are read from the checked state, and a missing position would fail the escrow's, the
+deposit contract's or the pools' balance checks.
 
 **A node's own state.** `zil-state-export` (`state-export/`) writes the state of any canonical block of a stopped zq2
 node, that block's own rather than the state 3,600 blocks earlier, as a checkpoint file holding only the accounts:
@@ -108,7 +111,7 @@ Without Docker: `(cd state-export && cargo build --release)` (it needs libclang)
 
 | Stage | Computes | Output |
 |---|---|---|
-| `checkpoint` | records the checkpoint file with its SHA-256 and decodes every account of its state (`state.bincode`: key = `keccak256(address)`, nonce, balance, kind: EOA, EVM contract or Scilla contract) | `accounts.tsv`, `CHECKPOINT` |
+| `checkpoint` | checks the checkpoint's state root against its block's in the database (needs `--db`), records the checkpoint file with its SHA-256 and decodes every account of its state (`state.bincode`: key = `keccak256(address)`, nonce, balance, kind: EOA, EVM contract or Scilla contract) | `accounts.tsv`, `CHECKPOINT` |
 | `ckpt-block` | checks that `accounts.tsv` is the checkpoint's state: the balances of probe accounts (deposit contract, escrow, zero address, four pools) at the snapshot block | |
 | `validators` | the validator keys of the deposit contract's committee at the snapshot block | `validator_keys.json` |
 | `staked-zils` | the entries of `staked_zils_001.bin` (after checking its SHA-256): source, destination, amount, payout block (the fork pays 100 entries per block from block 39,257,675) | `staked_zils.tsv` |
@@ -175,6 +178,11 @@ Holders check the published list with the same binary, which needs neither a che
 - `key <account>`, offline: an account's address and key (keccak256 of its 20-byte address), as JSON. The account
   is a `0x…` address, a legacy `zil1…` address (bech32, checksum checked) or a key. Every command that takes an
   account, such as `proof`, takes the same forms.
+- `state-root <file> [--eth-rpc <url>]`: recomputes a state file's state root (a zq2 checkpoint or a
+  `zil-state-export` file), checking every account's storage root on the way, and prints the block, its hash and the
+  root, to compare with the state root a block explorer or another node shows for that block; `--eth-rpc` compares
+  with a node's automatically. It proves that the file holds exactly that block's state: a single changed balance or
+  storage slot changes the root. For mainnet's 6.4 million accounts it takes about 1.5 minutes and 1.7 GB of memory.
 - `proof <address|key> <dir|snapshot.csv>`, offline: rebuilds the tree from the fetched files or from the list itself
   and prints the root, the total, the account's key, entitlement and proof, and the calldata of a direct claim
   (`claim(uint256,bytes32[])`), which pays the account that sends it. The output is JSON, for `jq`. With the list

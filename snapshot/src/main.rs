@@ -3,6 +3,7 @@
 //! L1Escrow's Merkle tree of it, and gives holders the tools to check it. See README.md.
 mod abi;
 mod checkpoint;
+mod stateroot;
 mod local;
 mod list;
 mod merkle;
@@ -140,6 +141,15 @@ enum Cmd {
     /// An account's address and key (keccak256 of the 20-byte address), as JSON; ACCOUNT is a 0x… or zil1… address,
     /// or a key (then the address is null)
     Key { account: String },
+    /// A state file's state root (a Zilliqa 2 checkpoint or a zil-state-export file), recomputed from the file itself
+    /// and checked against every account's storage root: prints the block, its hash and the root, to compare with the
+    /// state root a block explorer or another node shows for that block (--eth-rpc compares with a node's)
+    StateRoot {
+        file: PathBuf,
+        /// a node's JSON-RPC endpoint: compare the root and the block hash with the ones it reports for the block
+        #[arg(long)]
+        eth_rpc: Option<String>,
+    },
     /// An account's entitlement and Merkle proof, rebuilt offline from the whole list: prints the root, the total,
     /// the account's key, amount and proof, and the calldata of a direct claim
     Proof {
@@ -199,6 +209,24 @@ impl Cfg {
         // the checkpoint's SHA-256, published with the list so anyone can compile it from the same file
         let sha256 = sha256_file(ckpt).with_context(|| format!("checkpoint {file}"))?;
         println!("checkpoint {file} SHA-256 {sha256}");
+        // the checkpoint's state must be its block's: the root it hashes to is the state root of that block in the
+        // database (whose block hash the later stages check against the checkpoint's), so a changed file fails here
+        let db = self.cli.db.as_deref().context("--db (DB) is required: the checkpoint's state is checked against its block's state root")?;
+        let (number, hash) = checkpoint::block(ckpt)?;
+        let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("database {}", db.display()))?;
+        let (db_hash, db_root): (Vec<u8>, Vec<u8>) = conn
+            .query_row("SELECT block_hash, state_root_hash FROM blocks WHERE height = ?1 AND is_canonical", [number], |r| Ok((r.get(0)?, r.get(1)?)))
+            .with_context(|| format!("block {number} is not in the database"))?;
+        ensure!(db_hash == hash, "the checkpoint's block {number} is 0x{}, the database's 0x{}", abi::hex(&hash), abi::hex(&db_hash));
+        let computed = stateroot::compute(ckpt)?;
+        ensure!(
+            computed.root.as_slice() == db_root.as_slice(),
+            "the checkpoint's state hashes to {}, but block {number}'s state root is 0x{}: the file does not hold that block's state",
+            computed.root,
+            abi::hex(&db_root)
+        );
+        println!("checkpoint state root {} = block {number}'s ({} accounts, {} storage records)", computed.root, computed.accounts, computed.records);
         let tmp = self.out().join("accounts.tsv.part");
         checkpoint::accounts(ckpt, &tmp)?;
         std::fs::rename(tmp, self.accounts())?;
@@ -333,7 +361,7 @@ async fn main() -> Result<()> {
     let c = Cfg { cli: Cli::parse(), local: OnceLock::new() };
     let out = c.out().to_path_buf();
     // the list tools (merkle, fetch, verify, proof) name their own files
-    if !matches!(c.cli.cmd, Cmd::Merkle { .. } | Cmd::Fetch { .. } | Cmd::Verify { .. } | Cmd::Proof { .. } | Cmd::Key { .. }) {
+    if !matches!(c.cli.cmd, Cmd::Merkle { .. } | Cmd::Fetch { .. } | Cmd::Verify { .. } | Cmd::Proof { .. } | Cmd::Key { .. } | Cmd::StateRoot { .. }) {
         std::fs::create_dir_all(&out)?;
     }
     let t0 = Instant::now();
@@ -407,6 +435,10 @@ async fn main() -> Result<()> {
             let address = if account.trim().len() == 66 { None } else { Some(list::address_of(account)?) };
             let json = serde_json::json!({"address": address.map(|a| a.to_string()), "key": list::key_of(account)?.to_string()});
             println!("{json}");
+            return Ok(());
+        }
+        Cmd::StateRoot { file, eth_rpc } => {
+            stateroot::cmd(file, eth_rpc.as_deref()).await?;
             return Ok(());
         }
         Cmd::Proof { account, list, expect_sha256, zkp_calldata, escrow, eth_rpc } => {
