@@ -24,6 +24,9 @@
 #   VERIFY         1: publish the source code on Etherscan and Sourcify afterwards (scripts/verify.sh, which needs
 #                  ETHERSCAN_API_KEY; mainnet and Sepolia only) [0]
 # Prints the addresses and writes them to OUT as JSON.
+#
+# The script cannot be resumed. Once its four contracts exist it prints their addresses; if a check fails after that,
+# do not run it again, which would create a second token: check the contracts at those addresses instead.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -88,10 +91,31 @@ PROXY=$(create $((NONCE + 2)) lib/openzeppelin-contracts/contracts/proxy/ERC1967
   "$IMPL" "$(cast calldata 'initialize(address,address)' "$TIMELOCK" "$SAFE")")
 TOKEN=$(create $((NONCE + 3)) src/ZilToken.sol:ZilToken "$PROXY")
 [ "$(echo "$IMPL $PROXY $TOKEN" | lower)" = "$(echo "$IMPL_AT $PROXY_AT $TOKEN_AT" | lower)" ] \
-  || fail "addresses $IMPL $PROXY $TOKEN, expected $IMPL_AT $PROXY_AT $TOKEN_AT (another transaction from the deployer?)"
+  || fail "addresses $IMPL $PROXY $TOKEN, expected $IMPL_AT $PROXY_AT $TOKEN_AT (another transaction from the deployer, or one of these still pending: look at the deployer's transactions before deploying again)"
+
+# From here on the four contracts exist, and a check that fails below does not undo them: deploying again would create
+# a second token. So their addresses are printed first, and a failed check says so.
+echo "created: timelock $TIMELOCK, implementation $IMPL, escrow $PROXY, token $TOKEN" >&2
+fail() { echo "CHECK FAILED: $* (the contracts exist at the addresses printed above: do not deploy again, check them)" >&2; exit 1; }
+# the checks read what the transactions above wrote: wait until the RPC (possibly load-balanced, with a node that lags)
+# has shown the token's supply in the escrow three times in a row
+seen=0
+for _ in $(seq 60); do
+  held=$(cast call --rpc-url "$RPC" "$TOKEN" 'balanceOf(address)(uint256)' "$PROXY" 2>/dev/null | cut -d' ' -f1) || held=
+  if [ -n "$held" ] && [ "$held" != 0 ]; then seen=$((seen + 1)); else seen=0; fi
+  [ $seen -lt 3 ] || break
+  sleep 2
+done
 
 # checks: who owns and administers what, and that nothing can be claimed yet
-call() { cast call --rpc-url "$RPC" "$@" | cut -d' ' -f1; }
+call() {   # a read for the checks below; an RPC error is retried
+  local out
+  for _ in 1 2 3 4 5; do
+    out=$(cast call --rpc-url "$RPC" "$@") && { echo "$out" | cut -d' ' -f1; return; }
+    sleep 2
+  done
+  return 1
+}
 [ "$(call "$PROXY" 'paused()(bool)')" = false ] || fail "escrow paused"
 [ "$(call "$PROXY" 'TOKEN()(address)' | lower)" = "$(echo "$TOKEN" | lower)" ] || fail "escrow token"
 [ "$(call "$PROXY" 'DOMAIN()(uint256)')" = "$(cast chain-id --rpc-url "$RPC")" ] || fail "ZK domain"
