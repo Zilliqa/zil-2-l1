@@ -17,7 +17,7 @@
 #      the gas ceiling, then while the escrow is paused, and go out together once it is unpaused (one Multicall3
 #      batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
 #      request of an account within 24 h
-#   7. the two-step admin handover: the timelock grants the admin role to a new admin, who revokes the timelock's
+#   7. the two-step admin transfer: the timelock names a new admin, who must accept
 #   8. a gas report
 #
 # Environment:
@@ -314,22 +314,27 @@ echo "both paid once unpaused, in $BATCHES transaction(s)"
 submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"
 GAS+=("relayer: last transaction ($([ "$BATCHES" = 1 ] && echo "2 claims batched" || echo "1 claim"))|$(relayer_log | grep -o 'gas_used=[0-9]*' | tail -1 | cut -d= -f2)")
 
-step "7. admin: the timelock grants the admin role to a new admin, who revokes the timelock's"
+step "7. admin: the timelock names a new admin, who must accept"
 TIMELOCK=$(jq -r .timelock "$DEPLOYMENT")
 ADMIN_ROLE=0x0000000000000000000000000000000000000000000000000000000000000000
-is_admin() { call "$ESCROW" 'hasRole(bytes32,address)(bool)' $ADMIN_ROLE "$1"; }
-gov schedule grant-role admin "$NEW_ADMIN"
-gov execute grant-role admin "$NEW_ADMIN" 2>/dev/null && fail "admin role granted before the delay"
+lower() { tr 'A-F' 'a-f'; }
+admin() { call "$ESCROW" 'defaultAdmin()(address)' | lower; }
+gov schedule transfer-admin "$NEW_ADMIN"
+gov execute transfer-admin "$NEW_ADMIN" 2>/dev/null && fail "admin transfer begun before the delay"
 warp 3600
-gov execute grant-role admin "$NEW_ADMIN"
-[ "$(is_admin "$TIMELOCK")$(is_admin "$NEW_ADMIN")" = truetrue ] || fail "both should administer until the handover"
-cast send -q --rpc-url "$RPC" --private-key $SAFE_KEY "$ESCROW" 'revokeRole(bytes32,address)' $ADMIN_ROLE "$TIMELOCK" 2>/dev/null \
-  && fail "the Safe, not an admin, revoked the timelock"
+gov execute transfer-admin "$NEW_ADMIN"
+[ "$(admin)" = "$(echo "$TIMELOCK" | lower)" ] || fail "the admin changed before acceptance"
+[ "$(cast call --rpc-url "$RPC" "$ESCROW" 'pendingDefaultAdmin()(address,uint48)' | head -1 | lower)" = "$(echo "$NEW_ADMIN" | lower)" ] \
+  || fail "pending admin"
+cast send -q --rpc-url "$RPC" --private-key $SAFE_KEY "$ESCROW" 'acceptDefaultAdminTransfer()' 2>/dev/null \
+  && fail "someone other than the pending admin accepted"
+warp 1   # the admin delay is 0: the transfer can be accepted from the next block
+SEND_KEY=$NEW_ADMIN_KEY "$HERE/governance.sh" accept-admin >/dev/null
+[ "$(admin)" = "$(echo "$NEW_ADMIN" | lower)" ] || fail "the new admin did not take over"
+[ "$(call "$ESCROW" 'hasRole(bytes32,address)(bool)' $ADMIN_ROLE "$TIMELOCK")" = false ] || fail "the timelock is still an admin"
 cast send -q --rpc-url "$RPC" --private-key $NEW_ADMIN_KEY "$ESCROW" 'renounceRole(bytes32,address)' $ADMIN_ROLE "$NEW_ADMIN" 2>/dev/null \
-  && fail "an admin renounced its own role"
-SEND_KEY=$NEW_ADMIN_KEY "$HERE/governance.sh" accept-admin "$NEW_ADMIN" >/dev/null
-[ "$(is_admin "$TIMELOCK")$(is_admin "$NEW_ADMIN")" = falsetrue ] || fail "the new admin did not take over"
-echo "the escrow's admin is the new admin, after the timelock's delay and the new admin's revocation of the timelock"
+  && fail "the admin renounced its role without a transfer to address(0) first"
+echo "the escrow's admin is the new admin, after the timelock's delay and the new admin's acceptance"
 
 step "8. gas"
 printf '%s\n' "${GAS[@]}" | awk -F'|' '{printf "  %-45s %9d\n", $1, $2}'

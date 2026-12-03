@@ -6,6 +6,8 @@ import {ZilToken} from "../src/ZilToken.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
+import {IAccessControlDefaultAdminRules} from
+    "@openzeppelin/contracts/access/extensions/IAccessControlDefaultAdminRules.sol";
 import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 
@@ -180,22 +182,41 @@ contract L1EscrowTest {
         escrow.upgradeToAndCall(address(next), "");
     }
 
-    function test_adminRoleMovesByGrantThenRevoke() public {
+    function test_adminRoleMovesInTwoSteps() public {
         bytes32 admin = escrow.DEFAULT_ADMIN_ROLE();
+        require(escrow.defaultAdmin() == ADMIN && escrow.owner() == ADMIN, "default admin");
+        require(escrow.defaultAdminDelay() == 0, "admin delay");
+
+        // the default admin role moves only by a transfer, not by grantRole or revokeRole
+        vm.prank(ADMIN);
+        vm.expectRevert(IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminRules.selector);
+        escrow.grantRole(admin, STRANGER);
+        vm.prank(ADMIN);
+        vm.expectRevert(IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminRules.selector);
+        escrow.revokeRole(admin, ADMIN);
+
         vm.prank(STRANGER);
         vm.expectRevert(_notAdmin(STRANGER));
-        escrow.grantRole(admin, STRANGER);
-        vm.prank(GUARDIAN);
-        vm.expectRevert(_notAdmin(GUARDIAN));
-        escrow.grantRole(admin, GUARDIAN);
+        escrow.beginDefaultAdminTransfer(STRANGER);
 
         vm.prank(ADMIN);
-        escrow.grantRole(admin, STRANGER);
-        require(escrow.hasRole(admin, ADMIN) && escrow.hasRole(admin, STRANGER), "both admins");
+        escrow.beginDefaultAdminTransfer(STRANGER);
+        (address pending, uint48 schedule) = escrow.pendingDefaultAdmin();
+        require(pending == STRANGER && schedule == block.timestamp, "pending admin");
+        require(escrow.defaultAdmin() == ADMIN, "admin changed before acceptance");
+
+        vm.warp(block.timestamp + 1);
+        vm.prank(GUARDIAN);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControlDefaultAdminRules.AccessControlInvalidDefaultAdmin.selector, GUARDIAN)
+        );
+        escrow.acceptDefaultAdminTransfer();
 
         vm.prank(STRANGER);
-        escrow.revokeRole(admin, ADMIN);
-        require(!escrow.hasRole(admin, ADMIN), "old admin revoked");
+        escrow.acceptDefaultAdminTransfer();
+        require(escrow.defaultAdmin() == STRANGER && !escrow.hasRole(admin, ADMIN), "new admin");
+        (pending,) = escrow.pendingDefaultAdmin();
+        require(pending == address(0), "pending cleared");
         vm.prank(ADMIN);
         vm.expectRevert(_notAdmin(ADMIN));
         escrow.sweepUnallocated(ADMIN, 1);
@@ -203,36 +224,41 @@ contract L1EscrowTest {
         escrow.sweepUnallocated(STRANGER, 1);
     }
 
-    /// Without an admin nobody could set the root, correct an entitlement, upgrade or lift a pause, which a
-    /// guardian could still start: an admin cannot drop its own role, by renouncing it or revoking it.
-    function test_adminCannotDropItsOwnRole() public {
+    /// The admin role is renounced only in the default admin rules' two steps: a transfer to address(0), then
+    /// renounceRole once the admin delay has passed. Afterwards nobody can unpause, set the root, correct or upgrade.
+    function test_adminRoleIsRenouncedOnlyInTwoSteps() public {
         bytes32 admin = escrow.DEFAULT_ADMIN_ROLE();
         vm.prank(ADMIN);
-        vm.expectRevert(L1Escrow.AdminRequired.selector);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminDelay.selector, 0)
+        );
         escrow.renounceRole(admin, ADMIN);
-        vm.prank(ADMIN);
-        vm.expectRevert(L1Escrow.AdminRequired.selector);
-        escrow.revokeRole(admin, ADMIN);
-
-        vm.prank(STRANGER);
-        vm.expectRevert(IAccessControl.AccessControlBadConfirmation.selector);
-        escrow.renounceRole(admin, ADMIN);
-        vm.prank(STRANGER);
-        vm.expectRevert(_notAdmin(STRANGER));
-        escrow.revokeRole(admin, ADMIN);
 
         _setRoot();
         vm.prank(GUARDIAN);
         escrow.pause();
+
         vm.prank(ADMIN);
-        vm.expectRevert(L1Escrow.AdminRequired.selector);
+        escrow.beginDefaultAdminTransfer(address(0));
+        vm.prank(ADMIN);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminDelay.selector, block.timestamp
+            )
+        );
         escrow.renounceRole(admin, ADMIN);
+        require(escrow.defaultAdmin() == ADMIN, "renounced before the delay");
 
-        require(escrow.hasRole(admin, ADMIN), "the admin changed");
+        vm.warp(block.timestamp + 1);
         vm.prank(ADMIN);
+        escrow.renounceRole(admin, ADMIN);
+        require(escrow.defaultAdmin() == address(0) && !escrow.hasRole(admin, ADMIN), "renounced");
+        vm.prank(ADMIN);
+        vm.expectRevert(_notAdmin(ADMIN));
         escrow.unpause();
+        require(escrow.paused(), "paused for good");
 
-        // a guardian can still renounce its own role
+        // a guardian renounces its own role at once
         bytes32 guardian = escrow.GUARDIAN_ROLE();
         vm.prank(GUARDIAN);
         escrow.renounceRole(guardian, GUARDIAN);

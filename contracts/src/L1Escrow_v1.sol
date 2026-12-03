@@ -3,7 +3,8 @@ pragma solidity ^0.8.28;
 
 import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
-import {AccessControlUpgradeable} from "@openzeppelin/contracts-upgradeable/access/AccessControlUpgradeable.sol";
+import {AccessControlDefaultAdminRulesUpgradeable} from
+    "@openzeppelin/contracts-upgradeable/access/extensions/AccessControlDefaultAdminRulesUpgradeable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -26,22 +27,25 @@ import {Groth16Verifier} from "./verifier.sol";
 ///         holds is unallocated (`balance - outstanding`); the admin can release it (`sweepUnallocated`), but neither
 ///         that nor a correction can take the escrow below what is still owed.
 ///
-///         Access is role-based: DEFAULT_ADMIN_ROLE governs (the root, corrections, sweeps, upgrades, unpausing, and
-///         granting and revoking roles, GUARDIAN_ROLE included), GUARDIAN_ROLE pauses and freezes. In an emergency a
-///         guardian pauses the claims at once (`pause`); only an admin, through the timelock's delay, unpauses them.
+///         Access is role-based: DEFAULT_ADMIN_ROLE, held by one account (the admin), governs (the root, corrections,
+///         sweeps, upgrades, unpausing, and granting and revoking GUARDIAN_ROLE); GUARDIAN_ROLE pauses and freezes. In an emergency a
+///         guardian pauses the claims at once (`pause`); only the admin, through the timelock's delay, unpauses them.
 ///         Governance (the root, corrections, sweeps, upgrades) is not paused. A guardian can also stop the claims
 ///         of a single key (`freeze`) for FREEZE_WINDOW, long enough for a correction of that key to pass the
 ///         timelock's delay: a reduction scheduled in public could otherwise be outrun by a claim.
 /// @dev UUPS proxy (ERC-1967), administered by a TimelockController (DEFAULT_ADMIN_ROLE) whose proposer, executor and
-///      canceller is a Safe; the Safe holds GUARDIAN_ROLE. An admin cannot revoke or renounce its own
-///      DEFAULT_ADMIN_ROLE, so the escrow always has one: the role moves when the timelock grants it to a new admin,
-///      who then revokes the timelock's. The token is an immutable of the implementation. Leaves use OpenZeppelin's
+///      canceller is a Safe; the Safe holds GUARDIAN_ROLE. OpenZeppelin's default admin rules keep DEFAULT_ADMIN_ROLE
+///      with a single account and move it in two steps: the admin begins a transfer (`beginDefaultAdminTransfer`),
+///      and the new admin accepts it (`acceptDefaultAdminTransfer`) once the admin delay has passed; `grantRole` and
+///      `revokeRole` cannot move it. Renouncing it takes the same two steps, a transfer to address(0) and then
+///      `renounceRole`; without an admin nobody could set the root, correct, sweep, upgrade or unpause again. The
+///      token is an immutable of the implementation. Leaves use OpenZeppelin's
 ///      standard double hash, keccak256(bytes.concat(keccak256(abi.encode(key, amount)))), and proofs its sorted-pair hashing. CLAIM_WINDOW
 ///      is an immutable, part of the implementation's code, not of the proxy's storage.
 contract L1Escrow is
     Initializable,
     UUPSUpgradeable,
-    AccessControlUpgradeable,
+    AccessControlDefaultAdminRulesUpgradeable,
     PausableUpgradeable,
     EIP712Upgradeable,
     Groth16Verifier
@@ -131,7 +135,6 @@ contract L1Escrow is
     error AmountTooLarge();
     error ExceedsCap(uint256 unallocated);
     error BalanceChanged(uint256 current);
-    error AdminRequired();
     error KeyFrozen(uint64 until);
     error FreezeUsed();
 
@@ -153,14 +156,14 @@ contract L1Escrow is
         _disableInitializers();
     }
 
-    /// @param admin_ The holder of DEFAULT_ADMIN_ROLE (the timelock).
+    /// @param admin_ The holder of DEFAULT_ADMIN_ROLE (the timelock). Its admin delay starts at 0: every transfer it
+    ///        begins already waits for the timelock's delay; `changeDefaultAdminDelay` can raise it.
     /// @param guardian_ The holder of GUARDIAN_ROLE, who can pause the claims without the timelock's delay (the Safe).
     function initialize(address admin_, address guardian_) external initializer {
         require(admin_ != address(0) && guardian_ != address(0), ZeroAddress());
-        __AccessControl_init();
+        __AccessControlDefaultAdminRules_init(0, admin_);
         __Pausable_init();
         __EIP712_init("L1Escrow", "1");
-        _grantRole(DEFAULT_ADMIN_ROLE, admin_);
         _grantRole(GUARDIAN_ROLE, guardian_);
     }
 
@@ -170,7 +173,7 @@ contract L1Escrow is
         }
     }
 
-    /// @dev Only an admin can upgrade the implementation.
+    /// @dev Only the admin can upgrade the implementation.
     function _authorizeUpgrade(address) internal override onlyRole(DEFAULT_ADMIN_ROLE) {}
 
     // --- views ---
@@ -244,7 +247,7 @@ contract L1Escrow is
         _pause();
     }
 
-    /// @notice Resumes the claims. Only an admin, so it waits for the timelock's delay.
+    /// @notice Resumes the claims. Only the admin, so it waits for the timelock's delay.
     function unpause() external onlyRole(DEFAULT_ADMIN_ROLE) {
         _unpause();
     }
@@ -259,14 +262,6 @@ contract L1Escrow is
         uint64 until = uint64(block.timestamp) + FREEZE_WINDOW;
         o.frozenUntil = until;
         emit Frozen(accountKey, until);
-    }
-
-    /// @dev An admin cannot drop its own DEFAULT_ADMIN_ROLE (`renounceRole`, or `revokeRole` on itself), so the escrow
-    ///      always has an admin: only an admin sets the root, corrects entitlements, releases unallocated ZIL,
-    ///      upgrades and resumes the claims, which a guardian could still pause. Another admin can revoke it.
-    function _revokeRole(bytes32 role, address account) internal override returns (bool) {
-        require(role != DEFAULT_ADMIN_ROLE || account != _msgSender(), AdminRequired());
-        return super._revokeRole(role, account);
     }
 
     /// @notice Commits the migration list. Once only: corrections go through `setEntitlement`, so no published

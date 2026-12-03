@@ -35,6 +35,10 @@ lower() { tr 'A-F' 'a-f'; }
 [ "$CLAIM_WINDOW" -ge 518400 ] || fail "CLAIM_WINDOW $CLAIM_WINDOW is shorter than the claim app's 6-day claim lifetime"
 [ "$FREEZE_WINDOW" -gt "$MIN_DELAY" ] \
   || fail "FREEZE_WINDOW $FREEZE_WINDOW is not longer than MIN_DELAY $MIN_DELAY: a frozen key's correction could not be executed in time"
+# the contracts are compiled with the optimizer (contracts/foundry.toml): without it L1Escrow nears the 24,576-byte
+# limit, and verify.sh compiles with the same settings, so an override (e.g. FOUNDRY_OPTIMIZER=false) is refused
+[ "$(cd "$CONTRACTS" && forge config --json | jq -r .optimizer)" = true ] \
+  || fail "the optimizer is off: contracts/foundry.toml sets optimizer = true; unset any FOUNDRY_OPTIMIZER override"
 
 
 DEPLOYER=$(cast wallet address --private-key "$DEPLOYER_KEY")
@@ -94,7 +98,10 @@ ADMIN=0x0000000000000000000000000000000000000000000000000000000000000000
 GUARDIAN=$(role GUARDIAN_ROLE)
 [ "$(call "$PROXY" 'GUARDIAN_ROLE()(bytes32)')" = "$GUARDIAN" ] || fail "escrow GUARDIAN_ROLE"
 escrow_has() { call "$PROXY" 'hasRole(bytes32,address)(bool)' "$1" "$2"; }
-[ "$(escrow_has $ADMIN "$TIMELOCK")" = true ] || fail "timelock does not administer the escrow"
+[ "$(call "$PROXY" 'defaultAdmin()(address)' | lower)" = "$(echo "$TIMELOCK" | lower)" ] || fail "escrow's admin is not the timelock"
+[ "$(call "$PROXY" 'pendingDefaultAdmin()(address,uint48)' | head -1)" = 0x0000000000000000000000000000000000000000 ] \
+  || fail "escrow has a pending admin"
+[ "$(call "$PROXY" 'defaultAdminDelay()(uint48)')" = 0 ] || fail "escrow's admin delay"
 [ "$(escrow_has "$GUARDIAN" "$SAFE")" = true ] || fail "Safe is not the escrow's guardian"
 [ "$(escrow_has $ADMIN "$SAFE")" = false ] || fail "Safe administers the escrow without the timelock"
 [ "$(escrow_has $ADMIN "$DEPLOYER")$(escrow_has "$GUARDIAN" "$DEPLOYER")" = falsefalse ] || fail "deployer has an escrow role"
