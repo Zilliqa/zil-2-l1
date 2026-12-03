@@ -4889,6 +4889,7 @@ dependencies = [
  "crossbeam-utils",
  "indexmap 2.14.2",
  "memchr",
+ "zstd",
 ]
 
 [[package]]

@@ -5,11 +5,12 @@
 //! against the one its account records; the account trie's root is then built from the accounts in key order.
 //!
 //! That root, compared with the state root of the block (which a block explorer or any node shows for it), proves
-//! that the file holds exactly that block's state, whoever made the file: a single changed balance or storage slot
-//! changes the root.
+//! that the file holds exactly that block's state, whoever made the file: a change to any account's nonce, balance,
+//! code or storage value changes the root.
 use alloy::primitives::B256;
 use alloy::trie::{HashBuilder, Nibbles};
 use anyhow::{Context, Result, bail, ensure};
+use rusqlite::OptionalExtension;
 use eth_trie::{EthTrie, MemoryDB, Trie};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -22,6 +23,8 @@ pub struct StateRoot {
     pub root: B256,
     pub accounts: u64,
     pub records: u64,
+    /// the size of the scratch file of account values in the system's temp directory
+    pub scratch_bytes: u64,
 }
 
 /// The root of the state trie that `file` holds; fails if any account's storage records do not hash to the storage
@@ -82,42 +85,82 @@ fn root_of(
         values.read_exact_at(&mut buf, *offset)?;
         builder.add_leaf(Nibbles::unpack(key), &buf);
     }
-    Ok(StateRoot { root: builder.root(), accounts: index.len() as u64, records })
+    Ok(StateRoot { root: builder.root(), accounts: index.len() as u64, records, scratch_bytes: offset })
+}
+
+/// The state root of `file`, checked against the database `db`: the file's block must be that canonical block of the
+/// database, and the file's state must hash to that block's state root. The compilation's checkpoint stage runs it.
+pub fn check_against_db(file: &Path, db: &Path) -> Result<StateRoot> {
+    let (number, hash) = crate::checkpoint::block(file)?;
+    let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("database {}", db.display()))?;
+    let (db_hash, db_root): (Vec<u8>, Vec<u8>) = conn
+        .query_row("SELECT block_hash, state_root_hash FROM blocks WHERE height = ?1 AND is_canonical", [number], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?
+        .with_context(|| format!("block {number} is not a canonical block of the database"))?;
+    ensure!(db_hash == hash, "the state file's block {number} is 0x{}, the database's 0x{}", crate::abi::hex(&hash), crate::abi::hex(&db_hash));
+    let computed = compute(file)?;
+    ensure!(
+        computed.root.as_slice() == db_root.as_slice(),
+        "the state file's state hashes to {}, but block {number}'s state root is 0x{}: the file does not hold that block's state",
+        computed.root,
+        crate::abi::hex(&db_root)
+    );
+    Ok(computed)
 }
 
 /// `zil-snapshot state-root`: the file's block and recomputed state root, as JSON; fails if the root differs from the
 /// one the file records (a zil-state-export file's block.json) or, with `eth_rpc`, from the state root and the hash a
-/// node reports for that block.
+/// node reports for that block. The JSON is printed in every case, then the first mismatch fails the command.
 pub async fn cmd(file: &Path, eth_rpc: Option<&str>) -> Result<()> {
     let (number, hash) = crate::checkpoint::block(file)?;
+    let hash = format!("0x{}", crate::abi::hex(&hash));
     let computed = compute(file)?;
     let mut out = serde_json::json!({
         "block": number,
-        "blockHash": format!("0x{}", crate::abi::hex(&hash)),
+        "blockHash": hash,
         "stateRoot": computed.root.to_string(),
         "accounts": computed.accounts,
         "storageRecords": computed.records,
+        "scratchFileBytes": computed.scratch_bytes,
     });
+    let mut mismatch = None;
     if let Some(recorded) = crate::checkpoint::recorded_state_root(file)? {
         let matches = B256::from(recorded) == computed.root;
         out["recordedStateRootMatches"] = matches.into();
-        ensure!(matches, "the file records the state root 0x{}, but its state hashes to {}", crate::abi::hex(&recorded), computed.root);
+        if !matches {
+            mismatch = Some(format!("the file records the state root 0x{}, but its state hashes to {}", crate::abi::hex(&recorded), computed.root));
+        }
     }
     if let Some(url) = eth_rpc {
-        let req = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [format!("0x{number:x}"), false]});
-        let resp: serde_json::Value = reqwest::Client::new().post(url).json(&req).send().await?.json().await?;
-        let block = resp.get("result").filter(|b| !b.is_null()).with_context(|| format!("{url} has no block {number}: {resp}"))?;
+        // the shared client: request timeout and retries on transient errors, as the compile stages use
+        let rpc = crate::rpc::Rpc::new(url, 0, 1)?;
+        let block = rpc
+            .call("eth_getBlockByNumber", serde_json::json!([format!("0x{number:x}"), false]))
+            .await
+            .map_err(|e| anyhow::anyhow!("eth_getBlockByNumber {number} on {url}: rpc error {e}"))?;
+        ensure!(!block.is_null(), "{url} has no block {number}");
         let node_root = block["stateRoot"].as_str().context("the node's block has no stateRoot")?.to_lowercase();
         let node_hash = block["hash"].as_str().context("the node's block has no hash")?.to_lowercase();
         out["nodeStateRootMatches"] = (node_root == computed.root.to_string()).into();
-        out["nodeBlockHashMatches"] = (node_hash == format!("0x{}", crate::abi::hex(&hash))).into();
-        println!("{out}");
-        ensure!(node_hash == format!("0x{}", crate::abi::hex(&hash)), "the node's block {number} is {node_hash}, the file's 0x{}", crate::abi::hex(&hash));
-        ensure!(node_root == computed.root.to_string(), "the node's state root of block {number} is {node_root}, the file's state hashes to {}", computed.root);
-        return Ok(());
+        out["nodeBlockHashMatches"] = (node_hash == hash).into();
+        if node_hash != hash {
+            mismatch.get_or_insert(format!("the node's block {number} is {node_hash}, the file's {hash}"));
+        } else if node_root != computed.root.to_string() {
+            mismatch.get_or_insert(format!("the node's state root of block {number} is {node_root}, the file's state hashes to {}", computed.root));
+        }
     }
     println!("{out}");
-    eprintln!("compare stateRoot with the state root a block explorer or another node shows for block {number} ({}), or pass --eth-rpc", out["blockHash"]);
+    if let Some(m) = mismatch {
+        bail!(m);
+    }
+    if eth_rpc.is_none() {
+        eprintln!(
+            "the root is computed, not yet compared: compare stateRoot with the state root a block explorer or another node shows for block {number} ({hash}), or pass --eth-rpc"
+        );
+    }
     Ok(())
 }
 
@@ -140,7 +183,9 @@ mod tests {
             for (k, v) in &records {
                 storage.insert(k, v).unwrap();
             }
-            let mut value = vec![i; 40];
+            // values of different lengths, one long like an account with contract code (over 250 bytes: a 3-byte
+            // length in the file)
+            let mut value = vec![i; [40, 300, 1][i as usize]];
             value.extend_from_slice(storage.root_hash().unwrap().as_slice());
             let key = keccak256([i]).to_vec();
             accounts.insert(&key, &value).unwrap();
@@ -170,6 +215,94 @@ mod tests {
         let (entries, expected) = state();
         let r = root(entries).unwrap();
         assert_eq!((r.root, r.accounts, r.records), (expected, 3, 3));
+    }
+
+    #[test]
+    fn an_account_twice_is_refused() {
+        let (mut entries, _) = state();
+        entries.push(entries[0].clone());
+        let err = root(entries).unwrap_err().to_string();
+        assert!(err.contains("appears twice"), "{err}");
+    }
+
+    /// bincode standard()'s varint, as the state files hold lengths and counts
+    fn varint(n: usize, out: &mut Vec<u8>) {
+        match n {
+            0..=250 => out.push(n as u8),
+            251..=0xffff => {
+                out.push(251);
+                out.extend_from_slice(&(n as u16).to_le_bytes());
+            }
+            _ => {
+                out.push(252);
+                out.extend_from_slice(&(n as u32).to_le_bytes());
+            }
+        }
+    }
+
+    /// a zil-state-export file of `entries`, for block 7 with `hash`, recording `root`
+    fn export_file(entries: &[Entry], hash: B256, root: B256) -> std::path::PathBuf {
+        use std::io::Write;
+        let mut state = vec![];
+        for (k, v, recs) in entries {
+            varint(k.len(), &mut state);
+            state.extend_from_slice(k);
+            varint(v.len(), &mut state);
+            state.extend_from_slice(v);
+            varint(recs.len(), &mut state);
+            for (rk, rv) in recs {
+                varint(rk.len(), &mut state);
+                state.extend_from_slice(rk);
+                varint(rv.len(), &mut state);
+                state.extend_from_slice(rv);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("zil-snapshot-export-test-{}-{root}", std::process::id()));
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Zstd);
+        zip.start_file("block.json", options).unwrap();
+        zip.write_all(serde_json::json!({"number": 7, "hash": hash.to_string(), "stateRoot": root.to_string()}).to_string().as_bytes()).unwrap();
+        zip.start_file("state.bincode", options).unwrap();
+        zip.write_all(&state).unwrap();
+        zip.finish().unwrap();
+        path
+    }
+
+    /// a database whose canonical block 7 has `hash` and `root`
+    fn database(hash: B256, root: B256) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("zil-snapshot-db-test-{}-{root}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE blocks (height INTEGER, block_hash BLOB, state_root_hash BLOB, is_canonical BOOLEAN)").unwrap();
+        conn.execute("INSERT INTO blocks VALUES (7, ?1, ?2, 1)", (hash.as_slice(), root.as_slice())).unwrap();
+        path
+    }
+
+    #[test]
+    fn reads_an_export_file_and_checks_it_against_the_database() {
+        let (entries, expected) = state();
+        let hash = B256::repeat_byte(0xab);
+        let file = export_file(&entries, hash, expected);
+        // the file's contents as read_raw returns them, its block and its recorded root
+        let mut read = vec![];
+        crate::checkpoint::read_raw(&file, |k, v, recs| {
+            read.push((k, v, recs));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read, entries);
+        assert_eq!(crate::checkpoint::block(&file).unwrap(), (7, hash.0));
+        assert_eq!(crate::checkpoint::recorded_state_root(&file).unwrap(), Some(expected.0));
+        // its state root, against a database whose block 7 has that root, another root, or another hash
+        let dbs = [database(hash, expected), database(hash, B256::repeat_byte(1)), database(B256::repeat_byte(2), expected)];
+        assert_eq!(check_against_db(&file, &dbs[0]).unwrap().root, expected);
+        let err = check_against_db(&file, &dbs[1]).unwrap_err().to_string();
+        assert!(err.contains("does not hold that block's state"), "{err}");
+        let err = check_against_db(&file, &dbs[2]).unwrap_err().to_string();
+        assert!(err.contains("the database's"), "{err}");
+        for f in dbs.iter().chain([&file]) {
+            let _ = std::fs::remove_file(f);
+        }
     }
 
     #[test]

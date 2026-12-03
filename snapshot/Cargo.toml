@@ -30,5 +30,9 @@ sha2 = "0.10"
 revm = { version = "38", default-features = false, features = ["std", "optional_balance_check", "optional_block_gas_limit", "optional_eip3607", "optional_no_base_fee"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 
+[dev-dependencies]
+# the tests write state files: zip with zstd compression, as zil-state-export writes them
+zip = { version = "2", default-features = false, features = ["zstd"] }
+
 [profile.release]
 debug = false
