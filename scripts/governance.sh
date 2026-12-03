@@ -215,6 +215,8 @@ check_freeze() {   # <key> <expected> <amount> <delay>: a lowering is frozen dur
   now=$(cast block --rpc-url "$RPC" -f timestamp latest)
   if [ "$until" = 0 ]; then
     window=$(escrow_call 'FREEZE_WINDOW()(uint64)')
+    [ $((MIN + margin)) -le "$window" ] \
+      || die "the escrow's freeze window ($window s) is shorter than the timelock's minimum delay ($MIN s) plus FREEZE_MARGIN ($margin s): no lowering can be protected by a freeze. Lower FREEZE_MARGIN if a shorter margin is acceptable, or NO_FREEZE=1 to lower unprotected; a longer freeze window needs an upgrade"
     [ $(($4 + margin)) -le "$window" ] \
       || die "a lowering's freeze lasts $window s, but its DELAY is $4 s: that leaves less than FREEZE_MARGIN ($margin s) to execute the correction before the freeze ends and the key can claim. Schedule it with a DELAY of at most $((window - margin)) s"
     FREEZE_FIRST=1
@@ -311,7 +313,7 @@ case $ACTION in
     FREEZE=$(escrow_call 'FREEZE_WINDOW()(uint64)')
     if [ "$PHASE" = schedule ] && [ "${LONG_DELAY:-0}" != 1 ]; then
       [ "$1" -le 2592000 ] || die "update-delay $1 s is more than 30 days: every later operation (unpause, upgrade, correction) would wait that long; LONG_DELAY=1 if that is intended"
-      [ "$1" -lt "$FREEZE" ] || die "update-delay $1 s is not shorter than the escrow's freeze window of $FREEZE s: a frozen key's lowering could no longer execute before its freeze ends, which leaves lowerings unprotected until an upgrade; LONG_DELAY=1 if that is intended"
+      [ $(($1 + ${FREEZE_MARGIN:-86400})) -le "$FREEZE" ] || die "update-delay $1 s plus FREEZE_MARGIN ${FREEZE_MARGIN:-86400} s exceeds the escrow's freeze window of $FREEZE s: a frozen key's lowering could no longer execute before its freeze ends, which leaves lowerings unprotected until an upgrade; LONG_DELAY=1 if that is intended"
     fi
     echo "update-delay: the timelock's minimum delay from $(cast call --rpc-url "$RPC" "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1) s to $1 s ($(($1 / 3600)) h)" >&2
     [ "$1" -ge 172800 ] || echo "WARNING: a delay under 48 h shortens the time anyone has to see a governance action (an upgrade, a sweep) before it executes" >&2

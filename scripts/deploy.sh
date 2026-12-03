@@ -25,8 +25,11 @@
 #                  a local anvil) it must be at least 48 h, unless SHORT_DELAY=1
 #   CLAIM_WINDOW   how far ahead an EIP-712 claim's deadline may lie, in seconds [604800, 7 days]; at least the
 #                  claim app's 6-day claim lifetime (EscrowConfig.claimLifetime in app/lib/config.dart), or its claims would revert
-#   FREEZE_WINDOW  how long the guardian's freeze stops the claims of one key, in seconds [604800, 7 days]; longer than
-#                  MIN_DELAY, so that a correction of the key can be scheduled and executed before the freeze ends
+#   FREEZE_WINDOW  how long the guardian's freeze stops the claims of one key, in seconds [604800, 7 days]; at least
+#                  MIN_DELAY plus FREEZE_MARGIN, so that a correction of the key can be scheduled and executed before
+#                  the freeze ends
+#   FREEZE_MARGIN  the time governance.sh leaves to execute a lowering before its key's freeze ends, in seconds
+#                  [86400, 1 day]
 #   DEPLOYMENT     where to write the addresses, the file that governance.sh, verify.sh and upgrade.sh read
 #                  [deployment.json] (OUT is accepted as an older name)
 #   VERIFY         1: publish the source code on Etherscan and Sourcify afterwards (scripts/verify.sh, which needs
@@ -72,8 +75,12 @@ fail() { echo "CHECK FAILED: $*" >&2; exit 1; }
 [ ! -e "$OUT" ] || fail "$OUT exists: that deployment is complete (scripts/verify.sh publishes its source). Move the file away to deploy another one"
 lower() { tr 'A-F' 'a-f'; }
 [ "$CLAIM_WINDOW" -ge 518400 ] || fail "CLAIM_WINDOW $CLAIM_WINDOW is shorter than the claim app's 6-day claim lifetime"
-[ "$FREEZE_WINDOW" -gt "$MIN_DELAY" ] \
-  || fail "FREEZE_WINDOW $FREEZE_WINDOW is not longer than MIN_DELAY $MIN_DELAY: a frozen key's correction could not be executed in time"
+# a lowering freezes its key for FREEZE_WINDOW and must execute after the delay with a margin to spare (FREEZE_MARGIN,
+# governance.sh's rule): the freeze window has to cover both
+FREEZE_MARGIN=${FREEZE_MARGIN:-86400}
+[[ $FREEZE_MARGIN =~ ^[0-9]+$ ]] || bad "FREEZE_MARGIN is a number of seconds, not $FREEZE_MARGIN"
+[ "$FREEZE_WINDOW" -ge $((MIN_DELAY + FREEZE_MARGIN)) ] \
+  || fail "FREEZE_WINDOW $FREEZE_WINDOW is shorter than MIN_DELAY $MIN_DELAY plus FREEZE_MARGIN $FREEZE_MARGIN: a frozen key's lowering could not execute in time; at least $((MIN_DELAY + FREEZE_MARGIN))"
 # the contracts are compiled with the optimizer (contracts/foundry.toml): without it L1Escrow nears the 24,576-byte
 # limit, and verify.sh compiles with the same settings, so an override (e.g. FOUNDRY_OPTIMIZER=false) is refused
 [ "$(cd "$CONTRACTS" && forge config --json | jq -r .optimizer)" = true ] \

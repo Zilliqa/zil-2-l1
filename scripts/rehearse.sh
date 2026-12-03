@@ -457,7 +457,7 @@ OTHER_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" -
 refused_upgrade "$OTHER_IMPL" "is not built for the deployment's token"
 SHORT_FREEZE_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" --private-key $DEPLOYER_KEY --json \
   src/L1Escrow_v1.sol:L1Escrow --constructor-args "$TOKEN" 604800 3600 | jq -r .deployedTo)
-refused_upgrade "$SHORT_FREEZE_IMPL" "not longer than the timelock's delay"
+refused_upgrade "$SHORT_FREEZE_IMPL" "shorter than the timelock's delay"
 echo "refused before scheduling: an upgrade to the token, and to an escrow implementation for another token"
 OLD_IMPL=$(running)
 DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH CONFIRM=1 "$HERE/upgrade.sh" deploy >"$WORK/upgrade.log" 2>&1 \

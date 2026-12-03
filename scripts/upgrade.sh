@@ -119,8 +119,8 @@ dry_run() {   # <implementation>, deployed on the fork (it may exist only there)
   freeze=$(cast call --rpc-url "$FORK" "$impl" 'FREEZE_WINDOW()(uint64)' | cut -d' ' -f1)
   delay=$(cast call --rpc-url "$FORK" "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1)
   [ "$claim" -ge 518400 ] || fail "$impl's CLAIM_WINDOW is $claim s, shorter than the claim app's 6-day claim lifetime: its claims would revert"
-  [ "$freeze" -gt "$delay" ] \
-    || fail "$impl's FREEZE_WINDOW is $freeze s, not longer than the timelock's delay of $delay s: a frozen key's correction could not execute before its freeze ends"
+  [ "$freeze" -ge $((delay + ${FREEZE_MARGIN:-86400})) ] \
+    || fail "$impl's FREEZE_WINDOW is $freeze s, shorter than the timelock's delay of $delay s plus FREEZE_MARGIN ${FREEZE_MARGIN:-86400} s: a frozen key's correction could not execute before its freeze ends"
   previous=$(implementation "$FORK")
   [ "$impl" != "$previous" ] || fail "the escrow already runs $impl"
   before=$(state "$FORK")
