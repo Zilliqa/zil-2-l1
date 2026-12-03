@@ -32,7 +32,11 @@
 #                  for deploy: the new implementation's immutables [the deployment's claimWindow, freezeWindow]
 #   KEYS           account keys (keccak256 of the address, space-separated) whose override and freeze the dry run
 #                  compares too, e.g. corrected or claimed ones [none]
-#   ALLOW_CHANGES  1: the dry run reports a changed view instead of failing, for an upgrade that changes one on purpose
+#   ALLOW_CHANGES  1: the dry run reports a changed view instead of failing, for an upgrade that changes one on purpose;
+#                  it does not relax the window rules: the new implementation's CLAIM_WINDOW must be at least 6 days
+#                  and its FREEZE_WINDOW at least the timelock's delay plus FREEZE_MARGIN
+#   FREEZE_MARGIN  the time governance.sh leaves to execute a lowering before its key's freeze ends, in seconds
+#                  [86400, 1 day]
 #   CONFIRM        for deploy: 1 deploys without the prompt (after the dry run, it shows what it will deploy and
 #                  asks to type "deploy") [0]
 #   VERIFY         for deploy: 1 publishes the source (verify.sh; ETHERSCAN_API_KEY, mainnet and Sepolia only) [0]
@@ -117,6 +121,7 @@ dry_run() {   # <implementation>, deployed on the fork (it may exist only there)
   local claim freeze delay
   claim=$(cast call --rpc-url "$FORK" "$impl" 'CLAIM_WINDOW()(uint64)' | cut -d' ' -f1)
   freeze=$(cast call --rpc-url "$FORK" "$impl" 'FREEZE_WINDOW()(uint64)' | cut -d' ' -f1)
+  [[ ${FREEZE_MARGIN:-86400} =~ ^[0-9]+$ ]] || fail "FREEZE_MARGIN is a number of seconds, not $FREEZE_MARGIN"
   delay=$(cast call --rpc-url "$FORK" "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1)
   [ "$claim" -ge 518400 ] || fail "$impl's CLAIM_WINDOW is $claim s, shorter than the claim app's 6-day claim lifetime: its claims would revert"
   [ "$freeze" -ge $((delay + ${FREEZE_MARGIN:-86400})) ] \

@@ -116,6 +116,32 @@ RPC=$RPC DEPLOYER_KEY=$DEPLOYER_KEY SAFE=$SAFE TEST_SAFE=1 MIN_DELAY=3600 FREEZE
 ESCROW=$(jq -r .escrow "$DEPLOYMENT") TOKEN=$(jq -r .token "$DEPLOYMENT")
 echo "escrow $ESCROW, token $TOKEN, timelock $(jq -r .timelock "$DEPLOYMENT")"
 
+step "2b. the operator's checks: help, and deploy.sh's refusals before anything is sent"
+for s in deploy verify upgrade governance rehearse; do
+  out=$(env -i PATH="$PATH" HOME="$HOME" "$HERE/$s.sh" -h 2>&1) || fail "$s.sh -h failed: $out"
+  echo "$out" | grep -q "$s.sh" || fail "$s.sh -h printed no help: $out"
+done
+# from an empty directory, without DEPLOYMENT, OUT or CONFIRM: each run must stop for its own reason, with nothing sent
+mkdir -p "$WORK/plain"
+NONCE_BEFORE=$(cast nonce --rpc-url "$RPC" "$(cast wallet address --private-key $DEPLOYER_KEY)")
+deploy_refused() {   # <deploy.sh's reason> [VAR=value...]
+  local reason=$1 out; shift
+  out=$(cd "$WORK/plain" && env -u DEPLOYMENT -u OUT -u CONFIRM RPC="$RPC" DEPLOYER_KEY=$DEPLOYER_KEY SAFE="$SAFE" TEST_SAFE=1 \
+    MIN_DELAY=3600 FREEZE_WINDOW=10800 "$@" "$HERE/deploy.sh" </dev/null 2>&1) && fail "deploy.sh deployed: $*"
+  echo "$out" | grep -q "$reason" || fail "deploy.sh $* stopped for another reason than '$reason': $out"
+}
+deploy_refused "no confirmation"
+deploy_refused "wrong checksum" SAFE="$(cast to-check-sum-address "$SAFE" | sed 's/\([a-f]\)/\U\1/')"
+deploy_refused "DEPLOYER_KEY is a private key" DEPLOYER_KEY=0x12
+deploy_refused "is a number of seconds" CLAIM_WINDOW=abc
+deploy_refused "plus FREEZE_MARGIN" FREEZE_WINDOW=4000
+deploy_refused "6-day claim lifetime" CLAIM_WINDOW=60
+OUT_ARG=$(cd "$WORK/plain" && "$HERE/deploy.sh" extra 2>&1) && fail "deploy.sh took an argument"
+echo "$OUT_ARG" | grep -q "takes no arguments" || fail "deploy.sh with an argument stopped for another reason: $OUT_ARG"
+[ "$(cast nonce --rpc-url "$RPC" "$(cast wallet address --private-key $DEPLOYER_KEY)")" = "$NONCE_BEFORE" ] || fail "a refused deploy.sh sent a transaction"
+[ -z "$(ls -A "$WORK/plain")" ] || fail "a refused deploy.sh left files behind: $(ls -A "$WORK/plain")"
+echo "every script prints its help; deploy.sh without DEPLOYMENT stops for its own reasons (no confirmation, a mistyped Safe, bad settings, windows), sending and writing nothing"
+
 GAS=()
 send() {   # <label> <key> <to> <calldata> -> records gas; fails on revert
   local r; r=$(cast send --json --rpc-url "$RPC" --private-key "$2" "$3" "$4") || fail "$1 reverted"
@@ -160,6 +186,14 @@ expect_refusal "is an amount in wei" schedule set-entitlement "$DIRECT" 2000ZIL 
 expect_refusal "is an address" schedule transfer-admin 0x1234
 expect_refusal "nothing to cancel" cancel unpause
 expect_refusal "needs an action" schedule
+DELAY=2592001 expect_refusal "more than 30 days" schedule unpause
+LONG_DELAY=1 DELAY=2592001 safe_tx schedule unpause >/dev/null || fail "a long DELAY was refused with LONG_DELAY=1"
+expect_refusal "not a recipient" schedule sweep "$ESCROW" 1
+expect_refusal "not a recipient" schedule sweep "$(jq -r .timelock "$DEPLOYMENT")" 1
+jq '.chainId = 5' "$DEPLOYMENT" > "$WORK/other-chain.json"
+DEPLOYMENT=$WORK/other-chain.json expect_refusal "a deployment on chain 5" schedule unpause
+jq --arg e "$SIGNER" '.escrow = $e' "$DEPLOYMENT" > "$WORK/no-escrow.json"
+DEPLOYMENT=$WORK/no-escrow.json expect_refusal "no escrow at" schedule unpause
 # a mistyped (wrong-checksum) address, a sweep to the token, a delay that would lock governance, a malformed SALT
 expect_refusal "wrong checksum" schedule transfer-admin "$(cast to-check-sum-address "$SIGNER" | sed 's/\([a-f]\)/\U\1/')"
 expect_refusal "not a recipient" schedule sweep "$TOKEN" 1
@@ -347,6 +381,20 @@ REFUSAL=$(SEND_KEY=$SAFE_KEY LIST=$WORK/merkle "$HERE/governance.sh" schedule se
   && fail "a lowering was scheduled although the key's freeze is used up"
 echo "$REFUSAL" | grep -q "freeze is used up" || fail "the lowering was refused for another reason: $REFUSAL"
 echo "a key whose freeze ran out without a correction: its lowering is refused (a correction must come first)"
+# a key of the real list that no later step uses, frozen by itself: a lowering with enough of the freeze left is
+# scheduled alone, with its deadline; once the freeze ends before the delay plus the margin, the lowering is refused
+ROW3=$(sed -n "$(( $(wc -l < "$LIST") / 3 ))p" "$LIST")
+KEY3=$(echo "$ROW3" | cut -d, -f1) AMOUNT3=$(echo "$ROW3" | cut -d, -f2)
+case ${#KEY3} in 42) KEY3=$(cast keccak "$KEY3") ;; esac
+[ "$KEY3" != "$KEY" ] || fail "the rehearsal list is too short for two distinct keys of the real list"
+gov freeze "$KEY3"
+ALONE=$(LIST=$WORK/merkle "$HERE/governance.sh" schedule set-entitlement "$KEY3" "$AMOUNT3" 1 2>/dev/null) \
+  || fail "a lowering of a key frozen long enough was refused"
+echo "$ALONE" | jq -e '(has("calls") | not) and (.deadline | test("mine this Safe transaction before"))' >/dev/null \
+  || fail "a lowering of a key frozen long enough is not the schedule alone with its deadline: $ALONE"
+warp 6000   # the freeze (3 h) now ends sooner than the delay (1 h) plus the margin (30 min)
+expect_refusal "freeze is used up" schedule set-entitlement "$KEY3" "$AMOUNT3" 1
+echo "a key frozen long enough: its lowering is the schedule alone, with its deadline; when the freeze ends too soon, it is refused"
 
 step "5e. the Safe pauses the claims at once (guardian); they resume only through the timelock, in 6"
 gov pause
@@ -458,6 +506,9 @@ refused_upgrade "$OTHER_IMPL" "is not built for the deployment's token"
 SHORT_FREEZE_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" --private-key $DEPLOYER_KEY --json \
   src/L1Escrow_v1.sol:L1Escrow --constructor-args "$TOKEN" 604800 3600 | jq -r .deployedTo)
 refused_upgrade "$SHORT_FREEZE_IMPL" "shorter than the timelock's delay"
+SHORT_CLAIM_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" --private-key $DEPLOYER_KEY --json \
+  src/L1Escrow_v1.sol:L1Escrow --constructor-args "$TOKEN" 60 10800 | jq -r .deployedTo)
+refused_upgrade "$SHORT_CLAIM_IMPL" "6-day claim lifetime"
 echo "refused before scheduling: an upgrade to the token, and to an escrow implementation for another token"
 OLD_IMPL=$(running)
 DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH CONFIRM=1 "$HERE/upgrade.sh" deploy >"$WORK/upgrade.log" 2>&1 \

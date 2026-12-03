@@ -59,7 +59,8 @@ done
 MIN_DELAY=${MIN_DELAY:-172800}
 CLAIM_WINDOW=${CLAIM_WINDOW:-604800}
 FREEZE_WINDOW=${FREEZE_WINDOW:-604800}
-OUT=${DEPLOYMENT:-${OUT:-deployment.json}}
+DEPLOYMENT=${DEPLOYMENT:-${OUT:-deployment.json}}
+OUT=$DEPLOYMENT
 # the settings' form, before anything else: a malformed one would fail only after the confirmation
 bad() { echo "deploy.sh: $*" >&2; exit 2; }
 [[ $SAFE =~ ^0x[0-9a-fA-F]{40}$ ]] || bad "SAFE is an address, 0x and 40 hex digits, not $SAFE"

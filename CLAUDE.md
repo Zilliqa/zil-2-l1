@@ -103,10 +103,13 @@ DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600; an e
   passes the key's leaf from `LIST` (the published files or `snapshot.csv`, read by the built `zil-snapshot`), so
   schedule, execute and cancel build the same call and a listed key is never passed without its leaf (the escrow
   cannot tell such a key from one that is not in the list). `schedule` refuses a correction whose `<expected>` is not
-  the key's unclaimed amount. A lowering freezes the key in the same Safe transaction; when the key's freeze is used
-  up, it refuses (a correction must reset it first), and `NO_FREEZE=1` lowers unprotected.
-- `FREEZE_WINDOW` must be longer than the timelock's delay, or a frozen key's correction cannot execute before the
-  freeze ends; `deploy.sh` refuses otherwise. It is an immutable of the implementation: raising the delay beyond it
-  (`update-delay`) needs an upgrade too. A freeze has no counterpart that ends it: it runs out, or the key's
+  the key's unclaimed amount. A lowering freezes the key in the same Safe transaction, unless the key is already
+  frozen until well after the delay (then it is scheduled alone); either way it must leave `FREEZE_MARGIN` [1 day]
+  between the time it becomes executable and the end of the freeze, and the Safe JSON says by when to act. When the
+  key's freeze is used up, it refuses (a correction must reset it first), and `NO_FREEZE=1` lowers unprotected.
+- `FREEZE_WINDOW` must be at least the timelock's delay plus `FREEZE_MARGIN` [1 day], or a frozen key's correction
+  cannot execute in time before the freeze ends; `deploy.sh`, `upgrade.sh` (whatever `ALLOW_CHANGES` says) and
+  `governance.sh update-delay` refuse otherwise. It is an immutable of the implementation: raising the delay beyond
+  it needs an upgrade too. A freeze has no counterpart that ends it: it runs out, or the key's
   correction ends it.
 - Licensing: MIT OR Apache-2.0, except the escrow contract and the verifier (GPL-3.0). Keep SPDX headers.

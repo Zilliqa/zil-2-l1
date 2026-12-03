@@ -42,6 +42,8 @@
 # whose execute reverts with BalanceChanged because a claim landed during the delay: its <expected> is fixed when it
 # is scheduled, and it could become executable again if a later correction restores that balance. Schedule a new
 # correction with the current amount as <expected>, and cancel the stale one with the same action, args and SALT.
+# Cancelling a lowering does not end its key's freeze: the key stays frozen until the freeze runs out, and the freeze
+# stays used up until a correction of the key executes (a later lowering needs one that keeps the amount first).
 #
 # Actions (the call the timelock makes):
 #   set-root <root.json>                        setRoot(root, total) from the merkle stage's root.json; once only
@@ -85,10 +87,12 @@
 # the escrow does not pay the proof it claimed with again (ProofAlreadyPaid).
 #
 # Environment: RPC (of the deployment's chain, which is checked), DEPLOYMENT (deploy.sh's JSON) [deployment.json];
-# DELAY, in seconds, for schedule: this operation's delay, at least the timelock's minimum delay (MIN_DELAY in
-# deploy.sh) and at most 30 days unless LONG_DELAY=1 [that minimum]; LONG_DELAY=1 also lets update-delay set more than
-# 30 days or not less than the escrow's freeze window, both refused otherwise; SALT [0x0…0]: a schedule and its execute must use the same, and repeating an identical
-# call needs a new one. For upgrade, the dry run's settings (upgrade.sh -h): FORK_PORT, KEYS, ALLOW_CHANGES. LIST, for set-entitlement: the migration list, as its published
+# DELAY, in seconds, for schedule: this operation's delay [the timelock's minimum delay], at least that minimum
+# (MIN_DELAY in deploy.sh) and at most 30 days unless LONG_DELAY=1; FREEZE_MARGIN, in seconds [86400, 1 day]: the time
+# left to execute a lowering before its key's freeze ends (see set-entitlement), and the margin update-delay keeps:
+# update-delay refuses a delay over 30 days, or one whose sum with FREEZE_MARGIN exceeds the escrow's freeze window,
+# unless LONG_DELAY=1; SALT [0x0…0]: a schedule and its execute must use the same, and repeating an identical call
+# needs a new one. For upgrade, the dry run's settings (upgrade.sh -h): FORK_PORT, KEYS, ALLOW_CHANGES. LIST, for set-entitlement: the migration list, as its published
 # files (a directory, as zil-snapshot merkle or fetch writes it) or as the list itself (snapshot.csv); ZIL_SNAPSHOT,
 # the binary that reads it and turns addresses into keys [../snapshot/target/release/zil-snapshot, built with cargo
 # build --release in snapshot/].
@@ -168,8 +172,11 @@ account_key() {   # <account> -> its key; prints the address and the key to stde
   if [[ $1 =~ ^0x[0-9a-fA-F]{64}$ ]]; then echo "$1"; return; fi
   [[ ! $1 =~ ^0x[0-9a-fA-F]{40}$ ]] || is_address "$1" "<account>"
   need_zil_snapshot
-  out=$("$ZIL_SNAPSHOT" key "$1" 2>/dev/null) \
-    || die "<account> is a key (0x + 64 hex digits), an address (0x…) or a legacy address (zil1…), not $1"
+  local err
+  err=$(mktemp)
+  out=$("$ZIL_SNAPSHOT" key "$1" 2>"$err") \
+    || { local why; why=$(grep -v '^\[' "$err" | tail -1); rm -f "$err"; die "<account> is a key (0x + 64 hex digits), an address (0x…) or a legacy address (zil1…), not $1${why:+ ($why)}"; }
+  rm -f "$err"
   echo "account $1: address $(echo "$out" | jq -r .address), key $(echo "$out" | jq -r .key)" >&2
   echo "$out" | jq -r .key
 }
@@ -177,8 +184,11 @@ list_leaf() {   # <key>: LEAF and PROOF, the key's leaf in LIST (0 and [] when i
   local out
   [ -n "${LIST:-}" ] || die "LIST is needed for set-entitlement: the key's leaf is looked up in the migration list"
   need_zil_snapshot
-  out=$("$ZIL_SNAPSHOT" proof "$1" "$LIST" --escrow "$ESCROW" --eth-rpc "$RPC" 2>/dev/null) \
-    || die "could not look $1 up in $LIST: is it the list whose root the escrow holds?"
+  local err
+  err=$(mktemp)
+  out=$("$ZIL_SNAPSHOT" proof "$1" "$LIST" --escrow "$ESCROW" --eth-rpc "$RPC" 2>"$err") \
+    || { local why; why=$(grep -v '^\[' "$err" | tail -1); rm -f "$err"; die "could not look $1 up in $LIST${why:+: $why}"; }
+  rm -f "$err"
   LEAF=$(echo "$out" | jq -r .amount)
   PROOF=$(echo "$out" | jq -c '.proof // []' | tr -d '"')
 }
@@ -199,7 +209,7 @@ check_correction() {   # <key> <expected>: see "set-entitlement" above (LEAF and
   [ "$(word "$expected")" = "$(word "$current")" ] \
     || die "<expected> is $expected, but the unclaimed amount of $key is $current now"
 }
-FREEZE_FIRST=0
+FREEZE_FIRST=0 DEADLINE=
 check_freeze() {   # <key> <expected> <amount> <delay>: a lowering is frozen during its delay (see "set-entitlement")
   local key=$1 until now window margin
   below "$3" "$2" || return 0
@@ -220,11 +230,13 @@ check_freeze() {   # <key> <expected> <amount> <delay>: a lowering is frozen dur
     [ $(($4 + margin)) -le "$window" ] \
       || die "a lowering's freeze lasts $window s, but its DELAY is $4 s: that leaves less than FREEZE_MARGIN ($margin s) to execute the correction before the freeze ends and the key can claim. Schedule it with a DELAY of at most $((window - margin)) s"
     FREEZE_FIRST=1
-    echo "a lowering: the key is frozen in the same Safe transaction, before the correction is scheduled; execute the correction within $((window - $4)) s after it becomes executable, before the freeze ends" >&2
+    DEADLINE="the correction must be executed within $((window - $4)) s after it becomes executable, before the key's freeze (set in this transaction) ends"
+    echo "a lowering: the key is frozen in the same Safe transaction, before the correction is scheduled; $DEADLINE" >&2
   elif [ "$until" -le $((now + $4 + margin)) ]; then
     die "a lowering of $key needs a freeze until well after its delay, but the key's freeze is used up (it ends $(when "$until")), and the escrow allows another freeze only after a correction of the key. Schedule and execute a correction that keeps the current amount first (set-entitlement <account> $2 $2; the key can claim during its delay), then this one; or NO_FREEZE=1 to lower it unprotected"
   else
-    echo "the key is frozen until $(when "$until"): the Safe's transaction must be mined before $(when $((until - $4 - margin))), and the correction executed before $(when "$until")" >&2
+    DEADLINE="the key is frozen until $(when "$until"): mine this Safe transaction before $(when $((until - $4 - margin))) and execute the correction before $(when "$until"), or the key can claim first"
+    echo "$DEADLINE" >&2
   fi
 }
 direct() {   # <sender for UNLOCKED> <calldata>: a call straight to the escrow, not through the timelock
@@ -254,7 +266,7 @@ case $1 in
     [ "$(escrow_call 'frozenUntil(bytes32)(uint64)' "$KEY")" = 0 ] \
       || die "$KEY's freeze is used up (frozen until $(when "$(escrow_call 'frozenUntil(bytes32)(uint64)' "$KEY")")); only a correction of the key allows another"
     echo "warning: this uses $KEY's only freeze until a correction of the key executes; to lower its entitlement, run schedule set-entitlement instead, which freezes the key in the same Safe transaction" >&2
-    if [ -n "${LIST:-}" ]; then
+    if [ -n "${LIST:-}" ] && [ "$(escrow_call 'root()(bytes32)')" != 0x0000000000000000000000000000000000000000000000000000000000000000 ]; then
       list_leaf "$KEY"
       [ "$LEAF" != 0 ] || [ "$(cast call --rpc-url "$RPC" "$ESCROW" 'overrideOf(bytes32)(uint256,bool)' "$KEY" | sed -n 2p)" = true ] \
         || echo "warning: $KEY is not in the list and has no correction: it has nothing to claim" >&2
@@ -266,6 +278,7 @@ case $1 in
     [ $# = 1 ] || usage "accept-admin takes no arguments"
     PENDING=$(cast call --rpc-url "$RPC" "$ESCROW" 'pendingDefaultAdmin()(address,uint48)' | sed -n 1p)
     [ "$PENDING" != 0x0000000000000000000000000000000000000000 ] || die "no pending admin"
+    echo "accept-admin: $PENDING takes over the admin role from $(escrow_call 'defaultAdmin()(address)'); the transaction must come from $PENDING" >&2
     direct "$PENDING" "$(cast calldata 'acceptDefaultAdminTransfer()')"
     echo "accept-admin: admin=$(escrow_call 'defaultAdmin()(address)')"
     exit 0 ;;
@@ -288,6 +301,8 @@ case $ACTION in
     [ $# = 3 ] || usage "set-entitlement takes three arguments: set-entitlement <account> <expected wei> <amount wei>"
     is_amount "$2" "<expected>"; is_amount "$3" "<amount>"
     KEY=$(account_key "$1")
+    [ "$(escrow_call 'root()(bytes32)')" != 0x0000000000000000000000000000000000000000000000000000000000000000 ] \
+      || die "the escrow has no root yet: corrections are scheduled once it is set"
     list_leaf "$KEY"
     [ "$PHASE" != schedule ] || check_correction "$KEY" "$2"
     echo "set-entitlement: $KEY from $(zil "$2") to $(zil "$3")" >&2
@@ -311,6 +326,7 @@ case $ACTION in
     [ $# = 1 ] || usage "update-delay takes one argument: update-delay <seconds>"
     is_seconds "$1" "<seconds>"
     FREEZE=$(escrow_call 'FREEZE_WINDOW()(uint64)')
+    is_seconds "${FREEZE_MARGIN:-86400}" FREEZE_MARGIN
     if [ "$PHASE" = schedule ] && [ "${LONG_DELAY:-0}" != 1 ]; then
       [ "$1" -le 2592000 ] || die "update-delay $1 s is more than 30 days: every later operation (unpause, upgrade, correction) would wait that long; LONG_DELAY=1 if that is intended"
       [ $(($1 + ${FREEZE_MARGIN:-86400})) -le "$FREEZE" ] || die "update-delay $1 s plus FREEZE_MARGIN ${FREEZE_MARGIN:-86400} s exceeds the escrow's freeze window of $FREEZE s: a frozen key's lowering could no longer execute before its freeze ends, which leaves lowerings unprotected until an upgrade; LONG_DELAY=1 if that is intended"
@@ -385,6 +401,9 @@ case $PHASE in
   execute)
     TX=$(cast calldata 'execute(address,uint256,bytes,bytes32,bytes32)' "$TARGET" 0 "$DATA" "$PREDECESSOR" "$SALT") ;;
   cancel)
+    if [ "$ACTION" = set-entitlement ] && [ "$(escrow_call 'frozenUntil(bytes32)(uint64)' "$KEY")" != 0 ]; then
+      echo "note: $KEY stays frozen until $(when "$(escrow_call 'frozenUntil(bytes32)(uint64)' "$KEY")") and its freeze stays used up: only an executed correction of the key resets it, so a later lowering needs a correction that keeps the current amount first" >&2
+    fi
     TX=$(cast calldata 'cancel(bytes32)' "$ID") ;;
   *) usage "unknown phase $PHASE" ;;
 esac
@@ -402,15 +421,16 @@ else
   [ "$PHASE" != schedule ] || echo "operation $ID becomes executable $DELAY s ($((DELAY / 3600)) h) after the Safe's transaction is mined (if mined now: from $(when $(( $(cast block --rpc-url "$RPC" latest -f timestamp) + DELAY )))); then run execute $SAME" >&2
   if [ -n "$FREEZE_TX" ]; then
     jq -n --arg escrow "$ESCROW" --arg freeze "$FREEZE_TX" --arg to "$TIMELOCK" --arg data "$TX" --arg id "$ID" \
-      --arg call "$DATA" --arg target "$TARGET" --arg safe "$SAFE" --argjson chainId "$CHAIN" \
+      --arg call "$DATA" --arg target "$TARGET" --arg safe "$SAFE" --argjson chainId "$CHAIN" --arg deadline "$DEADLINE" \
       '{note: "one Safe transaction of two calls, in this order (a batch, e.g. in the Safe app'"'"'s Transaction Builder): enter each call'"'"'s to, value and data; call and operationId are for information",
         chainId: $chainId, safe: $safe, calls: [{to: $escrow, value: "0", data: $freeze}, {to: $to, value: "0", data: $data}],
-        operationId: $id, call: {target: $target, data: $call}}'
+        operationId: $id, call: {target: $target, data: $call}} + (if $deadline == "" then {} else {deadline: $deadline} end)'
   else
     jq -n --arg to "$TIMELOCK" --arg data "$TX" --arg id "$ID" --arg call "$DATA" --arg target "$TARGET" --arg safe "$SAFE" \
-      --argjson chainId "$CHAIN" \
+      --argjson chainId "$CHAIN" --arg deadline "$DEADLINE" \
       '{note: "one Safe transaction from the Safe on this chain: enter to, value and data in the Safe app; call (what the timelock will call) and operationId are for information",
-        chainId: $chainId, safe: $safe, to: $to, value: "0", data: $data, operationId: $id, call: {target: $target, data: $call}}'
+        chainId: $chainId, safe: $safe, to: $to, value: "0", data: $data, operationId: $id, call: {target: $target, data: $call}}
+        + (if $deadline == "" then {} else {deadline: $deadline} end)'
   fi
   exit 0
 fi
