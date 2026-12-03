@@ -142,7 +142,7 @@ TOKEN=$(create $((NONCE + 3)) src/ZilToken.sol:ZilToken "$PROXY")
 # The four contracts exist. A check that fails below does not undo them, and running the script again repeats the checks.
 echo "deployed: timelock $TIMELOCK, implementation $IMPL, escrow $PROXY, token $TOKEN" >&2
 fail() {
-  echo "CHECK FAILED: $*. The four contracts exist, at the addresses above. Run this script again with the same settings: it creates nothing and repeats the checks. If the same check fails every time, the deployment is wrong: do not use it" >&2
+  echo "CHECK FAILED: $*. The four contracts exist, at the addresses above, and $OUT is not written. Run this script again with the same settings: it creates nothing and repeats the checks. If the same check fails every time, the deployment is wrong: do not use it. Find and fix the cause first (a new set would fail the same way), then remove $RECORD and run the script again: it deploys a new set, and these contracts stay unused" >&2
   exit 1
 }
 # the checks read what the transactions above wrote: wait until the RPC (possibly load-balanced, with a node that lags)
@@ -193,8 +193,16 @@ escrow_has() { call "$PROXY" 'hasRole(bytes32,address)(bool)' "$1" "$2"; }
 [ "$(call "$PROXY" 'getRoleAdmin(bytes32)(bytes32)' "$GUARDIAN")" = $ADMIN ] || fail "GUARDIAN_ROLE's admin role"
 IMPL_SLOT=0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
 [ "$(cast parse-bytes32-address "$(cast storage --rpc-url "$RPC" "$PROXY" $IMPL_SLOT)" | lower)" = "$(echo "$IMPL" | lower)" ] || fail implementation
-cast send -q --rpc-url "$RPC" --private-key "$DEPLOYER_KEY" "$IMPL" 'initialize(address,address)' "$DEPLOYER" "$DEPLOYER" 2>/dev/null \
-  && fail "implementation can be initialized"
+# the implementation itself refuses initialize: a simulated call reverts with InvalidInitialization() (0xf92ee8a9).
+# Nothing is sent, and an RPC error is not taken for that revert
+locked=0
+for _ in 1 2 3 4 5; do
+  out=$(cast call --rpc-url "$RPC" --from "$DEPLOYER" "$IMPL" 'initialize(address,address)' "$DEPLOYER" "$DEPLOYER" 2>&1) \
+    && fail "implementation can be initialized"
+  case "$out" in *f92ee8a9* | *InvalidInitialization*) locked=1; break ;; esac
+  sleep 2
+done
+[ $locked = 1 ] || fail "could not check that the implementation refuses initialize ($(echo "$out" | tr '\n' ' ' | cut -c1-200))"
 
 jq -n --arg timelock "$TIMELOCK" --arg escrow "$PROXY" --arg impl "$IMPL" --arg token "$TOKEN" --arg safe "$SAFE" \
   --argjson minDelay "$MIN_DELAY" --argjson window "$CLAIM_WINDOW" --argjson freeze "$FREEZE_WINDOW" \
@@ -204,5 +212,8 @@ jq -n --arg timelock "$TIMELOCK" --arg escrow "$PROXY" --arg impl "$IMPL" --arg 
 rm -f "$RECORD"
 
 if [ "${VERIFY:-0}" = 1 ]; then
-  RPC=$RPC DEPLOYMENT=$OUT "$HERE/verify.sh"
+  RPC=$RPC DEPLOYMENT=$OUT "$HERE/verify.sh" || {
+    echo "The deployment is complete and recorded in $OUT. Only publishing the source failed. Do not run this script again: run $HERE/verify.sh again, with the same RPC and ETHERSCAN_API_KEY and with DEPLOYMENT=$OUT" >&2
+    exit 1
+  }
 fi
