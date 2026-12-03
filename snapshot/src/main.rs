@@ -138,8 +138,11 @@ enum Cmd {
     },
     /// An account's entitlement and Merkle proof, rebuilt offline from the whole list: prints the root, the total,
     /// the account's key, amount and proof, and the calldata of a direct claim
+    /// An account's address and key (keccak256 of the 20-byte address), as JSON; ACCOUNT is a 0x… or zil1… address,
+    /// or a key (then the address is null)
+    Key { account: String },
     Proof {
-        /// address or key (keccak256(address))
+        /// address (0x… or zil1…) or key (keccak256(address))
         account: String,
         /// the list (a CSV file) or its published files (a directory, as `fetch` writes it)
         list: PathBuf,
@@ -329,7 +332,7 @@ async fn main() -> Result<()> {
     let c = Cfg { cli: Cli::parse(), local: OnceLock::new() };
     let out = c.out().to_path_buf();
     // the list tools (merkle, fetch, verify, proof) name their own files
-    if !matches!(c.cli.cmd, Cmd::Merkle { .. } | Cmd::Fetch { .. } | Cmd::Verify { .. } | Cmd::Proof { .. }) {
+    if !matches!(c.cli.cmd, Cmd::Merkle { .. } | Cmd::Fetch { .. } | Cmd::Verify { .. } | Cmd::Proof { .. } | Cmd::Key { .. }) {
         std::fs::create_dir_all(&out)?;
     }
     let t0 = Instant::now();
@@ -398,6 +401,12 @@ async fn main() -> Result<()> {
         Cmd::Verify { dir, escrow, eth_rpc } => {
             merkle::verify_cmd(dir, eth_rpc.as_deref().zip(escrow.as_deref())).await?;
             None
+        }
+        Cmd::Key { account } => {
+            let address = if account.trim().len() == 66 { None } else { Some(list::address_of(account)?) };
+            let json = serde_json::json!({"address": address.map(|a| a.to_string()), "key": list::key_of(account)?.to_string()});
+            println!("{json}");
+            return Ok(());
         }
         Cmd::Proof { account, list, expect_sha256, zkp_calldata, escrow, eth_rpc } => {
             let onchain = eth_rpc.as_deref().zip(escrow.as_deref());

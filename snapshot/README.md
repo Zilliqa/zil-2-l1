@@ -172,6 +172,9 @@ Holders check the published list with the same binary, which needs neither a che
   also compares the root with the escrow's, and the total with the one that root was set with (the escrow's `RootSet`
   event; its `outstanding` moves with every claim); it is the only online option. It fails on any difference and
   takes about 2 s for the test compilation.
+- `key <account>`, offline: an account's address and key (keccak256 of its 20-byte address), as JSON. The account
+  is a `0x…` address, a legacy `zil1…` address (bech32, checksum checked) or a key. Every command that takes an
+  account, such as `proof`, takes the same forms.
 - `proof <address|key> <dir|snapshot.csv>`, offline: rebuilds the tree from the fetched files or from the list itself
   and prints the root, the total, the account's key, entitlement and proof, and the calldata of a direct claim
   (`claim(uint256,bytes32[])`), which pays the account that sends it. The output is JSON, for `jq`. With the list

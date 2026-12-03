@@ -10,10 +10,12 @@
 #      without sinking it), ZK proof
 #      and a correction raced by the ZK claim, which must revert and is then cancelled; after a correction up for
 #      the legacy account the proof that was paid is refused, and only a new proof for another destination is paid (in 6)
-#   5. corrections: up after a claim, down for an unclaimed key of the real list, and an entitlement for a key that is
-#      not in the list; governance.sh refuses to schedule a correction that does not match the key's entitlement; the
-#      Safe freezes one key at once, which cannot claim until its correction down has waited for the delay; the Safe
-#      pauses the claims at once, and unpausing waits for the timelock's delay
+#   5. corrections, named by key, 0x… or zil1… address: up after a claim, down for an unclaimed key of the real list
+#      (frozen in the same transaction), and an entitlement for a key that is not in the list; governance.sh refuses a
+#      correction that does not match the key's entitlement, a malformed account and a correction without the list, and
+#      gives the Safe a lowering as one transaction of the freeze and the schedule; a frozen key cannot claim until its
+#      correction down has waited for the delay, and a key whose freeze ran out refuses a lowering; the Safe pauses the
+#      claims at once, and unpausing waits for the timelock's delay
 #   6. the relayer (its default 1000 ZIL minimum) against the same chain: claims wait while the base fee is above
 #      the gas ceiling, then while the escrow is paused, and go out together once it is unpaused (one Multicall3
 #      batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
@@ -82,11 +84,13 @@ A_SOURCE_HALF=1500000000000000000000 RAISE=100000000000000000000 A_DIRECT_RAISED
 A_SOURCE_RAISE=1200000000000000000000   # above the relayer's minimum
 # the relayer's default minimum is 1000 ZIL: two claims above it, one just below
 A_RELAYED=1500000000000000000000 A_RELAYED2=1600000000000000000000 A_SMALL=999000000000000000000
+# the claim app's zil1 test vector, in the list as 0x…: its corrections are scheduled with the zil1 address
+VECTOR=0x680ffaeb3f8d74072d1a202d57ac8df8fada5fdf VECTOR_ZIL1=zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9z A_VECTOR=1234000000000000000000
 
 step "1. rehearsal list and Merkle tree"
 (cd "$SNAPSHOT" && cargo build --release --locked -q)
 ZS=$SNAPSHOT/target/release/zil-snapshot
-{ cat "$LIST"; printf '%s,%s\n' "$SIGNER" $A_SIGNER "$DIRECT" $A_DIRECT "$SOURCE" $A_SOURCE "$RELAYED" $A_RELAYED "$RELAYED2" $A_RELAYED2 "$SMALL" $A_SMALL; } \
+{ cat "$LIST"; printf '%s,%s\n' "$VECTOR" $A_VECTOR "$SIGNER" $A_SIGNER "$DIRECT" $A_DIRECT "$SOURCE" $A_SOURCE "$RELAYED" $A_RELAYED "$RELAYED2" $A_RELAYED2 "$SMALL" $A_SMALL; } \
   > "$WORK/list.csv"
 "$ZS" merkle "$WORK/list.csv" "$WORK/merkle"
 proof() { "$ZS" proof "$1" "$WORK/list.csv"; }
@@ -169,7 +173,8 @@ fi
 step "4c. a correction scheduled now, before the ZK claim below lands: executing it must revert"
 SOURCE_KEY=$(cast keccak "$SOURCE")
 SOURCE_PROOF=$(proof "$SOURCE" | jq -c .proof)
-SALT=0x$(printf '%064x' 1) gov schedule set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF $A_SOURCE "$SOURCE_PROOF"
+# NO_FREEZE=1: a lowering left unfrozen on purpose, so that the claim below can outrun it
+SALT=0x$(printf '%064x' 1) NO_FREEZE=1 gov schedule set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF
 
 step "4d. ZK claim (the ZKP app's proof, domain 1), its calldata from zil-snapshot proof --zkp-calldata"
 # one argument per line; cast annotates large numbers ("123 [1.2e2]"), which calldata does not take
@@ -186,18 +191,18 @@ send "claim: ZK proof" $RELAYER_KEY "$ESCROW" "$TOOL_ZK"
 [ "$(balance "$DESTINATION")" = $A_SOURCE ] || fail "ZK destination paid $(balance "$DESTINATION")"
 
 warp 3600
-RACED=$(SALT=0x$(printf '%064x' 1) "$HERE/governance.sh" execute set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF $A_SOURCE "$SOURCE_PROOF" | jq -r .data)
+RACED=$(SALT=0x$(printf '%064x' 1) LIST=$WORK/merkle "$HERE/governance.sh" execute set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF 2>/dev/null | jq -r .data)
 OUTCOME=$(cast call --rpc-url "$RPC" --from "$SAFE" "$(jq -r .timelock "$DEPLOYMENT")" "$RACED" 2>&1) \
   && fail "the correction would execute after the claim it raced"
 echo "$OUTCOME" | grep -q "$(cast sig 'BalanceChanged(uint256)')" || fail "the raced correction reverted for another reason: $OUTCOME"
-SALT=0x$(printf '%064x' 1) SEND_KEY=$SAFE_KEY "$HERE/governance.sh" cancel set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF \
-  $A_SOURCE "$SOURCE_PROOF" | grep -q '(none)$' || fail "the stale correction was not cancelled"
+SALT=0x$(printf '%064x' 1) LIST=$WORK/merkle SEND_KEY=$SAFE_KEY "$HERE/governance.sh" cancel set-entitlement "$SOURCE_KEY" \
+  $A_SOURCE $A_SOURCE_HALF 2>/dev/null | grep -q '(none)$' || fail "the stale correction was not cancelled"
 echo "the raced correction reverts with BalanceChanged(0) and is cancelled"
 
 step "4e. a correction up for the legacy account: the proof that was paid is refused"
-SALT=0x$(printf '%064x' 4) gov schedule set-entitlement "$SOURCE_KEY" 0 $A_SOURCE_RAISE
+SALT=0x$(printf '%064x' 4) gov schedule set-entitlement "$SOURCE" 0 $A_SOURCE_RAISE
 warp 3600
-SALT=0x$(printf '%064x' 4) gov execute set-entitlement "$SOURCE_KEY" 0 $A_SOURCE_RAISE
+SALT=0x$(printf '%064x' 4) gov execute set-entitlement "$SOURCE" 0 $A_SOURCE_RAISE
 [ "$(call "$ESCROW" 'proofPaid(uint256[4])(bool)' "${ZK[3]}")" = true ] || fail "the paid proof is not recorded"
 # anyone can send the paid proof again, with the leaf or, now that the key has an override, without it
 for RESENT in "$TOOL_ZK" "$(cast calldata 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4],uint256,bytes32[])' "${ZK[@]}" 0 '[]')"; do
@@ -212,21 +217,23 @@ echo "the correction is owed; the paid proof reverts with ProofAlreadyPaid, the 
 
 step "5a. correction up after a claim, claimed without a proof"
 DIRECT_KEYHASH=$(cast keccak "$DIRECT")
-gov schedule set-entitlement "$DIRECT_KEYHASH" 0 $RAISE
+gov schedule set-entitlement "$DIRECT" 0 $RAISE
 warp 3600
-gov execute set-entitlement "$DIRECT_KEYHASH" 0 $RAISE
+gov execute set-entitlement "$DIRECT" 0 $RAISE
 send "claim: direct, override (no proof)" $DIRECT_KEY "$ESCROW" "$(cast calldata 'claim(uint256,bytes32[])' 0 '[]')"
 [ "$(balance "$DIRECT")" = $A_DIRECT_RAISED ] || fail "raise not paid"
 
-step "5b. correction down for an unclaimed key of the real list"
+step "5b. correction down for an unclaimed key of the real list: frozen in the same transaction"
 ROW=$(sed -n "$(( $(wc -l < "$LIST") / 2 ))p" "$LIST")
 KEY=$(echo "$ROW" | cut -d, -f1) AMOUNT=$(echo "$ROW" | cut -d, -f2)
 case ${#KEY} in 42) KEY=$(cast keccak "$KEY") ;; esac
 P=$(proof "$KEY" | jq -c .proof)
 BEFORE=$(call "$ESCROW" 'outstanding()(uint256)')
-SALT=0x$(printf '%064x' 2) gov schedule set-entitlement "$KEY" "$AMOUNT" 1 "$AMOUNT" "$P"
+SALT=0x$(printf '%064x' 2) gov schedule set-entitlement "$KEY" "$AMOUNT" 1
+[ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$KEY")" -gt "$(cast block --rpc-url "$RPC" latest -f timestamp)" ] \
+  || fail "the lowering's key was not frozen"
 warp 3600
-SALT=0x$(printf '%064x' 2) gov execute set-entitlement "$KEY" "$AMOUNT" 1 "$AMOUNT" "$P"
+SALT=0x$(printf '%064x' 2) gov execute set-entitlement "$KEY" "$AMOUNT" 1
 [ "$(call "$ESCROW" 'claimable(bytes32,uint256,bytes32[])(uint256)' "$KEY" "$AMOUNT" "$(echo "$P" | tr -d '"')")" = 1 ] || fail "lowered amount"
 python3 -c "import sys; b,a,n=map(int,sys.argv[1:]); sys.exit(0 if b-a==n-1 else 1)" "$BEFORE" "$(call "$ESCROW" 'outstanding()(uint256)')" "$AMOUNT" \
   || fail "outstanding after the reduction"
@@ -247,36 +254,49 @@ refused() {   # <governance.sh's reason> <set-entitlement args>: scheduling the 
   out=$(gov schedule set-entitlement "$@" 2>&1) && fail "a correction was scheduled that must be refused: $reason"
   echo "$out" | grep -q "$reason" || fail "a correction was refused, but not because '$reason': $out"
 }
-# RELAYED2 is in the list and has not claimed. Without its leaf the correction would replace the leaf and leave its
-# amount in outstanding; with 0 as <expected> it would execute once RELAYED2 has claimed, on top of the claim.
-RELAYED2_KEYHASH=$(cast keccak "$RELAYED2") RELAYED2_PROOF=$(proof "$RELAYED2" | jq -c .proof)
-refused "is in the list with $A_RELAYED2" "$RELAYED2_KEYHASH" 0 $RAISE
-refused "the unclaimed amount of $RELAYED2_KEYHASH is $A_RELAYED2 now" "$RELAYED2_KEYHASH" 0 $RAISE $A_RELAYED2 "$RELAYED2_PROOF"
-refused "are not the leaf of $RELAYED2_KEYHASH" "$RELAYED2_KEYHASH" $A_RELAYED $RAISE $A_RELAYED "$RELAYED2_PROOF"
-# without the list, nothing shows that a key without an override is not in it
-REFUSAL=$(env -u LIST SEND_KEY=$SAFE_KEY "$HERE/governance.sh" schedule set-entitlement "$RELAYED2_KEYHASH" 0 $RAISE 2>&1) \
-  && fail "a correction without a leaf was scheduled without the list"
+# RELAYED2 is in the list and has not claimed: with 0 as <expected> the correction would execute once RELAYED2 has
+# claimed, on top of the claim
+RELAYED2_KEYHASH=$(cast keccak "$RELAYED2")
+refused "the unclaimed amount of $RELAYED2_KEYHASH is $A_RELAYED2 now" "$RELAYED2" 0 $RAISE
+refused "<account> is a key" 0x1234 0 $RAISE
+refused "<account> is a key" zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9q 0 $RAISE   # bad checksum
+# the key's leaf comes from the list: without it, nothing is scheduled
+REFUSAL=$(env -u LIST SEND_KEY=$SAFE_KEY "$HERE/governance.sh" schedule set-entitlement "$RELAYED2" $A_RELAYED2 $RAISE 2>&1) \
+  && fail "a correction was scheduled without the list"
 echo "$REFUSAL" | grep -q "LIST is needed" || fail "a correction without the list was refused for another reason: $REFUSAL"
-echo "the added key is paid; a listed key's correction is refused without its leaf, with 0 as expected and with another leaf"
+# for the Safe, a lowering of an unfrozen key is one transaction of two calls: the freeze, then the schedule
+BATCH=$(LIST=$WORK/merkle "$HERE/governance.sh" schedule set-entitlement "$RELAYED2" $A_RELAYED2 $RAISE 2>/dev/null)
+[ "$(echo "$BATCH" | jq -r '.calls | length')" = 2 ] \
+  && [ "$(echo "$BATCH" | jq -r '.calls[0].data')" = "$(cast calldata 'freeze(bytes32)' "$RELAYED2_KEYHASH")" ] \
+  && [ "$(echo "$BATCH" | jq -r '.calls[1].to' | tr 'A-F' 'a-f')" = "$(jq -r .timelock "$DEPLOYMENT" | tr 'A-F' 'a-f')" ] \
+  || fail "a lowering for the Safe is not the freeze and the schedule in one transaction: $BATCH"
+echo "the added key is paid; a correction with the wrong expected amount, a malformed account or no list is refused; a lowering for the Safe is a freeze and a schedule in one transaction"
 
-step "5d. the Safe freezes one key at once (guardian): it cannot claim before its correction down has waited for the delay"
+step "5d. a frozen key cannot claim before its correction down has waited for the delay; a used-up freeze refuses a lowering"
 # SMALL is in the list and has not claimed; without the freeze it could claim its leaf during the correction's delay
 SMALL_KEYHASH=$(cast keccak "$SMALL") SMALL_PROOF=$(proof "$SMALL" | jq -c .proof) A_SMALL_LOWERED=1000000000000000000
 SMALL_CLAIM=$(proof "$SMALL" | jq -r .directClaimCalldata)
-gov freeze "$SMALL_KEYHASH"
-[ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$SMALL_KEYHASH")" = $(( $(cast block --rpc-url "$RPC" latest -f timestamp) + 10800 )) ] \
+# the lowering freezes the key in the same transaction as its schedule
+SALT=0x$(printf '%064x' 3) gov schedule set-entitlement "$SMALL" $A_SMALL $A_SMALL_LOWERED
+[ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$SMALL_KEYHASH")" -ge $(( $(cast block --rpc-url "$RPC" latest -f timestamp) + 10800 - 5 )) ] \
   || fail "the key is not frozen for the freeze window"
-SALT=0x$(printf '%064x' 3) gov schedule set-entitlement "$SMALL_KEYHASH" $A_SMALL $A_SMALL_LOWERED $A_SMALL "$SMALL_PROOF"
 FROZEN=$(cast call --rpc-url "$RPC" --from "$SMALL" "$ESCROW" "$SMALL_CLAIM" 2>&1) && fail "a frozen key's claim would go through"
 echo "$FROZEN" | grep -q "$(cast sig 'KeyFrozen(uint64)')" || fail "the frozen key's claim reverted for another reason: $FROZEN"
 gov freeze "$SMALL_KEYHASH" 2>/dev/null && fail "the key was frozen a second time"
 warp 3600
-SALT=0x$(printf '%064x' 3) gov execute set-entitlement "$SMALL_KEYHASH" $A_SMALL $A_SMALL_LOWERED $A_SMALL "$SMALL_PROOF"
+SALT=0x$(printf '%064x' 3) gov execute set-entitlement "$SMALL" $A_SMALL $A_SMALL_LOWERED
 [ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$SMALL_KEYHASH")" = 0 ] || fail "the correction did not end the freeze"
 cast send -q --rpc-url "$RPC" --private-key $SMALL_KEY "$ESCROW" 'claim(uint256,bytes32[])' 0 '[]' >/dev/null \
   || fail "the corrected key's claim reverted"
 [ "$(balance "$SMALL")" = $A_SMALL_LOWERED ] || fail "the frozen key was paid $(balance "$SMALL"), not the corrected amount"
 echo "the frozen key cannot claim its leaf; after the delay its correction executes, ends the freeze, and it is paid the lowered amount"
+# VECTOR, by its zil1 address: frozen by itself, its freeze runs out without a correction, so a lowering is refused
+gov freeze "$VECTOR_ZIL1"
+warp 10801
+REFUSAL=$(SEND_KEY=$SAFE_KEY LIST=$WORK/merkle "$HERE/governance.sh" schedule set-entitlement "$VECTOR_ZIL1" $A_VECTOR 1 2>&1) \
+  && fail "a lowering was scheduled although the key's freeze is used up"
+echo "$REFUSAL" | grep -q "freeze is used up" || fail "the lowering was refused for another reason: $REFUSAL"
+echo "a key whose freeze ran out without a correction: its lowering is refused (a correction must come first)"
 
 step "5e. the Safe pauses the claims at once (guardian); they resume only through the timelock, in 6"
 gov pause
