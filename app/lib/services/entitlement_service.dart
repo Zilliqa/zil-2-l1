@@ -42,9 +42,12 @@ class Entitlement {
 }
 
 abstract interface class EntitlementReader {
-  /// The entitlement of [account]. With [proof], the ZKP app's calldata of a legacy account's claim, it also says
-  /// whether the escrow has paid that proof.
+  /// The account's entitlement: its leaf, checked against the escrow's root, and the escrow's state. With [proof],
+  /// the ZKP app's calldata of a legacy account's claim, it also says whether the escrow has paid that proof.
   Future<Entitlement> fetch({required String account, LegacyClaimCalldata? proof});
+
+  /// The leaf a claim of the account carries, from the list files alone (no RPC): null for a key not in the list.
+  Future<LeafProof?> leaf({required String account});
 
   void dispose();
 }
@@ -93,23 +96,20 @@ class EntitlementService implements EntitlementReader {
     final results = await Future.wait([
       _call('0x$_rootSelector'),
       _call('0x$_overrideSelector${MerkleProof.toHex(key).substring(2)}'),
-      _bundle.loadString('merkle/shards/$shard.csv'),
-      _top == null ? _bundle.loadString('merkle/top.txt') : Future.value(''),
       _call('0x$_pausedSelector'),
       if (proof != null) _call('0x$_proofPaidSelector${proof.publicInputs}'),
     ]);
-    final paused = BigInt.parse(results[4].substring(2), radix: 16) != BigInt.zero;
-    final proofPaid = proof != null && BigInt.parse(results[5].substring(2), radix: 16) != BigInt.zero;
+    final paused = BigInt.parse(results[2].substring(2), radix: 16) != BigInt.zero;
+    final proofPaid = proof != null && BigInt.parse(results[3].substring(2), radix: 16) != BigInt.zero;
     final root = MerkleProof.fromHex(results[0]);
     if (root.every((b) => b == 0)) {
       throw StateError('Claims are not open yet: the escrow has no root.');
     }
-    final top = _top ?? MerkleProof.parseTop(results[3]);
+    final top = await _loadTop();
     if (MerkleProof.toHex(MerkleProof.rootOf(top)) != MerkleProof.toHex(root)) {
       throw StateError('The app\'s list files do not match the escrow\'s root.');
     }
-    _top = top;
-    final leaf = MerkleProof.prove(key: key, shardCsv: results[2], shardRoots: top);
+    final leaf = await _leafOf(key);
 
     final override = MerkleProof.fromHex(results[1]);
     if (override.length != 64) {
@@ -136,6 +136,20 @@ class EntitlementService implements EntitlementReader {
       breakdown: breakdown,
     );
   }
+
+  @override
+  Future<LeafProof?> leaf({required String account}) => _leafOf(MerkleProof.accountKey(account));
+
+  Future<LeafProof?> _leafOf(Uint8List key) async {
+    final shard = MerkleProof.shardName(MerkleProof.shardOf(key));
+    final top = await _loadTop();
+    final shardCsv = await _bundle.loadString('merkle/shards/$shard.csv');
+    return MerkleProof.prove(key: key, shardCsv: shardCsv, shardRoots: top);
+  }
+
+  /// The shard roots of the top file, read once.
+  Future<List<Uint8List>> _loadTop() async =>
+      _top ??= MerkleProof.parseTop(await _bundle.loadString('merkle/top.txt'));
 
   /// The entry's breakdown from `merkle/components/<shard>.csv`; null when it has none, and when the app was built
   /// without the components files (the lookup does not depend on them).

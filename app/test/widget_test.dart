@@ -285,8 +285,9 @@ void main() {
     expect(find.text('To'), findsOneWidget);
     expect(find.text('Entitlement'), findsOneWidget);
     expect(find.text('1000000000000000000 wei (1 ZIL)'), findsOneWidget);
-    // read for the claim (the leaf) and on the confirmation (the entitlement)
-    expect(entitlements.accounts, everyElement('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'));
+    // the leaf read for the claim, and the entitlement on the confirmation
+    expect(entitlements.leafAccounts, everyElement('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'));
+    expect(entitlements.accounts, ['0xabcdefabcdefabcdefabcdefabcdefabcdefabcd']);
     expect(find.text(ClaimCalldata.encodeDirect(leaf: _leaf)), findsOneWidget);
 
     await tester.tap(find.text('Continue'));
@@ -652,6 +653,15 @@ class _FakeEntitlementReader implements EntitlementReader {
   Future<Entitlement> fetch({required String account, LegacyClaimCalldata? proof}) async {
     accounts.add(account);
     return Entitlement(claimable: _leaf.amount, leaf: _leaf, overridden: false);
+  }
+
+  /// The accounts whose leaf was read for a claim's calldata.
+  final List<String> leafAccounts = [];
+
+  @override
+  Future<LeafProof?> leaf({required String account}) async {
+    leafAccounts.add(account);
+    return _leaf;
   }
 
   @override

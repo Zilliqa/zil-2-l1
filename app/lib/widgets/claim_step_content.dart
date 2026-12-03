@@ -263,7 +263,7 @@ class _UserInputsStep extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 10),
-          if (flow.legacyCalldataError case final error?)
+          if (flow.legacyCalldataError ?? flow.legacyLeafError case final error?)
             Text(
               error,
               style: const TextStyle(color: Color(0xFFB3261E), height: 1.45),
@@ -271,6 +271,11 @@ class _UserInputsStep extends StatelessWidget {
           else if (flow.legacyCalldata.trim().isEmpty)
             const Text(
               'Calldata is required to continue.',
+              style: TextStyle(color: ClaimColors.mutedInk),
+            )
+          else if (flow.isLoadingLegacyLeaf)
+            const Text(
+              'Reading the migration list...',
               style: TextStyle(color: ClaimColors.mutedInk),
             )
           else
@@ -296,7 +301,7 @@ class _UserInputsStep extends StatelessWidget {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 ),
                 SizedBox(width: 10),
-                Text('Reading your entitlement...'),
+                Text('Reading the migration list...'),
               ],
             ),
           ],
@@ -392,10 +397,31 @@ class _EntitlementSummary extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final value = switch ((flow.entitlement, flow.entitlementError)) {
-      (final entitlement?, _) =>
+    // information only: the claim's calldata does not depend on it, and an error here does not stop the claim
+    if (flow.entitlementError case final error?) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 11),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(
+              width: 140,
+              child: Text('Entitlement', style: TextStyle(color: ClaimColors.mutedInk)),
+            ),
+            Expanded(
+              child: Text(
+                error,
+                key: const Key('entitlement-error'),
+                style: const TextStyle(color: Color(0xFFB3261E), height: 1.45),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    final value = switch (flow.entitlement) {
+      final entitlement? =>
         '${entitlement.claimable} wei (${NetworkBalance.success(entitlement.claimable).formattedAmount('ZIL')})',
-      (_, final error?) => 'Unavailable: $error',
       _ when flow.isLoadingEntitlement => 'Loading entitlement...',
       _ => 'Not loaded',
     };
@@ -517,7 +543,7 @@ class _InstructionsStep extends StatelessWidget {
           const SizedBox(height: 12),
           SelectableText(
             flow.submittedToRelayer
-                ? 'The relayer accepted your claim and will submit it. If your ZIL does not arrive, look the account up under "Check an address" on the overview page and, if it is still claimable, submit the claim again.'
+                ? 'The relayer accepted your claim and will submit it. If your ZIL does not arrive after 24-hours, look the account up under "Check an address" on the overview page and, if it is still claimable, submit the claim again.'
                 : 'Transaction submitted. Hash: $txHash',
             style: const TextStyle(color: Color(0xFF218652), height: 1.45),
           ),

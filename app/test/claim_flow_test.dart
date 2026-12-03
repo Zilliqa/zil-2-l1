@@ -92,17 +92,28 @@ class _Entitlements implements EntitlementReader {
 
   /// The escrow has paid every proof it is asked about.
   bool proofsPaid = false;
+  final leafAccounts = <String>[];
+  /// What the entitlement query throws, as when the RPC is down or the escrow has no root yet.
+  Object? fetchError;
+  /// What the account can claim; the claim's leaf does not depend on it.
+  BigInt? claimable;
   @override
   Future<Entitlement> fetch({required String account, LegacyClaimCalldata? proof}) async {
     accounts.add(account.toLowerCase());
     proofs.add(proof);
+    if (fetchError case final error?) throw error;
     return Entitlement(
-      claimable: _leaf.amount,
+      claimable: claimable ?? _leaf.amount,
       leaf: _leaf,
-      overridden: false,
+      overridden: claimable != null,
       paused: paused,
       proofPaid: proof != null && proofsPaid,
     );
+  }
+  @override
+  Future<LeafProof?> leaf({required String account}) async {
+    leafAccounts.add(account.toLowerCase());
+    return _leaf;
   }
   @override
   void dispose() {}
@@ -170,8 +181,8 @@ void main() {
     await _settle();
 
     expect(wallet.typedData, isNull);
-    expect(entitlements.accounts, [_signer]);
-    expect(entitlements.proofs, [null]);
+    expect(entitlements.leafAccounts, [_signer]);
+    expect(entitlements.accounts, isEmpty);
     expect(flow.individualCalldata, ClaimCalldata.encodeDirect(leaf: _leaf));
 
     flow.continueFlow(); // confirmation: the entitlement from the list files
@@ -219,12 +230,81 @@ void main() {
     });
   });
 
+  test('the calldata does not depend on the entitlement, and a failed entitlement query only shows an error', () async {
+    final (flow, wallet, entitlements, _) = await _connected(_signer);
+    entitlements.fetchError = StateError('RPC returned HTTP 503.');
+    flow.continueFlow(); // account type: individual
+    flow.continueFlow(); // calldata: the leaf alone, no entitlement query
+    await _settle();
+    expect(entitlements.accounts, isEmpty);
+    expect(flow.individualCalldataError, isNull);
+    expect(flow.individualCalldata, ClaimCalldata.encodeDirect(leaf: _leaf));
+    flow.continueFlow(); // confirmation
+    await _settle();
+    expect(flow.entitlement, isNull);
+    expect(flow.entitlementError, contains('RPC returned HTTP 503.'));
+    expect(flow.canContinue, isTrue);
+    flow.continueFlow(); // submission
+    await _settle();
+    await flow.submitWithWallet();
+    expect(flow.submissionError, isNull);
+    expect(wallet.sentData, ClaimCalldata.encodeDirect(leaf: _leaf));
+  });
+
+  testWidgets('the confirmation shows a failed entitlement query as an error, next to the calldata', (tester) async {
+    late ClaimFlowService flow;
+    await tester.runAsync(() async {
+      final (connected, _, entitlements, _) = await _connected(_signer);
+      flow = connected;
+      entitlements.fetchError = StateError('RPC returned HTTP 503.');
+      flow.continueFlow(); // account type: individual
+      flow.continueFlow(); // calldata
+      await _settle();
+      flow.continueFlow(); // confirmation
+      await _settle();
+    });
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SingleChildScrollView(child: ClaimStepContent(step: flow.currentStep, flow: flow))),
+    ));
+    expect(find.byKey(const Key('entitlement-error')), findsOneWidget);
+    expect(find.textContaining('RPC returned HTTP 503.'), findsOneWidget);
+    expect(find.text(ClaimCalldata.encodeDirect(leaf: _leaf)), findsOneWidget);
+  });
+
+  test('an account with nothing left to claim still gets its calldata', () async {
+    final (flow, _, entitlements, _) = await _connected(_signer);
+    entitlements.claimable = BigInt.zero;
+    flow.continueFlow(); // account type: individual
+    flow.continueFlow(); // calldata
+    await _settle();
+    expect(flow.individualCalldataError, isNull);
+    expect(flow.individualCalldata, ClaimCalldata.encodeDirect(leaf: _leaf));
+    expect(flow.canContinue, isTrue);
+  });
+
+  test('a legacy claim\'s calldata does not depend on the entitlement either', () async {
+    final (flow, _, entitlements, _) = await _connected(_destination);
+    entitlements.fetchError = StateError('Claims are not open yet: the escrow has no root.');
+    flow.selectAccountType(ClaimAccountType.legacy);
+    flow.continueFlow(); // account type
+    flow.updateLegacyCalldata(_zkpAppCalldata);
+    await _settle();
+    expect(flow.canContinue, isTrue);
+    flow.continueFlow(); // calldata
+    flow.continueFlow(); // confirmation
+    await _settle();
+    expect(flow.entitlementError, contains('the escrow has no root'));
+    expect(flow.submissionCalldata, ClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf));
+  });
+
   test('a legacy account submits the ZKP app proof with its source account\'s leaf', () async {
     final (flow, wallet, entitlements, _) = await _connected(_destination);
     flow.selectAccountType(ClaimAccountType.legacy);
     flow.continueFlow(); // account type
     flow.updateLegacyCalldata(_zkpAppCalldata);
     expect(flow.legacyCalldataError, isNull);
+    await _settle(); // the source's leaf, from the list files
+    expect(entitlements.leafAccounts, [_source]);
     flow.continueFlow(); // calldata
     flow.continueFlow(); // confirmation: the source's entitlement
     await _settle();
@@ -252,6 +332,7 @@ void main() {
       flow.selectAccountType(ClaimAccountType.legacy);
       flow.continueFlow(); // account type
       flow.updateLegacyCalldata(_zkpAppCalldata);
+      await _settle(); // the source's leaf, from the list files
       flow.continueFlow(); // calldata
       flow.continueFlow(); // confirmation: the source's entitlement, and whether its proof has been paid
       await _settle();
@@ -292,6 +373,7 @@ void main() {
       flow.selectAccountType(ClaimAccountType.legacy);
       flow.continueFlow(); // account type
       flow.updateLegacyCalldata(_zkpAppCalldata);
+      await _settle(); // the source's leaf, from the list files
       flow.continueFlow(); // calldata
       flow.continueFlow(); // confirmation: the entitlement is being read
       flow.continueFlow(); // submission, before it arrived
@@ -355,6 +437,7 @@ void main() {
     flow.selectAccountType(ClaimAccountType.legacy);
     flow.continueFlow(); // account type
     flow.updateLegacyCalldata(_zkpAppCalldata);
+    await _settle();
     flow.continueFlow(); // calldata
     flow.continueFlow(); // confirmation: the source's entitlement
     await _settle();
