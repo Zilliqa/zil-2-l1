@@ -31,7 +31,7 @@ tool refuses a checkpoint whose block is not the snapshot block or whose hash di
 The state is checked too: the `checkpoint` stage recomputes the state root from `state.bincode` (every account's
 storage trie, checked against the storage root the account records, then the account trie) and refuses a file whose
 root is not the database's state root of that block; the stages that read contract state from the file refuse one
-the `checkpoint` stage has not checked (`out/CHECKPOINT` records the file, its SHA-256 and its state root; a rerun
+the `checkpoint` stage has not checked (`out/CHECKPOINT` records the file, its SHA-256, its state root and whether `accounts.tsv` was decoded from it; a rerun
 hashes the file again and checks it again unless both match). So the state file need not be trusted beyond the
 database's block, whoever made it (a zq2 checkpoint or an export), and anyone can check it against the block's public
 state root: recompute its root (`state-root` below) and compare it with the one a block explorer or any node shows
