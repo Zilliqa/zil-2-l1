@@ -186,11 +186,14 @@ class ClaimFlowService extends ChangeNotifier {
     _walletError = null;
     notifyListeners();
 
+    var linked = false;
     try {
       final account = await _walletConnector.connect(wallet.id);
       if (_isDisposed || attempt != _connectionAttempt) return;
+      linked = true;
       if (account == null || account.isEmpty) {
         _walletError = 'The wallet did not return an EVM account.';
+        _endUnusedSession(wallet);
         return;
       }
 
@@ -221,12 +224,21 @@ class ClaimFlowService extends ChangeNotifier {
     } catch (error) {
       if (_isDisposed || attempt != _connectionAttempt) return;
       _walletError = 'Wallet connection failed: $error';
+      if (linked) _endUnusedSession(wallet);
     } finally {
       if (!_isDisposed && attempt == _connectionAttempt) {
         _isConnecting = false;
         notifyListeners();
       }
     }
+  }
+
+  /// A WalletConnect session that the app could not use (the wrong chain, no account) stays open, and linking again
+  /// would resume it without the QR code: end it, so that the next attempt pairs afresh. A browser wallet keeps its
+  /// permission, as before.
+  void _endUnusedSession(WalletOption wallet) {
+    if (!wallet.isWalletConnect) return;
+    unawaited(_walletConnector.revokePermissions().catchError((_) {}));
   }
 
   Future<void> disconnectWallet() async {

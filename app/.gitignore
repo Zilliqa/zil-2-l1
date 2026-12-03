@@ -46,3 +46,8 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# WalletConnect: walletconnect/ builds web/walletconnect.js (npm ci && npm run build); generated, not committed
+/web/walletconnect.js
+/web/walletconnect.js.LEGAL.txt
+/walletconnect/node_modules/

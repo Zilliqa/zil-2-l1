@@ -14,6 +14,10 @@ tool/mock_merkle.sh
 flutter run -d chrome --dart-define=ESCROW_ADDRESS=0x...
 # RELAYER_URL: the relayer's JSON-RPC endpoint (default /rpc, on the app's own origin)
 flutter run -d chrome --dart-define=ESCROW_ADDRESS=0x... --dart-define=RELAYER_URL=https://relayer.example/rpc
+
+# WalletConnect (optional): build its provider into web/walletconnect.js (generated, not committed; needs Node 22)
+(cd walletconnect && npm ci --ignore-scripts && npm run build)
+flutter run -d chrome --dart-define=ESCROW_ADDRESS=0x... --dart-define=WALLETCONNECT_PROJECT_ID=<id>
 ```
 
 Debug and profile builds use Ethereum Sepolia (chain ID 11155111), release builds Ethereum mainnet (chain ID 1). `lib/config.dart`
@@ -22,7 +26,8 @@ holds the public RPC endpoints, which are free and rate-limited; replace them wh
 ## Flow
 
 - **Link Wallet:** the app discovers EIP-6963 browser wallets, requests account access via EIP-1193, switches the
-  wallet to the escrow's chain and follows account changes.
+  wallet to the escrow's chain and follows account changes. With a WalletConnect project ID it also offers
+  WalletConnect, for wallets that are not browser extensions (Fireblocks, mobile wallets): see below.
 - **Account Type:** Individual (an EVM account, which claims for itself) or Legacy (a Zilliqa account with a
   Schnorr key, which proves ownership with the ZKP app).
 - **Call Data:** an individual claim reads the account's leaf and Merkle proof and builds the direct claim,
@@ -61,12 +66,30 @@ The landing page's check shows an address's entitlement without a wallet or the 
 has paused the claims, the check and the flow say so, and submitting with the wallet is disabled; a Gasless
 Submission waits in the relayer's queue.
 
+## WalletConnect
+
+`walletconnect/` bundles WalletConnect's EIP-1193 provider (`@walletconnect/ethereum-provider`, pinned with its
+lockfile) into `web/walletconnect.js`, about 2 MB, which the app loads only when WalletConnect is chosen. The wallet links
+with the QR code, or with the link the modal copies (Fireblocks' console takes it under its dApp connections). The
+session is for the escrow's chain only, and asks for `eth_sendTransaction` and `eth_signTypedData_v4`. Signing
+requests stay open for 24 hours instead of WalletConnect's 5 minutes, so that a custodial wallet's approvers have
+time to sign; the page must stay open meanwhile. Disconnect ends the session; the wallet ending it unlinks the account.
+
+- The project ID (`WALLETCONNECT_PROJECT_ID`) comes from dashboard.reown.com, whose allowlist must hold every origin
+  that serves the app, `localhost` included for development. It is public (it is in the built app); `pages.yaml`
+  reads it from the repository variable of the same name, as it does `ESCROW_ADDRESS` and `RELAYER_URL`.
+- Fireblocks signs typed data (a relayed individual claim) only when the workspace's policy allows it; otherwise
+  submit with the wallet, which needs ETH in the vault account. The vault's address must be the listed account.
+- Smart-contract wallets (a Safe, for example) cannot sign a relayed claim: the escrow recovers an ECDSA signature
+  and has no ERC-1271. They can claim directly only if the contract's address is the listed account.
+
 ## Source layout
 
 - `lib/models/` contains claim-step, account-type, draft, calldata and Merkle proof types.
 - `lib/services/` contains the claim flow's state and transitions, the wallet connector, the entitlement reader and
   the relayer client.
 - `lib/widgets/` contains the app shell, landing page, wizard, and reusable UI.
+- `walletconnect/` contains the WalletConnect bundle's source (`src/index.js`) and its pinned packages.
 
 ## Tests
 

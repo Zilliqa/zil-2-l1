@@ -1,0 +1,16 @@
+{
+  "name": "claim-app-walletconnect",
+  "private": true,
+  "description": "WalletConnect's EIP-1193 provider for the claim app, bundled into web/walletconnect.js",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/index.js --bundle --minify --format=iife --target=es2020 --legal-comments=external --outfile=../web/walletconnect.js"
+  },
+  "dependencies": {
+    "@walletconnect/ethereum-provider": "2.26.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

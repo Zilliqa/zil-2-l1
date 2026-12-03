@@ -3,9 +3,15 @@ name: Pages
 # Builds the claim app, force-pushes the build to the gh_pages branch (a single orphan commit) and deploys that branch
 # to GitHub Pages.
 #
-# For now the app bundles the Merkle files of the mock anvil list (app/tool/anvil.csv, via app/tool/mock_merkle.sh)
-# and claims from a placeholder escrow: replace LIST and ESCROW_ADDRESS once the list is published and the escrow
-# deployed. An app built with another list's files refuses every lookup.
+# The app's settings come from the repository variables (Settings > Secrets and variables > Actions > Variables):
+#   ESCROW_ADDRESS            the escrow (L1Escrow proxy) the app claims from (required)
+#   RELAYER_URL               the relayer's full JSON-RPC URL, e.g. https://relayer.example/rpc (required)
+#   WALLETCONNECT_PROJECT_ID  the WalletConnect (Reown) project ID; without it the app offers browser wallets only.
+#                             Its allowlist on dashboard.reown.com must hold the Pages origin
+# They are public: they end up in the built app.
+#
+# For now the app bundles the Merkle files of the mock anvil list (app/tool/anvil.csv, via app/tool/mock_merkle.sh):
+# replace LIST once the list is published. An app built with another list's files refuses every lookup.
 #
 # Settings > Pages > Source must be "GitHub Actions".
 
@@ -30,9 +36,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # placeholder until the escrow is deployed
-  ESCROW_ADDRESS: '0x5555555555555555555555555555555555555555'
-  RELAYER_URL: https://l1-relayer.zilliqa.com/rpc
+  # repository variables (see above)
+  ESCROW_ADDRESS: ${{ vars.ESCROW_ADDRESS }}
+  RELAYER_URL: ${{ vars.RELAYER_URL }}
+  WALLETCONNECT_PROJECT_ID: ${{ vars.WALLETCONNECT_PROJECT_ID }}
   # the migration list bundled with the app, relative to the repository (mock list until the real one is published)
   LIST: app/tool/anvil.csv
   PAGES_BRANCH: gh_pages
@@ -43,6 +50,16 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Settings
+        # an empty --dart-define would build the app with an empty value rather than its default
+        run: |
+          [[ "$ESCROW_ADDRESS" =~ ^0x[0-9a-fA-F]{40}$ ]] \
+            || { echo "::error::the ESCROW_ADDRESS variable must be the escrow's 0x address"; exit 1; }
+          [[ "$RELAYER_URL" =~ ^https?://[^/]+ ]] \
+            || { echo "::error::the RELAYER_URL variable must be the relayer's full URL (the app is not on its origin)"; exit 1; }
+          [ -n "$WALLETCONNECT_PROJECT_ID" ] \
+            || echo "::warning::no WALLETCONNECT_PROJECT_ID variable: the app offers browser wallets only"
+          echo "escrow $ESCROW_ADDRESS, relayer $RELAYER_URL, WalletConnect $([ -n "$WALLETCONNECT_PROJECT_ID" ] && echo on || echo off)"
       - uses: actions/checkout@v7
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -51,6 +68,15 @@ jobs:
           workspaces: snapshot
       - name: Merkle files
         run: LIST="$GITHUB_WORKSPACE/$LIST" app/tool/mock_merkle.sh
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/walletconnect/package-lock.json
+      - name: WalletConnect bundle
+        working-directory: app/walletconnect
+        # the packages exactly as package-lock.json pins them, without their install scripts
+        run: npm ci --ignore-scripts && npm run build
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -64,20 +90,27 @@ jobs:
           flutter build web --release \
             --base-href "/${GITHUB_REPOSITORY#*/}/" \
             --dart-define=ESCROW_ADDRESS="$ESCROW_ADDRESS" \
-            --dart-define=RELAYER_URL="$RELAYER_URL"
+            --dart-define=RELAYER_URL="$RELAYER_URL" \
+            --dart-define=WALLETCONNECT_PROJECT_ID="$WALLETCONNECT_PROJECT_ID"
           test -f build/web/assets/merkle/top.txt \
             && test "$(ls build/web/assets/merkle/shards/*.csv | wc -l)" = 4096 \
             || { echo "::error::the build has no Merkle files"; exit 1; }
+          test -s build/web/walletconnect.js || { echo "::error::the build has no WalletConnect bundle"; exit 1; }
       - name: Push to ${{ env.PAGES_BRANCH }}
         working-directory: app/build/web
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           touch .nojekyll
+          # the assets carry app/merkle/.gitignore, which ignores the list's files: git add would leave them out
+          find . -name .gitignore -delete
           git init -q -b "$PAGES_BRANCH"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
+          test "$(git ls-files 'assets/merkle/shards/*.csv' | wc -l)" = 4096 && git ls-files --error-unmatch \
+            assets/merkle/top.txt walletconnect.js >/dev/null \
+            || { echo "::error::the commit leaves out the Merkle files or the WalletConnect bundle"; exit 1; }
           git commit -q -m "deploy: claim app from ${GITHUB_SHA}"
           git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             "HEAD:refs/heads/$PAGES_BRANCH"

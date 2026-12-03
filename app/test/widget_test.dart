@@ -86,6 +86,96 @@ void main() {
     expect(EscrowConfig.chainId, kReleaseMode ? 1 : 11155111);
   });
 
+  testWidgets('the wallet step offers WalletConnect next to browser wallets', (
+    WidgetTester tester,
+  ) async {
+    final walletConnector = _FakeWalletConnector()
+      ..chainId = '0x${EscrowConfig.chainId.toRadixString(16)}'
+      ..offeredWallets = WalletOption.offered(const [
+        WalletOption(id: 'metamask', name: 'MetaMask', icon: ''),
+      ], walletConnectEnabled: true);
+    tester.view.physicalSize = const Size(1280, 1000);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      MyApp(
+        walletConnector: walletConnector,
+        balanceReader: _FakeAccountBalanceReader(),
+        entitlementReader: _FakeEntitlementReader(),
+      ),
+    );
+
+    await tester.ensureVisible(find.text('Get Started'));
+    await tester.tap(find.text('Get Started'));
+    await tester.pumpAndSettle();
+    expect(find.text('Connect MetaMask'), findsOneWidget);
+    expect(find.text('Connect with WalletConnect'), findsOneWidget);
+    expect(find.byIcon(Icons.qr_code_2_rounded), findsOneWidget);
+
+    await tester.tap(find.text('Connect with WalletConnect'));
+    await tester.pumpAndSettle();
+    expect(walletConnector.connectedWalletId, WalletOption.walletConnect.id);
+    expect(find.text('EVM account linked'), findsOneWidget);
+    expect(find.text('WalletConnect'), findsOneWidget);
+
+    await tester.tap(find.text('Disconnect'));
+    await tester.pumpAndSettle();
+    expect(walletConnector.revokePermissionCount, 1);
+    expect(find.text('Connect with WalletConnect'), findsOneWidget);
+  });
+
+  testWidgets('a WalletConnect session the app cannot use is ended', (
+    WidgetTester tester,
+  ) async {
+    final walletConnector = _FakeWalletConnector()
+      ..chainId = '0x1'
+      ..switchChainError = StateError('chain not in the session')
+      ..offeredWallets = const [WalletOption.walletConnect];
+    tester.view.physicalSize = const Size(1280, 1000);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      MyApp(
+        walletConnector: walletConnector,
+        balanceReader: _FakeAccountBalanceReader(),
+        entitlementReader: _FakeEntitlementReader(),
+      ),
+    );
+
+    await tester.ensureVisible(find.text('Get Started'));
+    await tester.tap(find.text('Get Started'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect with WalletConnect'));
+    await tester.pumpAndSettle();
+    expect(find.text('EVM account linked'), findsNothing);
+    expect(find.textContaining('Wallet connection failed'), findsOneWidget);
+    // so that linking again shows the QR code instead of resuming the session
+    expect(walletConnector.revokePermissionCount, 1);
+  });
+
+  testWidgets('a browser wallet keeps its permission when linking fails', (
+    WidgetTester tester,
+  ) async {
+    final walletConnector = _FakeWalletConnector()
+      ..chainId = '0x1'
+      ..switchChainError = StateError('chain not in the session');
+    tester.view.physicalSize = const Size(1280, 1000);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      MyApp(
+        walletConnector: walletConnector,
+        balanceReader: _FakeAccountBalanceReader(),
+        entitlementReader: _FakeEntitlementReader(),
+      ),
+    );
+
+    await tester.ensureVisible(find.text('Get Started'));
+    await tester.tap(find.text('Get Started'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect MetaMask'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Wallet connection failed'), findsOneWidget);
+    expect(walletConnector.revokePermissionCount, 0);
+  });
+
   testWidgets('landing page starts the five-step claim flow', (
     WidgetTester tester,
   ) async {
@@ -467,16 +557,20 @@ class _FakeWalletConnector implements WalletConnector {
     _onAccountsChanged?.call(accounts);
   }
 
+  List<WalletOption> offeredWallets = const [_wallet];
+  String? connectedWalletId;
+
   @override
   void discoverWallets(void Function(List<WalletOption>) onUpdated) {
-    onUpdated(const [_wallet]);
+    onUpdated(offeredWallets);
   }
 
   @override
   Future<String?> connect(String walletId) async {
-    if (walletId != _wallet.id) {
+    if (!offeredWallets.any((wallet) => wallet.id == walletId)) {
       throw StateError('Unknown test wallet');
     }
+    connectedWalletId = walletId;
     return '0x1234567890abcdef1234567890abcdef12345678';
   }
 
@@ -490,8 +584,12 @@ class _FakeWalletConnector implements WalletConnector {
   @override
   Future<String> getChainId() async => chainId;
 
+  /// What switching the chain throws, as a wallet that cannot serve the escrow's chain does.
+  Object? switchChainError;
+
   @override
   Future<void> switchChain(int chainId) async {
+    if (switchChainError case final error?) throw error;
     switchedChainId = chainId;
     this.chainId = '0x${chainId.toRadixString(16)}';
   }

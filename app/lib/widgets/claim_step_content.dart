@@ -43,10 +43,12 @@ class _WalletStep extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const StepHeading(
+        StepHeading(
           title: 'Connect your wallet',
           description: [
             'Choose an installed EVM wallet and approve the connection request to link your account. Please link the account that will be receiving the claimed funds. This application assumes that the linked wallet is the one that will be receiving the funds.',
+            if (EscrowConfig.walletConnectEnabled)
+              'For a wallet that is not a browser extension, such as Fireblocks or a mobile wallet, choose WalletConnect: scan its QR code with the wallet, or copy its link and paste it into the wallet. A custodial wallet may hold each signature until its approvers sign it; keep this page open meanwhile.',
             'If you have multiple accounts, link them one at a time from within this app. Once linked, you may also unlink it from within this app. Alternatively, refer to your wallet documentation on how to unlink a linked application.',
             'If your wallet is not supported, consider importing your private key into one of the supported wallets.',
           ],
@@ -130,8 +132,16 @@ class _WalletStep extends StatelessWidget {
               for (final wallet in flow.wallets)
                 OutlinedButton.icon(
                   onPressed: () => flow.connectWallet(wallet),
-                  icon: const Icon(Icons.account_balance_wallet_outlined),
-                  label: Text('Connect ${wallet.name}'),
+                  icon: Icon(
+                    wallet.isWalletConnect
+                        ? Icons.qr_code_2_rounded
+                        : Icons.account_balance_wallet_outlined,
+                  ),
+                  label: Text(
+                    wallet.isWalletConnect
+                        ? 'Connect with WalletConnect'
+                        : 'Connect ${wallet.name}',
+                  ),
                   style: OutlinedButton.styleFrom(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 18,

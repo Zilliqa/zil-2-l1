@@ -7,6 +7,7 @@
 # Usage, from the repository root:
 #   docker build --build-arg ESCROW_ADDRESS=0x... -t relayer .
 #   docker build --build-arg BUILD_PROFILE=release --build-arg ESCROW_ADDRESS=0x... -t relayer:release .
+# WALLETCONNECT_PROJECT_ID (optional, from dashboard.reown.com) offers WalletConnect next to browser wallets.
 
 ARG BUILD_PROFILE=debug
 
@@ -23,12 +24,22 @@ RUN if [ "$BUILD_PROFILE" = "release" ]; then \
         cargo build --locked; \
     fi
 
+# WalletConnect's provider, bundled into web/walletconnect.js
+FROM node:22-trixie-slim AS walletconnect-build
+WORKDIR /src/app/walletconnect
+COPY app/walletconnect/package.json app/walletconnect/package-lock.json ./
+RUN npm ci --ignore-scripts
+COPY app/walletconnect/src ./src
+RUN mkdir -p ../web && npm run build
+
 FROM forthecommunity/flutter:3.50.0 AS flutter-build
 ARG BUILD_PROFILE
 ARG ESCROW_ADDRESS
+ARG WALLETCONNECT_PROJECT_ID=
 WORKDIR /src/app
 COPY app/pubspec.* ./
 COPY app/web ./web
+COPY --from=walletconnect-build /src/app/web/walletconnect.js /src/app/web/walletconnect.js.LEGAL.txt ./web/
 COPY app/lib ./lib
 COPY app/merkle ./merkle
 # `flutter build web` has no --debug mode (only --release/--profile), so debug maps to --profile
@@ -36,7 +47,8 @@ RUN test -n "$ESCROW_ADDRESS" && \
     test -f merkle/top.txt && test "$(ls merkle/shards/*.csv | wc -l)" = 4096 && \
     flutter pub get && \
     if [ "$BUILD_PROFILE" = "release" ]; then mode=--release; else mode=--profile; fi && \
-    flutter build web "$mode" --dart-define=ESCROW_ADDRESS="$ESCROW_ADDRESS"
+    flutter build web "$mode" --dart-define=ESCROW_ADDRESS="$ESCROW_ADDRESS" \
+        --dart-define=WALLETCONNECT_PROJECT_ID="$WALLETCONNECT_PROJECT_ID"
 
 FROM debian:trixie-slim
 ARG BUILD_PROFILE
