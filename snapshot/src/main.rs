@@ -33,53 +33,53 @@ const ESCROW_FORK: u64 = 36383378; // escrow deployment fork: first block that c
 const FIRST_STATE: u64 = 4770088; // mainnet's first block: the deposit contract's and the pools' logs are read from here
 
 #[derive(Parser)]
-#[command(version, about = "Compile the ZQ2 -> Ethereum migration list from a Zilliqa 2 checkpoint and a zq2 node's database")]
+#[command(version, about = "Compile the ZQ2 -> Ethereum migration list from a Zilliqa 2 checkpoint and a zq2 node's database (the stages, or all of them); holders check the published list and their entitlement with fetch, verify, key and proof (zil-snapshot <command> --help)")]
 struct Cli {
     /// A zq2 node's SQLite database (db.sqlite3) with the canonical blocks from 4,770,088 through the snapshot block:
     /// blocks and event logs, opened read-only; required by every stage that reads chain state, which is read from the
     /// checkpoint
-    #[arg(long, env = "DB", global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "DB")]
     db: Option<PathBuf>,
     /// Block whose state is snapshotted: the block whose state the checkpoint holds, the checkpoint's block minus 3600
     /// (<N>.ckpt -> N - 3600), or the exported block of a zil-state-export file; required by every stage that reads
     /// chain state
-    #[arg(long, env = "SNAPSHOT_BLOCK", global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "SNAPSHOT_BLOCK")]
     block: Option<u64>,
     /// Output directory
-    #[arg(long, env = "OUT", default_value = "out", global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "OUT", default_value = "out")]
     out: PathBuf,
     /// Blocks per eth_getLogs
-    #[arg(long, env = "LOG_WINDOW", default_value_t = 100_000_000, global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "LOG_WINDOW", default_value_t = 100_000_000)]
     log_window: u64,
     /// eth_getLogs calls per JSON-RPC batch request
-    #[arg(long, env = "LOG_WINDOWS_PER_REQ", default_value_t = 1, global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "LOG_WINDOWS_PER_REQ", default_value_t = 1)]
     windows_per_req: u64,
     /// Zilliqa 2 checkpoint file (or zil-state-export file) whose state is the snapshot state; required by `checkpoint`
     /// and `all` unless --accounts names an accounts.tsv
-    #[arg(long, env = "CHECKPOINT_FILE", global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "CHECKPOINT_FILE")]
     checkpoint_file: Option<PathBuf>,
     /// accounts.tsv (key, nonce, balance, kind, storage_records) of the snapshot state [default: <out>/accounts.tsv,
     /// decoded from the checkpoint by `all` or `checkpoint`]
-    #[arg(long, env = "ACCOUNTS", global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "ACCOUNTS")]
     accounts: Option<PathBuf>,
     /// zq2's blocked_recipients/staked_zils_001.bin, the ZQ1-staking fork's payout list (its SHA-256 is checked);
     /// required by `staked-zils` and `all`
-    #[arg(long, env = "STAKED_ZILS_FILE", global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "STAKED_ZILS_FILE")]
     staked_zils_file: Option<PathBuf>,
     /// Escrow log files (comma-separated) [default: <out>/logs_escrow.jsonl]
-    #[arg(long, env = "ESCROW_LOGS", value_delimiter = ',', global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "ESCROW_LOGS", value_delimiter = ',')]
     escrow_logs: Vec<PathBuf>,
     /// Pool + LST log files (comma-separated) [default: <out>/logs_pools.jsonl]
-    #[arg(long, env = "POOL_LOGS", value_delimiter = ',', global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "POOL_LOGS", value_delimiter = ',')]
     pool_logs: Vec<PathBuf>,
-    #[arg(long, env = "DEPOSIT_LOGS", value_delimiter = ',', global = true, help = "Deposit event log files")]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "DEPOSIT_LOGS", value_delimiter = ',', help = "Deposit event log files")]
     deposit_logs: Vec<PathBuf>,
     /// `all`: do not scan logs, use the --escrow-logs / --pool-logs files as they are
-    #[arg(long, env = "REUSE_LOGS", value_parser = clap::builder::BoolishValueParser::new(), global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "REUSE_LOGS", value_parser = clap::builder::BoolishValueParser::new())]
     reuse_logs: bool,
     /// Address files (glob patterns, comma-separated) for key -> address recovery in the audit file components.tsv
     /// [default: <out>/staked_zils.tsv,<out>/pool_positions.tsv,<out>/escrow_balances.tsv]
-    #[arg(long, env = "ADDR_FILES", value_delimiter = ',', global = true)]
+    #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "ADDR_FILES", value_delimiter = ',')]
     addr_files: Vec<String>,
     #[command(subcommand)]
     cmd: Cmd,
@@ -110,7 +110,8 @@ enum Cmd {
     /// aggregate -> components.tsv, snapshot.csv, excluded_contract_recipients.tsv, aggregate_summary.json
     Aggregate,
     /// L1Escrow's Merkle tree of a migration list -> DIR/shards/<prefix>.csv, DIR/top.txt, DIR/root.json; prints
-    /// the root and the total
+    /// the root and the total. CSV: one `account,amountWei` line per entry, the account a key, a 0x… or a zil1…
+    /// address (an address is turned into its key)
     Merkle {
         csv: PathBuf,
         dir: PathBuf,
@@ -136,11 +137,11 @@ enum Cmd {
         #[arg(long, requires = "escrow")]
         eth_rpc: Option<String>,
     },
-    /// An account's entitlement and Merkle proof, rebuilt offline from the whole list: prints the root, the total,
-    /// the account's key, amount and proof, and the calldata of a direct claim
     /// An account's address and key (keccak256 of the 20-byte address), as JSON; ACCOUNT is a 0x… or zil1… address,
     /// or a key (then the address is null)
     Key { account: String },
+    /// An account's entitlement and Merkle proof, rebuilt offline from the whole list: prints the root, the total,
+    /// the account's key, amount and proof, and the calldata of a direct claim
     Proof {
         /// address (0x… or zil1…) or key (keccak256(address))
         account: String,

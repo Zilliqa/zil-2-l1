@@ -2,13 +2,19 @@
 # The Safe's transactions to the timelock that administers L1Escrow (its default admin, DEFAULT_ADMIN_ROLE): every
 # privileged action is scheduled, waits at least the timelock's delay, and is then executed, both as public events (CallScheduled, CallExecuted).
 #
-#   governance.sh schedule|execute|cancel <action> [args]
-#   governance.sh pause
-#   governance.sh freeze <account>
+#   governance.sh schedule|execute|cancel <action> [args]   a timelock operation (actions below)
+#   governance.sh pause                                     the guardian's call: stops all claims at once
+#   governance.sh freeze <account>                          the guardian's call: stops one key's claims at once
+#   governance.sh accept-admin                              the pending admin's call
+#   governance.sh -h                                        this help
 #
 # <account> is a key (keccak256 of the address, 0x + 64 hex digits), an EVM address (0x…) or a legacy Zilliqa address
 # (zil1…); an address is turned into its key by zil-snapshot (ZIL_SNAPSHOT), which prints both, to check before signing.
-#   governance.sh accept-admin
+#
+# A timelock operation takes two Safe transactions: schedule, then, once the delay has passed, execute, with the same
+# action, arguments and SALT. The script refuses a phase that would revert: scheduling an operation that is scheduled
+# or done, executing one that is not scheduled or not yet executable (it says from when), cancelling one that is not
+# pending. Amounts are in wei (1 ZIL = 10^18 wei); the script prints them in ZIL as well, to check before signing.
 #
 # pause is the Safe's call to the escrow itself, as a guardian (GUARDIAN_ROLE): it stops all claims at once, without the timelock.
 # Claims resume only through the timelock (unpause).
@@ -39,10 +45,10 @@
 #
 # Actions (the call the timelock makes):
 #   set-root <root.json>                        setRoot(root, total) from the merkle stage's root.json; once only
-#   set-entitlement <account> <expected> <amount>
+#   set-entitlement <account> <expected> <amount>   (amounts in wei)
 #                                               setEntitlement: the key's entitlement becomes <amount>; the key's leaf
 #                                               (its amount and Merkle proof) is looked up in LIST
-#   sweep <to> <amount>                         sweepUnallocated(to, amount)
+#   sweep <to> <amount>                         sweepUnallocated(to, amount), amount in wei
 #   update-delay <seconds>                      the timelock's own updateDelay(seconds)
 #   upgrade <implementation>                    upgradeToAndCall(implementation, ""): an implementation that
 #                                               upgrade.sh deploy deployed; schedule and execute first run upgrade.sh
@@ -75,28 +81,45 @@
 # A legacy account that has claimed is paid a correction only on a new proof from the ZKP app, for another destination:
 # the escrow does not pay the proof it claimed with again (ProofAlreadyPaid).
 #
-# Environment: RPC, DEPLOYMENT (deploy.sh's JSON) [deployment.json]; DELAY for schedule [the timelock's minimum
-# delay; the first root is scheduled with DELAY=172800, 48 h]; SALT [0x0…0]: a schedule and its execute must use the
-# same, and repeating an identical call needs a new one. LIST, for set-entitlement: the migration list, as its published
+# Environment: RPC (of the deployment's chain, which is checked), DEPLOYMENT (deploy.sh's JSON) [deployment.json];
+# DELAY, in seconds, for schedule: this operation's delay, at least the timelock's minimum delay (MIN_DELAY in
+# deploy.sh) [that minimum]; SALT [0x0…0]: a schedule and its execute must use the same, and repeating an identical
+# call needs a new one. For upgrade, the dry run's settings (upgrade.sh -h): FORK_PORT, KEYS, ALLOW_CHANGES. LIST, for set-entitlement: the migration list, as its published
 # files (a directory, as zil-snapshot merkle or fetch writes it) or as the list itself (snapshot.csv); ZIL_SNAPSHOT,
 # the binary that reads it and turns addresses into keys [../snapshot/target/release/zil-snapshot, built with cargo
 # build --release in snapshot/].
-# Without SEND_KEY or UNLOCKED it prints the transaction for the Safe ({to, value, data}), or for a frozen lowering the
-# two calls of one Safe transaction ({calls: [...]}, to send as one batch in that order); SEND_KEY=<key> sends it from
-# that key and UNLOCKED=1 sends it as the Safe on a node that impersonates it (anvil), both for rehearsals.
+# Output: without SEND_KEY or UNLOCKED it prints, as JSON, the transaction for the Safe: chainId and safe (to check
+# that it is the right Safe on the right chain), and to, value and data, which are what to enter in the Safe app; call
+# (what the timelock will call) and operationId are for information. A frozen lowering is one Safe transaction of two
+# calls ({calls: [...]}), sent as one batch in that order (e.g. the Safe app's Transaction Builder). After a schedule
+# it says from when the operation is executable. SEND_KEY=<key> sends the transaction from that key and UNLOCKED=1 as
+# the Safe on a node that impersonates it (anvil), both for rehearsals only.
 set -euo pipefail
 
-: "${RPC:?RPC is required}"
+help() { sed -n "2,$(( $(grep -n '^set -euo pipefail' "$0" | cut -d: -f1) - 1 ))p" "$0" | sed -E 's/^# ?//'; }
+usage() { echo "governance.sh: $*. governance.sh -h for help" >&2; exit 2; }
+case "${1:-}" in
+  -h | --help | help) help; exit 0 ;;
+  '') help >&2; exit 2 ;;
+  pause | freeze | accept-admin | schedule | execute | cancel) ;;
+  *) usage "unknown command $1: schedule, execute or cancel <action>, or pause, freeze or accept-admin" ;;
+esac
+[ -n "${RPC:-}" ] || { echo "governance.sh: RPC is required (governance.sh -h lists the settings)" >&2; exit 2; }
 DEPLOYMENT=${DEPLOYMENT:-deployment.json}
 SALT=${SALT:-0x0000000000000000000000000000000000000000000000000000000000000000}
 PREDECESSOR=0x0000000000000000000000000000000000000000000000000000000000000000
 ZIL_SNAPSHOT=${ZIL_SNAPSHOT:-$(cd "$(dirname "$0")" && pwd)/../snapshot/target/release/zil-snapshot}
-usage() { sed -n "2,$(( $(grep -n '^set -euo pipefail' "$0" | cut -d: -f1) - 1 ))p" "$0" >&2; exit 2; }
 die() { echo "governance.sh: $*" >&2; exit 1; }
-[ $# -ge 1 ] || usage
+[ -f "$DEPLOYMENT" ] || die "no deployment file at $DEPLOYMENT: set DEPLOYMENT to deploy.sh's JSON"
 ESCROW=$(jq -r .escrow "$DEPLOYMENT")
 TIMELOCK=$(jq -r .timelock "$DEPLOYMENT")
 SAFE=$(jq -r .safe "$DEPLOYMENT")
+CHAIN=$(cast chain-id --rpc-url "$RPC") || die "the RPC $RPC does not answer"
+[ "$CHAIN" = "$(jq -r .chainId "$DEPLOYMENT")" ] \
+  || die "the RPC is chain $CHAIN, but $DEPLOYMENT is a deployment on chain $(jq -r .chainId "$DEPLOYMENT")"
+[ "$(cast code --rpc-url "$RPC" "$ESCROW")" != 0x ] || die "no escrow at $ESCROW on chain $CHAIN: is $DEPLOYMENT this chain's deployment?"
+zil() { echo "$(cast to-unit "$(dec "$1")" ether) ZIL"; }   # an amount in wei, as ZIL
+when() { date -u -d "@$1" '+%Y-%m-%d %H:%M UTC'; }
 
 role() {   # guardian -> the role's bytes32; the admin role moves with transfer-admin
   case $1 in
@@ -174,72 +197,104 @@ direct() {   # <sender for UNLOCKED> <calldata>: a call straight to the escrow, 
   elif [ "${UNLOCKED:-0}" = 1 ]; then
     cast send -q --rpc-url "$RPC" --unlocked --from "$1" "$ESCROW" "$2"
   else
-    jq -n --arg to "$ESCROW" --arg data "$2" '{to: $to, value: "0", data: $data}'
+    jq -n --arg to "$ESCROW" --arg data "$2" --arg safe "$SAFE" --argjson chainId "$CHAIN" \
+      '{note: "one Safe transaction from the Safe on this chain: enter to, value and data in the Safe app", chainId: $chainId,
+        safe: $safe, to: $to, value: "0", data: $data}'
     exit 0
   fi
 }
 case $1 in
   pause)   # the Safe as guardian
-    [ $# = 1 ] || usage
+    [ $# = 1 ] || usage "pause takes no arguments (it is the guardian's own call, not a timelock action)"
     direct "$SAFE" "$(cast calldata 'pause()')"
     echo "pause: paused=$(escrow_call 'paused()(bool)')"
     exit 0 ;;
   freeze)   # the Safe as guardian
-    [ $# = 2 ] || usage
+    [ $# = 2 ] || usage "freeze takes one argument: freeze <account>"
     KEY=$(account_key "$2")
+    [ "$(escrow_call 'frozenUntil(bytes32)(uint64)' "$KEY")" = 0 ] \
+      || die "$KEY's freeze is used up (frozen until $(when "$(escrow_call 'frozenUntil(bytes32)(uint64)' "$KEY")")); only a correction of the key allows another"
+    echo "warning: this uses $KEY's only freeze until a correction of the key executes; to lower its entitlement, run schedule set-entitlement instead, which freezes the key in the same Safe transaction" >&2
+    if [ -n "${LIST:-}" ]; then
+      list_leaf "$KEY"
+      [ "$LEAF" != 0 ] || [ "$(cast call --rpc-url "$RPC" "$ESCROW" 'overrideOf(bytes32)(uint256,bool)' "$KEY" | sed -n 2p)" = true ] \
+        || echo "warning: $KEY is not in the list and has no correction: it has nothing to claim" >&2
+    fi
     direct "$SAFE" "$(cast calldata 'freeze(bytes32)' "$KEY")"
     echo "freeze: $KEY frozen until $(date -u -d "@$(escrow_call 'frozenUntil(bytes32)(uint64)' "$KEY")" '+%Y-%m-%d %H:%M UTC')"
     exit 0 ;;
   accept-admin)   # the pending admin
-    [ $# = 1 ] || usage
+    [ $# = 1 ] || usage "accept-admin takes no arguments"
     PENDING=$(cast call --rpc-url "$RPC" "$ESCROW" 'pendingDefaultAdmin()(address,uint48)' | sed -n 1p)
     [ "$PENDING" != 0x0000000000000000000000000000000000000000 ] || die "no pending admin"
     direct "$PENDING" "$(cast calldata 'acceptDefaultAdminTransfer()')"
     echo "accept-admin: admin=$(escrow_call 'defaultAdmin()(address)')"
     exit 0 ;;
 esac
-[ $# -ge 2 ] || usage
+[ $# -ge 2 ] || usage "$1 needs an action: $1 <action> [args]"
 PHASE=$1 ACTION=$2; shift 2
+case $ACTION in
+  pause | freeze | accept-admin) usage "$ACTION is not a timelock action: run governance.sh $ACTION directly" ;;
+esac
 
 case $ACTION in
   set-root)
-    [ $# = 1 ] || usage
+    [ $# = 1 ] || usage "set-root takes one argument: set-root <root.json> (written by zil-snapshot merkle)"
+    jq -e '.root and .total' "$1" >/dev/null 2>&1 || die "$1 is not a root.json with a root and a total (zil-snapshot merkle writes it)"
+    [ "$PHASE" != schedule ] || [ "$(escrow_call 'root()(bytes32)')" = 0x0000000000000000000000000000000000000000000000000000000000000000 ] \
+      || die "the escrow's root is set already ($(escrow_call 'root()(bytes32)')): it is set once only; corrections go through set-entitlement"
+    echo "set-root: root $(jq -r .root "$1"), total $(zil "$(jq -r .total "$1")"), $(jq -r '.entries // "?"' "$1") entries" >&2
     TARGET=$ESCROW DATA=$(cast calldata 'setRoot(bytes32,uint256)' "$(jq -r .root "$1")" "$(jq -r .total "$1")") ;;
   set-entitlement)
-    [ $# = 3 ] || usage
+    [ $# = 3 ] || usage "set-entitlement takes three arguments: set-entitlement <account> <expected wei> <amount wei>"
     KEY=$(account_key "$1")
     list_leaf "$KEY"
     [ "$PHASE" != schedule ] || check_correction "$KEY" "$2"
+    echo "set-entitlement: $KEY from $(zil "$2") to $(zil "$3")" >&2
     TARGET=$ESCROW
     DATA=$(cast calldata 'setEntitlement(bytes32,uint256,uint256,uint256,bytes32[])' "$KEY" "$2" "$3" "$LEAF" "$PROOF") ;;
   sweep)
-    [ $# = 2 ] || usage
+    [ $# = 2 ] || usage "sweep takes two arguments: sweep <to> <amount wei>"
+    [ "$PHASE" != schedule ] || echo "sweep: $(zil "$2") to $1, of $(zil "$(escrow_call 'unallocated()(uint256)')") unallocated now" >&2
     TARGET=$ESCROW DATA=$(cast calldata 'sweepUnallocated(address,uint256)' "$1" "$2") ;;
   update-delay)
-    [ $# = 1 ] || usage
+    [ $# = 1 ] || usage "update-delay takes one argument: update-delay <seconds>"
     TARGET=$TIMELOCK DATA=$(cast calldata 'updateDelay(uint256)' "$1") ;;
   upgrade)
-    [ $# = 1 ] || usage
+    [ $# = 1 ] || usage "upgrade takes one argument: upgrade <implementation> (deployed by upgrade.sh deploy)"
     [ "$PHASE" = cancel ] || RPC=$RPC DEPLOYMENT=$DEPLOYMENT "$(dirname "$0")/upgrade.sh" check "$1" >&2 \
       || die "the upgrade's dry run failed"
     TARGET=$ESCROW DATA=$(cast calldata 'upgradeToAndCall(address,bytes)' "$1" 0x) ;;
   unpause)
-    [ $# = 0 ] || usage
+    [ $# = 0 ] || usage "unpause takes no arguments"
     TARGET=$ESCROW DATA=$(cast calldata 'unpause()') ;;
   transfer-admin)
-    [ $# = 1 ] || usage
+    [ $# = 1 ] || usage "transfer-admin takes one argument: transfer-admin <new admin>"
     TARGET=$ESCROW DATA=$(cast calldata 'beginDefaultAdminTransfer(address)' "$1") ;;
   cancel-admin-transfer)
-    [ $# = 0 ] || usage
+    [ $# = 0 ] || usage "cancel-admin-transfer takes no arguments"
     TARGET=$ESCROW DATA=$(cast calldata 'cancelDefaultAdminTransfer()') ;;
   grant-role|revoke-role)
-    [ $# = 2 ] || usage
+    [ $# = 2 ] || usage "$ACTION takes two arguments: $ACTION guardian <address>"
     TARGET=$ESCROW DATA=$(cast calldata "${ACTION%-role}Role(bytes32,address)" "$(role "$1")" "$2") ;;
-  *) usage ;;
+  *) usage "unknown action $ACTION" ;;
 esac
 
 ID=$(cast call --rpc-url "$RPC" "$TIMELOCK" 'hashOperation(address,uint256,bytes,bytes32,bytes32)(bytes32)' \
   "$TARGET" 0 "$DATA" "$PREDECESSOR" "$SALT")
+# the operation's state at the timelock (OpenZeppelin: 0 unset, 1 waiting, 2 ready, 3 done): a Safe transaction for the
+# wrong phase would revert, so it is refused here, before anyone signs it
+OP_STATE=$(cast call --rpc-url "$RPC" "$TIMELOCK" 'getOperationState(bytes32)(uint8)' "$ID")
+OP_READY=$(cast call --rpc-url "$RPC" "$TIMELOCK" 'getTimestamp(bytes32)(uint256)' "$ID" | cut -d' ' -f1)
+SAME="with the same action, arguments and SALT"
+case $PHASE:$OP_STATE in
+  schedule:0 | execute:2 | cancel:1 | cancel:2) ;;
+  schedule:1 | schedule:2) die "operation $ID is scheduled already, executable from $(when "$OP_READY"): execute it ($SAME), or SALT=<new value> to schedule the same call again" ;;
+  *:3) die "operation $ID has executed already: nothing to $PHASE (SALT=<new value> schedules the same call again)" ;;
+  execute:0 | cancel:0) die "operation $ID is not scheduled: schedule it first ($SAME)" ;;
+  execute:1) die "operation $ID is not executable before $(when "$OP_READY") (the timelock's delay); execute it then" ;;
+  *) die "operation $ID is in an unknown state $OP_STATE" ;;
+esac
 case $PHASE in
   schedule)
     DELAY=${DELAY:-$(cast call --rpc-url "$RPC" "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1)}
@@ -249,7 +304,7 @@ case $PHASE in
     TX=$(cast calldata 'execute(address,uint256,bytes,bytes32,bytes32)' "$TARGET" 0 "$DATA" "$PREDECESSOR" "$SALT") ;;
   cancel)
     TX=$(cast calldata 'cancel(bytes32)' "$ID") ;;
-  *) usage ;;
+  *) usage "unknown phase $PHASE" ;;
 esac
 
 FREEZE_TX=
@@ -260,17 +315,23 @@ if [ -n "${SEND_KEY:-}" ]; then
 elif [ "${UNLOCKED:-0}" = 1 ]; then
   [ -z "$FREEZE_TX" ] || cast send -q --rpc-url "$RPC" --unlocked --from "$SAFE" "$ESCROW" "$FREEZE_TX"
   cast send -q --rpc-url "$RPC" --unlocked --from "$SAFE" "$TIMELOCK" "$TX"
-elif [ -n "$FREEZE_TX" ]; then
-  jq -n --arg escrow "$ESCROW" --arg freeze "$FREEZE_TX" --arg to "$TIMELOCK" --arg data "$TX" --arg id "$ID" \
-    --arg call "$DATA" --arg target "$TARGET" \
-    '{note: "one Safe transaction: both calls, in this order", calls: [{to: $escrow, value: "0", data: $freeze},
-      {to: $to, value: "0", data: $data}], operationId: $id, call: {target: $target, data: $call}}'
-  exit 0
 else
-  jq -n --arg to "$TIMELOCK" --arg data "$TX" --arg id "$ID" --arg call "$DATA" --arg target "$TARGET" \
-    '{to: $to, value: "0", data: $data, operationId: $id, call: {target: $target, data: $call}}'
+  [ "$PHASE" != schedule ] || echo "operation $ID becomes executable $DELAY s ($((DELAY / 3600)) h) after the Safe's transaction is mined (if mined now: from $(when $(( $(cast block --rpc-url "$RPC" latest -f timestamp) + DELAY )))); then run execute $SAME" >&2
+  if [ -n "$FREEZE_TX" ]; then
+    jq -n --arg escrow "$ESCROW" --arg freeze "$FREEZE_TX" --arg to "$TIMELOCK" --arg data "$TX" --arg id "$ID" \
+      --arg call "$DATA" --arg target "$TARGET" --arg safe "$SAFE" --argjson chainId "$CHAIN" \
+      '{note: "one Safe transaction of two calls, in this order (a batch, e.g. in the Safe app'"'"'s Transaction Builder): enter each call'"'"'s to, value and data; call and operationId are for information",
+        chainId: $chainId, safe: $safe, calls: [{to: $escrow, value: "0", data: $freeze}, {to: $to, value: "0", data: $data}],
+        operationId: $id, call: {target: $target, data: $call}}'
+  else
+    jq -n --arg to "$TIMELOCK" --arg data "$TX" --arg id "$ID" --arg call "$DATA" --arg target "$TARGET" --arg safe "$SAFE" \
+      --argjson chainId "$CHAIN" \
+      '{note: "one Safe transaction from the Safe on this chain: enter to, value and data in the Safe app; call (what the timelock will call) and operationId are for information",
+        chainId: $chainId, safe: $safe, to: $to, value: "0", data: $data, operationId: $id, call: {target: $target, data: $call}}'
+  fi
   exit 0
 fi
 state() { [ "$(cast call --rpc-url "$RPC" "$TIMELOCK" "$1(bytes32)(bool)" "$ID")" = true ]; }
 if state isOperationDone; then STATE=done; elif state isOperation; then STATE=pending; else STATE=none; fi
+[ "$STATE" != pending ] || echo "operation $ID is executable from $(when "$(cast call --rpc-url "$RPC" "$TIMELOCK" 'getTimestamp(bytes32)(uint256)' "$ID" | cut -d' ' -f1)")" >&2
 echo "$PHASE $ACTION: operation $ID ($STATE)"

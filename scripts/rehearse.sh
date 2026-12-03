@@ -27,12 +27,19 @@
 #   8. the two-step admin transfer: the timelock names a new admin, who must accept
 #   9. a gas report
 #
+#   rehearse.sh        runs the rehearsal, with the settings below as environment variables (it takes no arguments)
+#   rehearse.sh -h     prints this help and does nothing else
+#
 # Environment:
 #   LIST       the migration list [../snapshot/out/snapshot.csv]
 #   FORK_URL   Ethereum mainnet RPC to fork (anvil fetches the state it touches on demand); unset: a fresh local chain
 #   FORK_BLOCK block to fork at [latest]
 #   PORT       anvil's port [8546]
 set -euo pipefail
+
+help() { sed -n "2,$(( $(grep -n '^set -euo pipefail' "$0" | cut -d: -f1) - 1 ))p" "$0" | sed -E 's/^# ?//'; }
+case "${1:-}" in -h | --help | help) help; exit 0 ;; esac
+[ $# = 0 ] || { echo "rehearse.sh takes no arguments: its settings are environment variables (rehearse.sh -h)" >&2; exit 2; }
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
@@ -102,7 +109,8 @@ ANVIL_ARGS=(--port "$PORT" --silent --chain-id 1)
 anvil "${ANVIL_ARGS[@]}" & ANVIL_PID=$!
 for _ in $(seq 60); do cast chain-id --rpc-url "$RPC" >/dev/null 2>&1 && break; sleep 1; done
 export DEPLOYMENT=$WORK/deployment.json
-RPC=$RPC DEPLOYER_KEY=$DEPLOYER_KEY SAFE=$SAFE TEST_SAFE=1 MIN_DELAY=3600 FREEZE_WINDOW=10800 OUT=$DEPLOYMENT "$HERE/deploy.sh" >/dev/null
+RPC=$RPC DEPLOYER_KEY=$DEPLOYER_KEY SAFE=$SAFE TEST_SAFE=1 MIN_DELAY=3600 FREEZE_WINDOW=10800 DEPLOYMENT=$DEPLOYMENT CONFIRM=1 \
+  "$HERE/deploy.sh" >/dev/null
 ESCROW=$(jq -r .escrow "$DEPLOYMENT") TOKEN=$(jq -r .token "$DEPLOYMENT")
 echo "escrow $ESCROW, token $TOKEN, timelock $(jq -r .timelock "$DEPLOYMENT")"
 
@@ -120,6 +128,18 @@ balance() { call "$TOKEN" 'balanceOf(address)(uint256)' "$1"; }
 
 step "3. first root: scheduled with a 48 h delay"
 DELAY=172800 gov schedule set-root "$WORK/merkle/root.json"
+# for the Safe (no SEND_KEY), a transaction that would revert is refused before anyone signs it, with the reason
+safe_tx() { LIST=$WORK/merkle "$HERE/governance.sh" "$@" 2>&1; }
+expect_refusal() {   # <reason> <governance.sh args>
+  local reason=$1 out; shift
+  out=$(safe_tx "$@") && fail "governance.sh printed a Safe transaction that would revert: $*"
+  echo "$out" | grep -q "$reason" || fail "governance.sh $* was refused for another reason: $out"
+}
+expect_refusal "not executable before" execute set-root "$WORK/merkle/root.json"
+expect_refusal "scheduled already" schedule set-root "$WORK/merkle/root.json"
+expect_refusal "not scheduled" execute unpause
+expect_refusal "not a timelock action" schedule pause
+expect_refusal "set-root takes one argument" schedule set-root
 gov execute set-root "$WORK/merkle/root.json" 2>/dev/null && fail "the root executed before its delay"
 warp 172800
 EXEC=$(cast calldata 'execute(address,uint256,bytes,bytes32,bytes32)' "$ESCROW" 0 \
@@ -128,6 +148,13 @@ EXEC=$(cast calldata 'execute(address,uint256,bytes,bytes32,bytes32)' "$ESCROW" 
 send "setRoot (via timelock)" $SAFE_KEY "$(jq -r .timelock "$DEPLOYMENT")" "$EXEC"
 [ "$(call "$ESCROW" 'root()(bytes32)')" = "$(jq -r .root "$WORK/merkle/root.json")" ] || fail root
 [ "$(call "$ESCROW" 'outstanding()(uint256)')" = "$(jq -r .total "$WORK/merkle/root.json")" ] || fail outstanding
+expect_refusal "executed already" execute set-root "$WORK/merkle/root.json"
+SALT=0x$(printf '%064x' 9) expect_refusal "root is set already" schedule set-root "$WORK/merkle/root.json"
+# the Safe's transaction names its chain and Safe, and what to enter in the Safe app
+OUT=$(LIST=$WORK/merkle "$HERE/governance.sh" schedule unpause 2>/dev/null)
+[ "$(echo "$OUT" | jq -r '.chainId, .safe | tostring' | tr 'A-F' 'a-f' | paste -sd' ')" = "1 $(echo "$SAFE" | tr 'A-F' 'a-f')" ] \
+  || fail "the Safe transaction does not name its chain and Safe: $OUT"
+echo "for the Safe, governance.sh refuses a phase that would revert, a guardian call as an operation and a missing argument, and names the chain and the Safe"
 
 step "3b. a holder's check: fetch the published files, recompute the root and the total offline, compare them with the escrow's"
 HTTP_PORT=$((PORT + 2))

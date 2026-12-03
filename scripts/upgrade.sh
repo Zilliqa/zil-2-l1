@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Upgrades the L1Escrow proxy of a deployment (deploy.sh's JSON) to a new implementation. Three steps, around the
-# Safe's timelock calls:
+# Upgrades the L1Escrow proxy of a deployment (deploy.sh's JSON) to a new implementation (upgrade.sh -h prints this
+# help). Three steps, around the Safe's timelock calls:
 #
 #   upgrade.sh deploy             deploys the new implementation, after a dry run on a fork of the chain; records it
 #                                 in DEPLOYMENT (.upgrades) and, with VERIFY=1, publishes its source on Etherscan and
@@ -39,15 +39,22 @@
 #   FORK_PORT      the dry run's anvil port [8547]
 set -euo pipefail
 
+help() { sed -n "2,$(( $(grep -n '^set -euo pipefail' "$0" | cut -d: -f1) - 1 ))p" "$0" | sed -E 's/^# ?//'; }
+usage() { echo "upgrade.sh: $*. upgrade.sh -h for help" >&2; exit 2; }
+case "${1:-}" in
+  -h | --help | help) help; exit 0 ;;
+  '') help >&2; exit 2 ;;
+  check | finish) [ $# = 2 ] || usage "$1 takes one argument, the new implementation's address: upgrade.sh $1 <implementation>" ;;
+  deploy) [ $# = 1 ] || usage "deploy takes no arguments; its settings are environment variables" ;;
+  *) usage "unknown command $1: deploy, check or finish" ;;
+esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 CONTRACTS=$(cd "$HERE/../contracts" && pwd)
-: "${RPC:?RPC is required}"
+[ -n "${RPC:-}" ] || { echo "upgrade.sh: RPC is required (upgrade.sh -h lists the settings)" >&2; exit 2; }
 DEPLOYMENT=$(realpath "${DEPLOYMENT:-deployment.json}")
 FORK_PORT=${FORK_PORT:-8547}
 fail() { echo "UPGRADE FAILED: $*" >&2; exit 1; }
-usage() { sed -n "2,$(( $(grep -n '^set -euo pipefail' "$0" | cut -d: -f1) - 1 ))p" "$0" >&2; exit 2; }
 lower() { tr 'A-F' 'a-f'; }
-[ $# -ge 1 ] || usage
 [ -f "$DEPLOYMENT" ] || fail "no deployment at $DEPLOYMENT (DEPLOYMENT=...)"
 get() { jq -er ".$1" "$DEPLOYMENT"; }
 ESCROW=$(get escrow) TIMELOCK=$(get timelock) TOKEN=$(get token) SAFE=$(get safe)
@@ -129,13 +136,11 @@ dry_run() {   # <implementation>, deployed on the fork (it may exist only there)
 
 case $1 in
   check)
-    [ $# = 2 ] || usage
     is_address "$2"
     fork
     dry_run "$2" ;;
 
   deploy)
-    [ $# = 1 ] || usage
     : "${DEPLOYER_KEY:?DEPLOYER_KEY is required}"
     CONTRACT=${CONTRACT:-src/L1Escrow_v1.sol:L1Escrow}
     CLAIM_WINDOW=${CLAIM_WINDOW:-$(get claimWindow)} FREEZE_WINDOW=${FREEZE_WINDOW:-$(get freezeWindow)}
@@ -185,7 +190,6 @@ case $1 in
       "then upgrade.sh finish $IMPL" ;;
 
   finish)
-    [ $# = 2 ] || usage
     is_address "$2"
     IMPL=$(echo "$2" | lower)
     jq -e --arg impl "$IMPL" '.upgrades // [] | any(.implementation == $impl)' "$DEPLOYMENT" >/dev/null \
@@ -200,5 +204,5 @@ case $1 in
       echo "not linked on Etherscan (ETHERSCAN_API_KEY, mainnet or Sepolia)"
     fi ;;
 
-  *) usage ;;
+  *) usage "unknown command $1" ;;
 esac
