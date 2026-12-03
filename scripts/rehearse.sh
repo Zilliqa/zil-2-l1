@@ -19,8 +19,11 @@
 #      batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
 #      request of an account within 24 h; a proof that has been paid is refused without using up the allowance of the
 #      legacy account's new proof, which is paid to its destination
-#   7. the two-step admin transfer: the timelock names a new admin, who must accept
-#   8. a gas report
+#   7. an upgrade: upgrade.sh deploys a new implementation after a dry run on a fork; governance.sh refuses to schedule
+#      an upgrade to a contract that is not an implementation for this escrow; the upgrade waits for the timelock's
+#      delay, and the escrow's state reads the same afterwards
+#   8. the two-step admin transfer: the timelock names a new admin, who must accept
+#   9. a gas report
 #
 # Environment:
 #   LIST       the migration list [../snapshot/out/snapshot.csv]
@@ -352,10 +355,53 @@ submit "$SOURCE" "$TOOL_ZK2" "$DESTINATION2" | jq -e '.error.code == -32002' >/d
 echo "the relayer refuses the paid proof and pays the correction to the new proof's destination"
 GAS+=("relayer: ZK claim, a correction on a new proof|$(relayer_log | grep -o 'gas_used=[0-9]*' | tail -1 | cut -d= -f2)")
 
-step "7. admin: the timelock names a new admin, who must accept"
+step "7. upgrade: a new implementation, dry-run on a fork, through the timelock's delay"
 TIMELOCK=$(jq -r .timelock "$DEPLOYMENT")
 ADMIN_ROLE=0x0000000000000000000000000000000000000000000000000000000000000000
+is_admin() { call "$ESCROW" 'hasRole(bytes32,address)(bool)' $ADMIN_ROLE "$1"; }
 lower() { tr 'A-F' 'a-f'; }
+IMPL_SLOT=0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
+running() { cast parse-bytes32-address "$(cast storage --rpc-url "$RPC" "$ESCROW" $IMPL_SLOT)" | lower; }
+escrow_state() {
+  for v in 'root()(bytes32)' 'outstanding()(uint256)' 'paused()(bool)'; do
+    call "$ESCROW" "$v"
+  done
+  is_admin "$TIMELOCK"
+  call "$ESCROW" 'hasRole(bytes32,address)(bool)' "$(cast keccak GUARDIAN_ROLE)" "$SAFE"
+  call "$ESCROW" 'overrideOf(bytes32)(uint256,bool)' "$SMALL_KEYHASH"
+  call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$SMALL_KEYHASH"
+  balance "$ESCROW"
+}
+# refused before anything is scheduled: the token (no implementation at all), and an escrow built for another token
+# (the relayer listens on 8547: the dry runs' forks use another port)
+export FORK_PORT=$((PORT + 3))
+refused_upgrade() {   # <implementation> <upgrade.sh's reason>
+  local out
+  out=$(SEND_KEY=$SAFE_KEY "$HERE/governance.sh" schedule upgrade "$1" 2>&1) && fail "an upgrade to $1 was scheduled"
+  echo "$out" | grep -q "$2" || fail "the upgrade to $1 was refused for another reason: $out"
+}
+refused_upgrade "$TOKEN" "is not a UUPS implementation"
+OTHER_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" --private-key $DEPLOYER_KEY --json \
+  src/L1Escrow_v1.sol:L1Escrow --constructor-args "$SAFE" 604800 10800 | jq -r .deployedTo)
+refused_upgrade "$OTHER_IMPL" "is not built for the deployment's token"
+echo "refused before scheduling: an upgrade to the token, and to an escrow implementation for another token"
+OLD_IMPL=$(running)
+DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH "$HERE/upgrade.sh" deploy >"$WORK/upgrade.log" 2>&1 \
+  || { cat "$WORK/upgrade.log" >&2; fail "upgrade.sh deploy"; }
+NEW_IMPL=$(jq -r '.upgrades[-1].implementation' "$DEPLOYMENT")
+grep "dry run" "$WORK/upgrade.log"
+BEFORE=$(escrow_state)
+gov schedule upgrade "$NEW_IMPL" 2>/dev/null
+gov execute upgrade "$NEW_IMPL" 2>/dev/null && fail "the upgrade executed before the delay"
+warp 3600
+gov execute upgrade "$NEW_IMPL" 2>/dev/null
+[ "$(running)" = "$NEW_IMPL" ] && [ "$OLD_IMPL" != "$NEW_IMPL" ] || fail "the escrow does not run the new implementation"
+[ "$(escrow_state)" = "$BEFORE" ] || fail "the escrow's state changed in the upgrade"
+"$HERE/upgrade.sh" finish "$NEW_IMPL" >/dev/null
+[ "$(jq -r '.upgrades[-1].executed' "$DEPLOYMENT")" = true ] || fail "the upgrade is not recorded as executed"
+echo "the escrow runs $NEW_IMPL (was $OLD_IMPL); its state reads the same"
+
+step "8. admin: the timelock names a new admin, who must accept"
 admin() { call "$ESCROW" 'defaultAdmin()(address)' | lower; }
 gov schedule transfer-admin "$NEW_ADMIN"
 gov execute transfer-admin "$NEW_ADMIN" 2>/dev/null && fail "admin transfer begun before the delay"
@@ -374,6 +420,6 @@ cast send -q --rpc-url "$RPC" --private-key $NEW_ADMIN_KEY "$ESCROW" 'renounceRo
   && fail "the admin renounced its role without a transfer to address(0) first"
 echo "the escrow's admin is the new admin, after the timelock's delay and the new admin's acceptance"
 
-step "8. gas"
+step "9. gas"
 printf '%s\n' "${GAS[@]}" | awk -F'|' '{printf "  %-45s %9d\n", $1, $2}'
 echo "rehearsal passed ($(jq -r .entries "$WORK/merkle/root.json") entries, root $(jq -r .root "$WORK/merkle/root.json"))"

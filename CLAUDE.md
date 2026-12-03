@@ -30,7 +30,7 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
 | Path | What | Language / tooling |
 |---|---|---|
 | `contracts/` | `L1Escrow_v1.sol`, `ZilToken.sol`, the Groth16 verifier; tests and the shared Merkle fixture (`test/fixtures/merkle.json`); OpenZeppelin v5.7 as submodules in `lib/` | Foundry (GPL-3.0) |
-| `scripts/` | `deploy.sh`, `verify.sh` (Etherscan and Sourcify, after a bytecode check), `governance.sh` (schedule, execute or cancel the Safe's timelock calls; pause; freeze; accept the admin role), `rehearse.sh` (end to end on anvil or a mainnet fork) | Bash, cast |
+| `scripts/` | `deploy.sh`, `verify.sh` (Etherscan and Sourcify, after a bytecode check), `upgrade.sh` (a new escrow implementation: dry run on a fork of the chain, deployment, verification, Etherscan's proxy link once executed), `governance.sh` (schedule, execute or cancel the Safe's timelock calls; pause; freeze; accept the admin role), `rehearse.sh` (end to end on anvil or a mainnet fork) | Bash, cast |
 | `relayer/` | the relayer: JSON-RPC `zil_sendTransaction` (any path; the app uses `/rpc`) and `GET /health`; local checks (Merkle proof, minimum, signature or proof), one request a day per account (per proof for a ZK claim) whatever becomes of the claim, a proof the escrow has paid before is refused, batches through Multicall3 (`allowFailure`) while the base fee is under the gas ceiling and the escrow is not paused; does not serve the app | Rust (jsonrpsee, alloy) |
 | `app/` | the claim app: a landing page with a read-only address check (`0x…` or `zil1…`) and a five-step flow: wallet linking (EIP-6963), account type, the direct claim's calldata or the ZKP app's, review, submission with the wallet or the relayer (`RELAYER_URL`, by default `/rpc` on the app's origin; an EVM account then signs the EIP-712 claim). Merkle proofs from the shards bundled as assets; a static site, built with `--dart-define=ESCROW_ADDRESS=…` | Flutter (web) |
 | `snapshot/` | `zil-snapshot`: compiles the list from a Zilliqa 2 checkpoint and a zq2 node's database, `merkle` writes the published files; holders' tools: `fetch`, `verify`, `proof` (also a legacy account's ZK claim) | Rust |
@@ -56,7 +56,7 @@ Prerequisites: Rust, Foundry, Flutter, `jq`. Clone with `--recurse-submodules`.
 (cd app && flutter test)
 git ls-files '*.sh' | xargs -n1 bash -n
 
-# end to end on anvil: list, deployment, root, claims of every kind, corrections, pause, the relayer, the admin handover
+# end to end on anvil: list, deployment, root, claims of every kind, corrections, pause, the relayer, an upgrade, the admin handover
 scripts/rehearse.sh   # LIST=<snapshot.csv> [snapshot/out/snapshot.csv]; FORK_URL=<mainnet RPC> runs it on a fork
 
 # the migration list (inputs: snapshot/README.md)

@@ -37,7 +37,9 @@
 #                                               `zil-snapshot proof`) for a key that is in the list and has no override
 #   sweep <to> <amount>                         sweepUnallocated(to, amount)
 #   update-delay <seconds>                      the timelock's own updateDelay(seconds)
-#   upgrade <implementation>                    upgradeToAndCall(implementation, "")
+#   upgrade <implementation>                    upgradeToAndCall(implementation, ""): an implementation that
+#                                               upgrade.sh deploy deployed; schedule and execute first run upgrade.sh
+#                                               check, the upgrade's dry run on a fork (KEYS, ALLOW_CHANGES)
 #   unpause                                     unpause(): claims resume
 #   transfer-admin <address>                    beginDefaultAdminTransfer(address): names the pending admin
 #   cancel-admin-transfer                       cancelDefaultAdminTransfer(): withdraws the pending admin
@@ -163,6 +165,8 @@ case $ACTION in
     TARGET=$TIMELOCK DATA=$(cast calldata 'updateDelay(uint256)' "$1") ;;
   upgrade)
     [ $# = 1 ] || usage
+    [ "$PHASE" = cancel ] || RPC=$RPC DEPLOYMENT=$DEPLOYMENT "$(dirname "$0")/upgrade.sh" check "$1" >&2 \
+      || die "the upgrade's dry run failed"
     TARGET=$ESCROW DATA=$(cast calldata 'upgradeToAndCall(address,bytes)' "$1" 0x) ;;
   unpause)
     [ $# = 0 ] || usage
