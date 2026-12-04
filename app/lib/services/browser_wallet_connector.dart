@@ -80,14 +80,6 @@ Future<void> _loadWalletConnect() {
 
 WalletConnector createWalletConnector() => BrowserWalletConnector();
 
-const _supportedWalletRdns = {
-  'io.metamask',
-  'io.bearby',
-  'com.binance.wallet',
-  'com.trustwallet.app',
-  // Add more supported RDNS identifiers here
-};
-
 class BrowserWalletConnector implements WalletConnector {
   final Map<String, EIP6963ProviderDetail> _discoveredProviders = {};
   JSFunction? _discoveryListener;
@@ -115,9 +107,7 @@ class BrowserWalletConnector implements WalletConnector {
       final info = detail.info;
 
       // Filter: Skip if UUID is empty, already discovered, or wallet is not supported
-      if (info.uuid.isEmpty ||
-          _discoveredProviders.containsKey(info.uuid) ||
-          !_supportedWalletRdns.contains(info.rdns)) {
+      if (info.uuid.isEmpty || _discoveredProviders.containsKey(info.uuid)) {
         return;
       }
 
@@ -132,7 +122,8 @@ class BrowserWalletConnector implements WalletConnector {
 
   @override
   Future<String?> connect(String walletId) async {
-    if (walletId == WalletOption.walletConnect.id) return _connectWalletConnect();
+    if (walletId == WalletOption.walletConnect.id)
+      return _connectWalletConnect();
 
     final detail = _discoveredProviders[walletId];
     if (detail == null) {
