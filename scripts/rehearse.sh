@@ -24,8 +24,12 @@
 #   7. an upgrade: upgrade.sh deploys a new implementation after a dry run on a fork; governance.sh refuses to schedule
 #      an upgrade to a contract that is not an implementation for this escrow; the upgrade waits for the timelock's
 #      delay, and the escrow's state reads the same afterwards
-#   8. the two-step admin transfer: the timelock names a new admin, who must accept
-#   9. a gas report
+#   8. new governance: the timelock's proposer, executor and canceller roles and the guardian role move to a second
+#      Safe, the timelock staying the escrow's admin; then a new timelock becomes the escrow's admin, accepting the
+#      transfer through its own operation; governance.sh and upgrade.sh follow the escrow's admin, and refuse a
+#      sender without the role
+#   9. the two-step admin transfer to a key: the timelock names a new admin, who must accept
+#  10. a gas report
 #
 #   rehearse.sh        runs the rehearsal, with the settings below as environment variables (it takes no arguments)
 #   rehearse.sh -h     prints this help and does nothing else
@@ -528,12 +532,85 @@ gov execute upgrade "$NEW_IMPL" 2>/dev/null
 [ "$(jq -r '.upgrades[-1].executed' "$DEPLOYMENT")" = true ] || fail "the upgrade is not recorded as executed"
 echo "the escrow runs $NEW_IMPL (was $OLD_IMPL); its state reads the same"
 
-step "8. admin: the timelock names a new admin, who must accept"
-admin() { call "$ESCROW" 'defaultAdmin()(address)' | lower; }
-gov schedule transfer-admin "$NEW_ADMIN"
-gov execute transfer-admin "$NEW_ADMIN" 2>/dev/null && fail "admin transfer begun before the delay"
+step "8a. new governance on the same timelock: its roles and the guardian role move to a second Safe"
+NEW_SAFE_KEY=0xdbda1821b80551c9d65939329250298aa3472ba22feea921c0cf5d620ea67b97   # anvil's account 8
+NEW_SAFE=$(cast wallet address --private-key $NEW_SAFE_KEY)
+new_gov() { LIST=$WORK/merkle SAFE=$NEW_SAFE SEND_KEY=$NEW_SAFE_KEY "$HERE/governance.sh" "$@" >/dev/null 2>&1; }
+timelock_role() {   # <timelock> <role> <account>
+  call "$1" 'hasRole(bytes32,address)(bool)' "$(cast keccak "$2")" "$3"
+}
+expect_refusal "the zero address cannot act" schedule grant-role proposer 0x0000000000000000000000000000000000000000
+expect_refusal "does not hold the canceller role: nothing to revoke" schedule revoke-role canceller "$NEW_SAFE"
+expect_refusal "moves with transfer-admin and accept-admin" schedule grant-role admin "$NEW_SAFE"
+expect_refusal "<role> is guardian, proposer, executor or canceller" schedule grant-role owner "$NEW_SAFE"
+for r in proposer executor canceller guardian; do gov schedule grant-role $r "$NEW_SAFE" 2>/dev/null; done
 warp 3600
-gov execute transfer-admin "$NEW_ADMIN"
+for r in proposer executor canceller guardian; do gov execute grant-role $r "$NEW_SAFE" 2>/dev/null; done
+expect_refusal "holds the proposer role already" schedule grant-role proposer "$NEW_SAFE"
+OUT=$(safe_tx schedule revoke-role proposer "$SAFE")
+echo "$OUT" | grep -q "WARNING: if nobody else holds the proposer role" || fail "revoking a proposer gave no warning: $OUT"
+# the Safe's own executor role goes last: it executes the revocations
+for r in proposer canceller guardian executor; do gov schedule revoke-role $r "$SAFE" 2>/dev/null; done
+warp 3600
+for r in proposer canceller guardian executor; do gov execute revoke-role $r "$SAFE" 2>/dev/null; done
+for r in PROPOSER_ROLE EXECUTOR_ROLE CANCELLER_ROLE; do
+  [ "$(timelock_role "$TIMELOCK" $r "$NEW_SAFE") $(timelock_role "$TIMELOCK" $r "$SAFE")" = "true false" ] \
+    || fail "the timelock's $r did not move to the second Safe"
+done
+[ "$(is_admin "$TIMELOCK")" = true ] || fail "the timelock is no longer the escrow's admin"
+# unpause executed in 6 with the default SALT: the unpauses here take another
+export SALT=0x$(printf '%064x' 8)
+expect_refusal "does not hold the proposer role" schedule unpause
+expect_refusal "is not a guardian" pause
+OUT=$(LIST=$WORK/merkle SAFE=$NEW_SAFE "$HERE/governance.sh" schedule unpause 2>/dev/null)
+[ "$(echo "$OUT" | jq -r .safe | lower)" = "$(echo "$NEW_SAFE" | lower)" ] || fail "the Safe transaction does not name the second Safe: $OUT"
+# the second Safe governs: it pauses as guardian, and unpauses and sweeps through the timelock
+LIST=$WORK/merkle SAFE=$NEW_SAFE SEND_KEY=$NEW_SAFE_KEY "$HERE/governance.sh" pause >/dev/null 2>&1 || fail "the second Safe could not pause"
+new_gov schedule unpause
+new_gov schedule sweep "$NEW_SAFE" 1000000000000000000
+warp 3600
+new_gov execute unpause
+new_gov execute sweep "$NEW_SAFE" 1000000000000000000
+[ "$(call "$ESCROW" 'paused()(bool)')" = false ] && [ "$(balance "$NEW_SAFE")" = 1000000000000000000 ] \
+  || fail "the second Safe's unpause and sweep did not execute"
+echo "the second Safe holds the timelock's roles and the guardian role, and governs; the first Safe is refused"
+
+step "8b. a new timelock as the escrow's admin: it accepts the transfer through its own operation"
+admin() { call "$ESCROW" 'defaultAdmin()(address)' | lower; }
+NEW_TIMELOCK=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" --private-key $DEPLOYER_KEY --json \
+  lib/openzeppelin-contracts/contracts/governance/TimelockController.sol:TimelockController \
+  --constructor-args 3600 "[$NEW_SAFE]" "[$NEW_SAFE]" 0x0000000000000000000000000000000000000000 | jq -r .deployedTo)
+SAFE=$NEW_SAFE expect_refusal "no pending admin" schedule accept-admin
+new_gov schedule transfer-admin "$NEW_TIMELOCK"
+warp 3600
+new_gov execute transfer-admin "$NEW_TIMELOCK"
+[ "$(admin)" = "$(echo "$TIMELOCK" | lower)" ] || fail "the admin changed before the new timelock accepted"
+SAFE=$NEW_SAFE expect_refusal "is a timelock: it accepts through its own operation" accept-admin
+expect_refusal "does not hold the proposer role of the timelock" schedule accept-admin
+new_gov schedule accept-admin
+new_gov execute accept-admin && fail "the new timelock accepted before its delay"
+warp 3600
+new_gov execute accept-admin
+[ "$(admin)" = "$(echo "$NEW_TIMELOCK" | lower)" ] && [ "$(is_admin "$TIMELOCK")" = false ] \
+  || fail "the new timelock did not take over the escrow's admin role"
+# governance.sh and upgrade.sh follow the escrow's admin: the operations go to the new timelock
+NOTE=$(LIST=$WORK/merkle SAFE=$NEW_SAFE "$HERE/governance.sh" schedule unpause 2>&1 >/dev/null)
+echo "$NOTE" | grep -q "the operation goes to $NEW_TIMELOCK" || fail "governance.sh does not say that the admin moved: $NOTE"
+new_gov schedule sweep "$NEW_SAFE" 1000000000000000000
+warp 3600
+new_gov execute sweep "$NEW_SAFE" 1000000000000000000
+[ "$(balance "$NEW_SAFE")" = 2000000000000000000 ] || fail "the sweep through the new timelock did not execute"
+SAFE=$NEW_SAFE KEYS=$SMALL_KEYHASH "$HERE/upgrade.sh" check "$OLD_IMPL" >"$WORK/upgrade-check.log" 2>&1 \
+  || { cat "$WORK/upgrade-check.log" >&2; fail "upgrade.sh check through the new timelock"; }
+echo "the new timelock $NEW_TIMELOCK is the escrow's admin; governance.sh and upgrade.sh go through it"
+unset SALT
+
+step "9. admin: the timelock names a key as the new admin, who must accept"
+TIMELOCK=$NEW_TIMELOCK
+new_gov schedule transfer-admin "$NEW_ADMIN"
+new_gov execute transfer-admin "$NEW_ADMIN" && fail "admin transfer begun before the delay"
+warp 3600
+new_gov execute transfer-admin "$NEW_ADMIN"
 [ "$(admin)" = "$(echo "$TIMELOCK" | lower)" ] || fail "the admin changed before acceptance"
 [ "$(cast call --rpc-url "$RPC" "$ESCROW" 'pendingDefaultAdmin()(address,uint48)' | head -1 | lower)" = "$(echo "$NEW_ADMIN" | lower)" ] \
   || fail "pending admin"
@@ -547,6 +624,6 @@ cast send -q --rpc-url "$RPC" --private-key $NEW_ADMIN_KEY "$ESCROW" 'renounceRo
   && fail "the admin renounced its role without a transfer to address(0) first"
 echo "the escrow's admin is the new admin, after the timelock's delay and the new admin's acceptance"
 
-step "9. gas"
+step "10. gas"
 printf '%s\n' "${GAS[@]}" | awk -F'|' '{printf "  %-45s %9d\n", $1, $2}'
 echo "rehearsal passed ($(jq -r .entries "$WORK/merkle/root.json") entries, root $(jq -r .root "$WORK/merkle/root.json"))"
