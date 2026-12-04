@@ -25,13 +25,6 @@ class _UnsupportedWalletConnector implements WalletConnector {
   Future<void> switchChain(int chainId) async => _unsupported();
 
   @override
-  Future<void> switchOrAddChain({
-    required int chainId,
-    required String chainName,
-    required String rpcUrl,
-  }) async => _unsupported();
-
-  @override
   Future<String> sendTransaction({
     required String account,
     required String to,

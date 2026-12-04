@@ -73,6 +73,15 @@ jobs:
       - name: Test
         working-directory: app
         run: flutter test
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/walletconnect/package-lock.json
+      - name: WalletConnect bundle
+        working-directory: app/walletconnect
+        # the packages exactly as package-lock.json pins them, without their install scripts
+        run: npm ci --ignore-scripts && npm run build && test -s ../web/walletconnect.js
 
   scripts:
     runs-on: ubuntu-latest
