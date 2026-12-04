@@ -79,12 +79,17 @@ copy of a live SQLite file can be torn, and a read-only RocksDB reader does not 
    network: the tool writes nothing to the node's directory (it opens `db.sqlite3` as immutable without a
    `db.sqlite3-wal`; with one, read-only without locks and with the WAL's index in memory, so it needs no
    `db.sqlite3-shm`). It prints the block's hash and state root and refuses a block that is not
-   canonical. Mainnet's state of block 40,172,400 (6.4M accounts) took 9 minutes and 220 MB:
+   canonical. It walks the state with `--threads` (32 by default) reads in flight, as on a node's disk each trie node
+   is a random read; it prints its progress every `--threads` of the 256 key prefixes. Mainnet's state of block
+   40,172,400 (6.4M accounts), from a 2.4 GB database held in memory, took 2.5 minutes and 1.5 GB. RocksDB opens
+   every SST file at once, more than Docker's default limit of open files, so the limit is raised as for the node
+   itself:
 
    ```bash
    N=42940800
    mkdir -p ~/export
-   docker run --rm --network none -v /data:/data:ro -v ~/export:/out zil-state-export /data/32769 $N /out/$N.ckpt
+   docker run --rm --network none --ulimit nofile=1000000:1000000 -v /data:/data:ro -v ~/export:/out \
+     zil-state-export /data/32769 $N /out/$N.ckpt
    ```
 
    The file is owned by root; `--user "$(id -u):$(id -g)"` writes it as you, if that user can read `/data`. Use it
@@ -106,7 +111,8 @@ copy of a live SQLite file can be torn, and a read-only RocksDB reader does not 
    SNAPSHOT_BLOCK=$N`.
 
 Without Docker: `(cd state-export && cargo build --release)` (it needs libclang), then
-`state-export/target/release/zil-state-export <data_dir>/<shard_id> <N> <N>.ckpt`.
+`state-export/target/release/zil-state-export <data_dir>/<shard_id> <N> <N>.ckpt` (after `ulimit -n 1000000`, which
+needs a hard limit at least that high).
 
 ## Stages
 

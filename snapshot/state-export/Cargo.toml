@@ -15,6 +15,7 @@ anyhow = "1"
 bincode = "2"
 clap = { version = "4", features = ["derive"] }
 eth_trie = { git = "https://github.com/Zilliqa/eth-trie.rs.git", rev = "90f821d596634408dce7eabc3cb5aca4fa0cf375" }
+rayon = "1"
 rocksdb = { version = "0.24", default-features = false, features = ["bindgen-runtime", "lz4", "snappy", "zstd"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde_json = "1"
