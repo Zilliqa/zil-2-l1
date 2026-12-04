@@ -337,12 +337,18 @@ esac
 # TIMELOCK setting, for an operation still pending on another timelock
 lc() { echo "$1" | tr 'A-F' 'a-f'; }
 DEPLOYED=$(jq -r .timelock "$DEPLOYMENT")
-MOVED=
+MOVED= OFF_ADMIN=
 if [ "$ACTION" = accept-admin ]; then
   [ $# = 0 ] || usage "accept-admin takes no arguments"
   PENDING=$(cast call --rpc-url "$RPC" "$ESCROW" 'pendingDefaultAdmin()(address,uint48)')
   PENDING_ADMIN=$(echo "$PENDING" | sed -n 1p) ACCEPT_FROM=$(echo "$PENDING" | sed -n 2p | cut -d' ' -f1)
-  TIMELOCK=${TIMELOCK:-$PENDING_ADMIN}
+  if [ -n "${TIMELOCK:-}" ]; then
+    [[ $TIMELOCK =~ ^0x[0-9a-fA-F]{40}$ ]] || die "TIMELOCK is a timelock's address, not $TIMELOCK"
+    is_timelock "$TIMELOCK" || die "TIMELOCK $TIMELOCK is not a timelock"
+  else
+    TIMELOCK=$PENDING_ADMIN
+    MOVED=" (if the accept-admin was scheduled on a timelock that is no longer the pending admin, TIMELOCK=<that timelock> reaches it)"
+  fi
   if [ "$PHASE" != cancel ]; then
     [ "$PENDING_ADMIN" != 0x0000000000000000000000000000000000000000 ] \
       || die "the escrow has no pending admin: the current admin's timelock schedules and executes transfer-admin <new timelock> first"
@@ -356,8 +362,12 @@ else
   if [ -n "${TIMELOCK:-}" ]; then
     [[ $TIMELOCK =~ ^0x[0-9a-fA-F]{40}$ ]] || die "TIMELOCK is a timelock's address, not $TIMELOCK"
     is_timelock "$TIMELOCK" || die "TIMELOCK $TIMELOCK is not a timelock"
-    [ "$(lc "$TIMELOCK")" = "$(lc "$ADMIN")" ] \
-      || echo "note: TIMELOCK $TIMELOCK is not the escrow's admin ($ADMIN): its calls to the escrow revert; it can cancel, or execute what does not call the escrow" >&2
+    if [ "$(lc "$TIMELOCK")" != "$(lc "$ADMIN")" ]; then
+      [ "$PHASE" != schedule ] \
+        || die "TIMELOCK $TIMELOCK is not the escrow's admin ($ADMIN): an operation scheduled there could not govern the escrow. Unset TIMELOCK to schedule on the admin; TIMELOCK only reaches an operation still pending on a former admin, to cancel or execute it"
+      OFF_ADMIN=1
+      echo "note: TIMELOCK $TIMELOCK is not the escrow's admin ($ADMIN): it can cancel, or execute an operation that does not call the escrow" >&2
+    fi
   else
     TIMELOCK=$ADMIN
     is_timelock "$TIMELOCK" || die "the escrow's admin $TIMELOCK is not a timelock: governance.sh builds timelock operations only"
@@ -492,6 +502,9 @@ case $ACTION in
   *) usage "unknown action $ACTION" ;;
 esac
 
+if [ -n "${OFF_ADMIN:-}" ] && [ "$PHASE" = execute ] && [ "$(lc "$TARGET")" = "$(lc "$ESCROW")" ]; then
+  die "TIMELOCK $TIMELOCK is not the escrow's admin: its call to the escrow would revert. Cancel this operation instead (cancel with the same TIMELOCK, action, arguments and SALT)"
+fi
 ID=$(cast call --rpc-url "$RPC" "$TIMELOCK" 'hashOperation(address,uint256,bytes,bytes32,bytes32)(bytes32)' \
   "$TARGET" 0 "$DATA" "$PREDECESSOR" "$SALT")
 # the operation's state at the timelock (OpenZeppelin: 0 unset, 1 waiting, 2 ready, 3 done): a Safe transaction for the

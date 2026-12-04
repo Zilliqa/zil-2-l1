@@ -609,6 +609,7 @@ new_gov execute sweep "$NEW_SAFE" 1000000000000000000
 SALT=0x$(printf '%064x' 9) SAFE=$NEW_SAFE expect_refusal "TIMELOCK=$TIMELOCK reaches an operation pending there" cancel sweep "$NEW_SAFE" 1
 TIMELOCK=$TIMELOCK SALT=0x$(printf '%064x' 9) new_gov cancel sweep "$NEW_SAFE" 1 || fail "TIMELOCK did not reach the old timelock's operation"
 TIMELOCK=$TIMELOCK SALT=0x$(printf '%064x' 9) SAFE=$NEW_SAFE expect_refusal "not scheduled on the timelock" cancel sweep "$NEW_SAFE" 1
+TIMELOCK=$TIMELOCK SAFE=$NEW_SAFE expect_refusal "is not the escrow's admin" schedule sweep "$NEW_SAFE" 1
 SAFE=$NEW_SAFE KEYS=$SMALL_KEYHASH "$HERE/upgrade.sh" check "$OLD_IMPL" >"$WORK/upgrade-check.log" 2>&1 \
   || { cat "$WORK/upgrade-check.log" >&2; fail "upgrade.sh check through the new timelock"; }
 echo "the new timelock $NEW_TIMELOCK is the escrow's admin; governance.sh and upgrade.sh go through it"
