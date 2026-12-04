@@ -36,7 +36,7 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
 | `snapshot/` | `zil-snapshot`: compiles the list from a Zilliqa 2 checkpoint and a zq2 node's database, `merkle` writes the published files; holders' tools: `fetch`, `verify`, `proof` (also a legacy account's ZK claim); `state-export/` (`zil-state-export`, its own crate and Dockerfile): exports one block's account state from a zq2 node's database as a checkpoint file | Rust |
 | `Dockerfile` | the relayer and a build of the app in one image; the relayer no longer serves the app (nothing reads `FLUTTER_HTDOCS`), so the app is hosted separately. `relayer/Dockerfile` builds the relayer alone | Docker |
 | `.github/workflows/ci.yaml` | forge tests, the Rust crates, the Flutter tests, `bash -n` on scripts | GitHub Actions |
-| `.github/workflows/pages.yaml` | builds the app (with `LIST`'s Merkle files and the repository variables `ESCROW_ADDRESS`, `RELAYER_URL` and `WALLETCONNECT_PROJECT_ID`), force-pushes the build to the `gh_pages` branch and deploys that branch to GitHub Pages | GitHub Actions |
+| `.github/workflows/pages.yaml` | builds the app (with `LIST`'s Merkle files and the repository variables `ESCROW_ADDRESS`, `RELAYER_URL` and `WALLETCONNECT_PROJECT_ID`), force-pushes the build to the `gh_pages` branch and deploys that branch to GitHub Pages, at https://claim.zilliqa.com | GitHub Actions |
 
 ## Branch strategy
 
@@ -92,7 +92,8 @@ DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600; an e
 - `pages.yaml` builds with the mock anvil list (`app/tool/anvil.csv`) for now: change its `LIST` once the list is
   published. Its `ESCROW_ADDRESS`, `RELAYER_URL` (required; it fails without them) and `WALLETCONNECT_PROJECT_ID` are
   repository variables, read when it runs: after changing one, rerun the workflow. `gh_pages` is
-  overwritten on every run (one orphan commit); the base href is `/<repository>/`, so a custom domain needs `/`.
+  overwritten on every run (one orphan commit). The base href is `/`: the app is served from the custom domain
+  `claim.zilliqa.com` (Settings > Pages), not from `<owner>.github.io/<repository>/`.
 - WalletConnect needs `app/web/walletconnect.js`, generated, not committed: `(cd app/walletconnect && npm ci
   --ignore-scripts && npm run build)` before `flutter build web` (Node 22; CI, `pages.yaml` and the `Dockerfile` do it).
   The app loads it only when WalletConnect is chosen. The project's allowlist on dashboard.reown.com must hold every
