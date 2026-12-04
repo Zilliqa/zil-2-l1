@@ -10,7 +10,9 @@ name = "zil-snapshot"
 path = "src/main.rs"
 
 [dependencies]
-alloy = { version = "1.8", default-features = false, features = ["std", "dyn-abi", "rpc-types-eth"] }
+alloy = { version = "1.8", default-features = false, features = ["std", "dyn-abi", "rpc-types-eth", "trie"] }
+# zq2's own Merkle Patricia trie (the fork zil-state-export reads the state with), for the storage tries' roots
+eth_trie = { git = "https://github.com/Zilliqa/eth-trie.rs.git", rev = "90f821d596634408dce7eabc3cb5aca4fa0cf375" }
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -27,6 +29,10 @@ zstd = "0.13"
 sha2 = "0.10"
 revm = { version = "38", default-features = false, features = ["std", "optional_balance_check", "optional_block_gas_limit", "optional_eip3607", "optional_no_base_fee"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+
+[dev-dependencies]
+# the tests write state files: zip with zstd compression, as zil-state-export writes them
+zip = { version = "2", default-features = false, features = ["zstd"] }
 
 [profile.release]
 debug = false

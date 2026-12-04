@@ -3,6 +3,7 @@
 //! L1Escrow's Merkle tree of it, and gives holders the tools to check it. See README.md.
 mod abi;
 mod checkpoint;
+mod stateroot;
 mod local;
 mod list;
 mod merkle;
@@ -36,8 +37,8 @@ const FIRST_STATE: u64 = 4770088; // mainnet's first block: the deposit contract
 #[command(version, about = "Compile the ZQ2 -> Ethereum migration list from a Zilliqa 2 checkpoint and a zq2 node's database (the stages, or all of them); holders check the published list and their entitlement with fetch, verify, key and proof (zil-snapshot <command> --help)")]
 struct Cli {
     /// A zq2 node's SQLite database (db.sqlite3) with the canonical blocks from 4,770,088 through the snapshot block:
-    /// blocks and event logs, opened read-only; required by every stage that reads chain state, which is read from the
-    /// checkpoint
+    /// blocks and event logs, opened read-only; required by the checkpoint stage (its state root check) and by every
+    /// stage that reads chain state, which is read from the checkpoint
     #[arg(long, help_heading = "Compilation options (the stages that compile the list; options go before the command)", env = "DB")]
     db: Option<PathBuf>,
     /// Block whose state is snapshotted: the block whose state the checkpoint holds, the checkpoint's block minus 3600
@@ -87,7 +88,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// decode the checkpoint's accounts -> accounts.tsv (and the checkpoint file with its SHA-256 -> CHECKPOINT)
+    /// check the checkpoint's state root against its block's in the database (needs --db), then decode its accounts ->
+    /// accounts.tsv (and the checkpoint file with its SHA-256 and state root -> CHECKPOINT); the stages that read the
+    /// checkpoint's state refuse a file this stage has not checked
     Checkpoint,
     /// check that accounts.tsv is the checkpoint's state (balances of probe accounts at the snapshot block)
     CkptBlock,
@@ -140,6 +143,15 @@ enum Cmd {
     /// An account's address and key (keccak256 of the 20-byte address), as JSON; ACCOUNT is a 0x… or zil1… address,
     /// or a key (then the address is null)
     Key { account: String },
+    /// A state file's state root (a Zilliqa 2 checkpoint or a zil-state-export file), recomputed from the file itself
+    /// and checked against every account's storage root: prints the block, its hash and the root, to compare with the
+    /// state root a block explorer or another node shows for that block (--eth-rpc compares with a node's)
+    StateRoot {
+        file: PathBuf,
+        /// a node's JSON-RPC endpoint: compare the root and the block hash with the ones it reports for the block
+        #[arg(long)]
+        eth_rpc: Option<String>,
+    },
     /// An account's entitlement and Merkle proof, rebuilt offline from the whole list: prints the root, the total,
     /// the account's key, amount and proof, and the calldata of a direct claim
     Proof {
@@ -169,6 +181,16 @@ enum Cmd {
 /// SHA-256 of zq2's blocked_recipients/staked_zils_001.bin, as zq2's blocked_recipients/README.md lists it
 const STAKED_ZILS_SHA256: &str = "f7431f69e9488602af1c9be35bfe404aacc9590354058dae90a3679589322d18";
 
+/// out/CHECKPOINT: the checkpoint file, its SHA-256, its checked state root, and whether out/accounts.tsv was decoded
+/// from it; `None` without a record or with one from before the state root was checked (no root)
+fn checkpoint_record(out: &Path) -> Option<(String, String, String, bool)> {
+    let r = std::fs::read_to_string(out.join("CHECKPOINT")).ok()?;
+    let mut parts = r.trim_end().rsplitn(4, ' ');
+    let (how, root, sha256, file) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let known = matches!(how, "decoded" | "external") && root.starts_with("0x") && root.len() == 66;
+    known.then(|| (file.to_string(), sha256.to_string(), root.to_string(), how == "decoded"))
+}
+
 pub fn sha256_file(p: &Path) -> Result<String> {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
@@ -182,28 +204,44 @@ struct Cfg {
 }
 
 impl Cfg {
-    /// accounts.tsv from the checkpoint file, unless --accounts names one or out/ holds this checkpoint's already
+    /// The checkpoint stage: checks the checkpoint's state root against its block's in the database, then decodes its
+    /// accounts (unless --accounts names an accounts.tsv). out/CHECKPOINT records "<file> <SHA-256> <state root>
+    /// <decoded|external>" once both are done; a rerun skips the check only for the same file with the same SHA-256,
+    /// and skips decoding only if out/accounts.tsv was decoded from it ("decoded"). The stages that read the
+    /// checkpoint's state (Cfg::rpc) refuse a file that the record does not name.
     fn checkpoint(&self) -> Result<()> {
-        if self.cli.accounts.is_some() {
-            return Ok(());
-        }
         let ckpt = self.cli.checkpoint_file.as_deref().context(
             "--checkpoint-file (CHECKPOINT_FILE) is required: the Zilliqa 2 checkpoint file (or zil-state-export file) whose state is the snapshot state",
         )?;
         let file = ckpt.display().to_string();
-        // the record is "<file> <SHA-256>": the file is everything before the last space
-        let recorded = std::fs::read_to_string(self.out().join("CHECKPOINT")).unwrap_or_default();
-        if self.accounts().exists() && recorded.trim_end().rsplit_once(' ').map(|(f, _)| f) == Some(file.as_str()) {
-            return Ok(());
-        }
-        // the checkpoint's SHA-256, published with the list so anyone can compile it from the same file
+        // the checkpoint's SHA-256, published with the list so anyone can compile it from the same file; hashed on
+        // every run, so that another file under the same name is checked again
         let sha256 = sha256_file(ckpt).with_context(|| format!("checkpoint {file}"))?;
         println!("checkpoint {file} SHA-256 {sha256}");
-        let tmp = self.out().join("accounts.tsv.part");
-        checkpoint::accounts(ckpt, &tmp)?;
-        std::fs::rename(tmp, self.accounts())?;
-        // after accounts.tsv: a stop in between leaves a record that does not match, so the next run decodes again
-        std::fs::write(self.out().join("CHECKPOINT"), format!("{file} {sha256}\n"))?;
+        let record = checkpoint_record(self.out()).filter(|(f, s, _, _)| f == &file && s == &sha256);
+        let verified = record.as_ref().map(|(_, _, root, _)| root.clone());
+        // accounts.tsv is ready: named by --accounts, or decoded from this very file by an earlier run (not one that
+        // an earlier run decoded from another file, while --accounts named this one)
+        let ready = self.cli.accounts.is_some() || (record.as_ref().is_some_and(|r| r.3) && self.accounts().exists());
+        if let (Some(root), true) = (&verified, ready) {
+            println!("checkpoint state root {root}, checked against the database before (out/CHECKPOINT)");
+            return Ok(());
+        }
+        // the checkpoint's state must be its block's: it must hash to that block's state root in the database
+        let db = self.cli.db.as_deref().context("--db (DB) is required: the checkpoint's state is checked against its block's state root")?;
+        let computed = stateroot::check_against_db(ckpt, db)?;
+        println!(
+            "checkpoint state root {} = its block's in the database ({} accounts, {} storage records)",
+            computed.root, computed.accounts, computed.records
+        );
+        if self.cli.accounts.is_none() {
+            let tmp = self.out().join("accounts.tsv.part");
+            checkpoint::accounts(ckpt, &tmp)?;
+            std::fs::rename(tmp, self.accounts())?;
+        }
+        // after accounts.tsv: a stop in between leaves a record that does not match, so the next run checks again
+        let how = if self.cli.accounts.is_none() { "decoded" } else { "external" };
+        std::fs::write(self.out().join("CHECKPOINT"), format!("{file} {sha256} {} {how}\n", computed.root))?;
         Ok(())
     }
     /// staked_zils_001.bin, refused unless its SHA-256 is the one zq2 lists
@@ -224,6 +262,12 @@ impl Cfg {
         if self.local.get().is_none() {
             let db = self.cli.db.as_deref().context("--db (DB) is required: a zq2 node's db.sqlite3")?;
             let ckpt = self.cli.checkpoint_file.as_deref().context("--checkpoint-file (CHECKPOINT_FILE) is required")?;
+            // the contract state is read from the checkpoint: only from one whose state root the checkpoint stage checked
+            let file = ckpt.display().to_string();
+            ensure!(
+                checkpoint_record(self.out()).is_some_and(|(f, _, _, _)| f == file),
+                "{file} is not the checkpoint out/CHECKPOINT records as checked: run the checkpoint stage first (it checks the state root)"
+            );
             let _ = self.local.set(Arc::new(local::Local::new(db, ckpt, block)?));
         }
         rpc::Rpc::local(self.local.get().unwrap().clone(), block)
@@ -277,8 +321,8 @@ async fn all(c: &Cfg, rpc: &rpc::Rpc) -> Result<()> {
         }
         std::fs::write(&snap_file, format!("{snap}\n"))?;
     }
-    step("C. snapshot accounts");
-    c.checkpoint()?;
+    // the checkpoint stage ran before (Cmd::All), so that no stage reads an unchecked checkpoint
+    step("C. snapshot accounts: checked and decoded above");
     step(&format!("0. accounts.tsv == the checkpoint's state at block {snap}"));
     ckpt::run(rpc, &c.accounts()).await?;
     step("1. validator keys (committee at the snapshot block)");
@@ -332,8 +376,8 @@ async fn all(c: &Cfg, rpc: &rpc::Rpc) -> Result<()> {
 async fn main() -> Result<()> {
     let c = Cfg { cli: Cli::parse(), local: OnceLock::new() };
     let out = c.out().to_path_buf();
-    // the list tools (merkle, fetch, verify, proof) name their own files
-    if !matches!(c.cli.cmd, Cmd::Merkle { .. } | Cmd::Fetch { .. } | Cmd::Verify { .. } | Cmd::Proof { .. } | Cmd::Key { .. }) {
+    // the list tools (merkle, fetch, verify, proof, key) and state-root name their own files
+    if !matches!(c.cli.cmd, Cmd::Merkle { .. } | Cmd::Fetch { .. } | Cmd::Verify { .. } | Cmd::Proof { .. } | Cmd::Key { .. } | Cmd::StateRoot { .. }) {
         std::fs::create_dir_all(&out)?;
     }
     let t0 = Instant::now();
@@ -409,12 +453,18 @@ async fn main() -> Result<()> {
             println!("{json}");
             return Ok(());
         }
+        Cmd::StateRoot { file, eth_rpc } => {
+            stateroot::cmd(file, eth_rpc.as_deref()).await?;
+            return Ok(());
+        }
         Cmd::Proof { account, list, expect_sha256, zkp_calldata, escrow, eth_rpc } => {
             let onchain = eth_rpc.as_deref().zip(escrow.as_deref());
             merkle::proof_cmd(account, list, expect_sha256.as_deref(), zkp_calldata.as_deref(), onchain).await?;
             None
         }
         Cmd::All => {
+            // the checkpoint's state root is checked before any stage reads the checkpoint
+            c.checkpoint()?;
             let rpc = c.rpc()?;
             all(&c, &rpc).await?;
             Some(rpc)
