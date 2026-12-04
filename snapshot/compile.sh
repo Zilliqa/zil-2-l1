@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compiles the migration list (out/snapshot.csv) offline from Zilliqa 2 data; see README.md.
-#   - CHECKPOINT_FILE (required): the Zilliqa 2 checkpoint file whose state is the snapshot state
-#   - SNAPSHOT_BLOCK (required): the block whose state it holds, the checkpoint's block minus 3600
+#   - CHECKPOINT_FILE (required): the Zilliqa 2 checkpoint file (or zil-state-export file) whose state is the snapshot state
+#   - SNAPSHOT_BLOCK (required): the block whose state it holds, the checkpoint's block minus 3600 (an export: its block)
 #   - STAKED_ZILS_FILE (required): zq2's blocked_recipients/staked_zils_001.bin (SHA-256 checked)
 #   - DB (required): a zq2 node's db.sqlite3, holding the canonical blocks from 4,770,088 through the snapshot block
 #     (read-only)
@@ -9,8 +9,8 @@
 # again unless REUSE_LOGS=1 (which uses the log files in out/). Prints the SHA-256
 # of the list and of the checkpoint (out/CHECKPOINT), to publish together.
 set -euo pipefail
-: "${CHECKPOINT_FILE:?CHECKPOINT_FILE is required: the Zilliqa 2 checkpoint file whose state is the snapshot state}"
-: "${SNAPSHOT_BLOCK:?SNAPSHOT_BLOCK is required: the block whose state the checkpoint holds (<N>.ckpt holds block N - 3600)}"
+: "${CHECKPOINT_FILE:?CHECKPOINT_FILE is required: the Zilliqa 2 checkpoint file (or zil-state-export file) whose state is the snapshot state}"
+: "${SNAPSHOT_BLOCK:?SNAPSHOT_BLOCK is required: the block whose state CHECKPOINT_FILE holds (a checkpoint <N>.ckpt: N - 3600; a zil-state-export file: its exported block)}"
 : "${STAKED_ZILS_FILE:?STAKED_ZILS_FILE is required: blocked_recipients/staked_zils_001.bin of the zq2 repository (README.md)}"
 : "${DB:?DB is required: the db.sqlite3 of a zq2 node, holding the canonical blocks from 4,770,088 through the snapshot block}"
 # absolute paths, as the script runs in its own directory

@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [snapshot, relayer]
+        crate: [snapshot, snapshot/state-export, relayer]
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust

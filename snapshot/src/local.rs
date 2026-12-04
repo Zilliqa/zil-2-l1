@@ -91,7 +91,7 @@ impl Local {
     pub fn new(db: &Path, ckpt: &Path, block: u64) -> Result<Self> {
         let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .with_context(|| format!("database {}", db.display()))?;
-        let (number, hash) = checkpoint::epoch_parent(ckpt)?;
+        let (number, hash) = checkpoint::block(ckpt)?;
         ensure!(number == block, "{} holds the state of block {number}, not {block}", ckpt.display());
         let (h, ts, gas_limit): (Vec<u8>, Vec<u8>, u64) = conn
             .query_row("SELECT block_hash, timestamp, gas_limit FROM blocks WHERE height = ?1 AND is_canonical", [block], |r| {

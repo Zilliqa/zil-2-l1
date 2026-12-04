@@ -1,6 +1,7 @@
 //! The accounts of the snapshot state, decoded from a Zilliqa 2 checkpoint file.
 //!
-//! A checkpoint (`<block>.ckpt`, published in the `zq2-mainnet-checkpoint` bucket) is a ZIP64 archive whose
+//! A checkpoint (`<block>.ckpt`, published in the `zq2-mainnet-checkpoint` bucket, or the file zil-state-export
+//! writes from a node's state, with `block.json` instead of the blocks) is a ZIP64 archive whose
 //! members are zstd-compressed. `state.bincode` holds the full state trie as a sequence of
 //! (key, account, storage records), outer encoding bincode `standard()` (varints):
 //!   key: Vec<u8> (keccak256(address)), account: Vec<u8>, storage: Vec<(Vec<u8>, Vec<u8>)>.
@@ -128,8 +129,19 @@ pub fn read(
     Ok(())
 }
 
-/// The number and hash of the block whose state the checkpoint holds (its epoch parent).
-pub fn epoch_parent(ckpt: &Path) -> Result<(u64, [u8; 32])> {
+/// The number and hash of the block whose state the checkpoint holds: `block.json` of a zil-state-export file, the
+/// epoch parent of a zq2 checkpoint.
+pub fn block(ckpt: &Path) -> Result<(u64, [u8; 32])> {
+    if zip::ZipArchive::new(BufReader::new(File::open(ckpt)?))?.index_for_name("block.json").is_some() {
+        let mut s = String::new();
+        member(ckpt, "block.json")?.r.read_to_string(&mut s)?;
+        let b: serde_json::Value = serde_json::from_str(&s).context("block.json")?;
+        let hash = crate::abi::unhex(b["hash"].as_str().context("block.json: hash")?)?;
+        return Ok((
+            b["number"].as_u64().context("block.json: number")?,
+            hash.try_into().map_err(|_| anyhow!("block.json: the hash is not 32 bytes"))?,
+        ));
+    }
     let mut r = member(ckpt, "epoch_parent.bincode")?;
     r.len()?;
     let number = r.len()? as u64;
