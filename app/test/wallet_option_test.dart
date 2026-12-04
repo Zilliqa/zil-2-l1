@@ -7,18 +7,18 @@ void main() {
   const metamask = WalletOption(id: 'uuid-1', name: 'MetaMask', icon: '');
   const trust = WalletOption(id: 'uuid-2', name: 'Trust Wallet', icon: '');
 
-  test('WalletConnect follows the browser wallets when it is enabled', () {
+  test('WalletConnect precedes the browser wallets when it is enabled', () {
     final offered = WalletOption.offered([
       metamask,
       trust,
     ], walletConnectEnabled: true);
     expect(offered.map((wallet) => wallet.id), [
+      'walletconnect',
       'uuid-1',
       'uuid-2',
-      'walletconnect',
     ]);
-    expect(offered.last.isWalletConnect, isTrue);
-    expect(offered.first.isWalletConnect, isFalse);
+    expect(offered.first.isWalletConnect, isTrue);
+    expect(offered.last.isWalletConnect, isFalse);
   });
 
   test('WalletConnect is offered alone when no browser wallet is found', () {

@@ -64,6 +64,8 @@ class ClaimFlowService extends ChangeNotifier {
   String? _submissionError;
   String? _submissionTxHash;
   bool _submittedToRelayer = false;
+  bool? _relayerAvailable;
+  int _relayerCheck = 0;
   int _currentStep = ClaimStep.first;
   int _connectionAttempt = 0;
   int _claimSigningAttempt = 0;
@@ -92,6 +94,9 @@ class ClaimFlowService extends ChangeNotifier {
   String? get submissionTxHash => _submissionTxHash;
   /// Whether the relayer accepted the claim; [submissionTxHash] is then its ID for the claim, not a transaction hash.
   bool get submittedToRelayer => _submittedToRelayer;
+  /// Whether the relayer answered its health check: `null` while it is checked, and Gasless Submission is only
+  /// offered when it is `true`.
+  bool? get relayerAvailable => _relayerAvailable;
   /// Whether the linked account holds ETH, which a submission with the wallet needs for gas.
   bool get hasEthBalance => _hasPositiveBalance(_ethBalance);
   int get currentStep => _currentStep;
@@ -378,6 +383,19 @@ class ClaimFlowService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Checks the relayer's `GET /health` for the submission step.
+  Future<void> checkRelayer() async {
+    final request = ++_relayerCheck;
+    _relayerAvailable = null;
+    notifyListeners();
+
+    final available = await _manualSubmissionService.isAvailable(endpoint: EscrowConfig.relayerUrl);
+
+    if (_isDisposed || request != _relayerCheck) return;
+    _relayerAvailable = available;
+    notifyListeners();
+  }
+
   /// Forgets the ETH balance and the submission's result, e.g. after the account or the claim changed.
   void _invalidateSubmission() {
     _ethBalanceRequest++;
@@ -421,7 +439,7 @@ class ClaimFlowService extends ChangeNotifier {
   Future<void> submitManually() async {
     final calldata = submissionCalldata;
     final account = _walletAddress;
-    if (_isSubmitting || calldata == null || proofPaid) return;
+    if (_isSubmitting || calldata == null || proofPaid || _relayerAvailable != true) return;
     if (account == null) {
       _submissionError = 'Connect a wallet before submitting.';
       notifyListeners();
@@ -527,6 +545,7 @@ class ClaimFlowService extends ChangeNotifier {
     }
     if (_currentStep == ClaimStep.last) {
       unawaited(loadEthBalance());
+      unawaited(checkRelayer());
     }
   }
 
@@ -555,6 +574,7 @@ class ClaimFlowService extends ChangeNotifier {
     notifyListeners();
     if (_currentStep == ClaimStep.last) {
       unawaited(loadEthBalance());
+      unawaited(checkRelayer());
     }
   }
 
@@ -647,6 +667,8 @@ class ClaimFlowService extends ChangeNotifier {
     _connectionAttempt++;
     _entitlementRequest++;
     _ethBalanceRequest++;
+    _relayerCheck++;
+    _relayerAvailable = null;
     _invalidateLegacyLeaf();
     _walletConnector.disconnect();
     _wallets = [];

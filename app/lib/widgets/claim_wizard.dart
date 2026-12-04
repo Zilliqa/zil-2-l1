@@ -72,6 +72,8 @@ class ClaimWizard extends StatelessWidget {
                           : flow.currentStep == ClaimStep.userInputs.index ||
                                 flow.currentStep == ClaimStep.confirmation.index
                           ? 820
+                          : flow.currentStep == ClaimStep.linkWallet.index
+                          ? 780 // room for the recommended wallets
                           : 650,
                       child: Stepper(
                         type: StepperType.horizontal,

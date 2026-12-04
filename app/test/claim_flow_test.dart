@@ -135,7 +135,11 @@ Future<(ClaimFlowService, _Wallet, _Entitlements, _Balances)> _connected(
   final flow = ClaimFlowService(
     wallet,
     balances,
-    manualSubmissionService: relayer ?? ManualSubmissionService(),
+    manualSubmissionService:
+        relayer ??
+        ManualSubmissionService(
+          client: MockClient((_) async => http.Response('{"jsonrpc":"2.0","id":0,"result":"ok"}', 200)),
+        ),
     entitlementReader: entitlements,
   );
   flow.beginClaim();
@@ -201,6 +205,7 @@ void main() {
     Map<String, dynamic>? sent;
     final relayer = ManualSubmissionService(
       client: MockClient((request) async {
+        if (request.method == 'GET') return http.Response('ok', 200); // the health check
         sent = ((jsonDecode(request.body) as Map<String, dynamic>)['params'] as List)[0] as Map<String, dynamic>;
         return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
       }),
@@ -361,7 +366,8 @@ void main() {
     var relayed = 0;
     await tester.runAsync(() async {
       final relayer = ManualSubmissionService(
-        client: MockClient((_) async {
+        client: MockClient((request) async {
+          if (request.method == 'GET') return http.Response('ok', 200); // the health check
           relayed++;
           return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
         }),
@@ -429,6 +435,7 @@ void main() {
     Map<String, dynamic>? sent;
     final relayer = ManualSubmissionService(
       client: MockClient((request) async {
+        if (request.method == 'GET') return http.Response('ok', 200); // the health check
         sent = ((jsonDecode(request.body) as Map<String, dynamic>)['params'] as List)[0] as Map<String, dynamic>;
         return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
       }),
@@ -451,5 +458,36 @@ void main() {
       'to': _destination,
       'data': ClaimCalldata.encodeZk(zkpAppCalldata: _zkpAppCalldata, leaf: _leaf),
     });
+  });
+
+  testWidgets('while the relayer\'s health check fails, Gasless Submission is disabled', (tester) async {
+    late ClaimFlowService flow;
+    var relayed = 0;
+    await tester.runAsync(() async {
+      final relayer = ManualSubmissionService(
+        client: MockClient((request) async {
+          if (request.method == 'GET') return http.Response('unavailable', 503);
+          relayed++;
+          return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
+        }),
+      );
+      (flow, _, _, _) = await _connected(_signer, relayer: relayer);
+      flow.continueFlow(); // account type: individual
+      flow.continueFlow(); // calldata
+      await _settle();
+      flow.continueFlow(); // confirmation
+      await _settle();
+      flow.continueFlow(); // submission
+      await _settle();
+      await flow.submitManually();
+    });
+    expect(flow.relayerAvailable, isFalse);
+    expect(relayed, 0);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SingleChildScrollView(child: ClaimStepContent(step: flow.currentStep, flow: flow))),
+    ));
+    expect(find.byKey(const Key('relayer-status')), findsOneWidget);
+    expect(tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Gasless Submission')).onPressed, isNull);
+    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Submit on Ethereum')).onPressed, isNotNull);
   });
 }

@@ -14,6 +14,9 @@ import 'package:claim_app/models/zilliqa_address.dart';
 import 'package:claim_app/main.dart';
 import 'package:claim_app/services/account_balance_service.dart';
 import 'package:claim_app/services/entitlement_service.dart';
+import 'package:claim_app/services/manual_submission_service.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:claim_app/services/wallet_connector.dart';
 import 'package:claim_app/widgets/claim_theme.dart';
 
@@ -438,7 +441,7 @@ void main() {
     tester.view.physicalSize = const Size(1280, 1600);
     tester.view.devicePixelRatio = 1;
     await tester.pumpWidget(
-      MyApp(walletConnector: walletConnector, balanceReader: balanceReader, entitlementReader: entitlements),
+      MyApp(walletConnector: walletConnector, balanceReader: balanceReader, entitlementReader: entitlements, manualSubmissionService: _healthyRelayer()),
     );
 
     await tester.tap(find.text('Get Started'));
@@ -531,6 +534,10 @@ String _legacyCalldata({required int chainId, required String destination}) {
       List.filled(8, ''.padLeft(64, '0')).join() +
       words.join();
 }
+
+/// A relayer whose `GET /health` answers.
+ManualSubmissionService _healthyRelayer() =>
+    ManualSubmissionService(client: MockClient((_) async => http.Response('{"jsonrpc":"2.0","id":0,"result":"ok"}', 200)));
 
 class _FakeWalletConnector implements WalletConnector {
   static const _wallet = WalletOption(

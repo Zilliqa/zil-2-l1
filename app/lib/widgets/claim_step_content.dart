@@ -47,10 +47,16 @@ class _WalletStep extends StatelessWidget {
           title: 'Connect your wallet',
           description: [
             'Choose an installed EVM wallet and approve the connection request to link your account. Please link the account that will be receiving the claimed funds. This application assumes that the linked wallet is the one that will be receiving the funds.',
+            [
+              'Recommended browser wallets:',
+              '•  Binance Wallet',
+              '•  MetaMask',
+              '•  Trust Wallet',
+            ].join('\n'),
             if (EscrowConfig.walletConnectEnabled)
               'For a wallet that is not a browser extension, such as Fireblocks or a mobile wallet, choose WalletConnect: scan its QR code with the wallet, or copy its link and paste it into the wallet. A custodial wallet may hold each signature until its approvers sign it; keep this page open meanwhile.',
             'If you have multiple accounts, link them one at a time from within this app. Once linked, you may also unlink it from within this app. Alternatively, refer to your wallet documentation on how to unlink a linked application.',
-            'If your wallet is not supported, consider importing your private key into one of the supported wallets.',
+            'If your wallet is not supported, consider importing your private key into one of the recommended wallets.',
           ],
         ),
         const SizedBox(height: 22),
@@ -478,13 +484,27 @@ class _InstructionsStep extends StatelessWidget {
                 !submitting &&
                     flow.submissionTxHash == null &&
                     calldata != null &&
-                    !flow.proofPaid
+                    !flow.proofPaid &&
+                    flow.relayerAvailable == true
                 ? flow.submitManually
                 : null,
             icon: const Icon(Icons.cloud_upload_outlined),
             label: const Text('Gasless Submission'),
           ),
         ),
+        if (flow.relayerAvailable != true) ...[
+          const SizedBox(height: 8),
+          Text(
+            flow.relayerAvailable == null
+                ? 'Checking the relayer...'
+                : 'The relayer is unavailable at the moment, so Gasless Submission is disabled. Submit with your wallet, or come back later.',
+            key: const Key('relayer-status'),
+            style: TextStyle(
+              color: flow.relayerAvailable == null ? ClaimColors.mutedInk : const Color(0xFFB3261E),
+              height: 1.45,
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
         Text(
           'With Gasless Submission, the relayer submits your claim and pays the gas fees, for entitlements of at least ${EscrowConfig.relayerMinimumZil} ZIL; smaller ones are submitted with your wallet. The relayer sends claims while Ethereum gas is below its limit, so yours may wait in its queue until gas is low enough.${flow.draft.accountType == ClaimAccountType.individual ? ' Your signed claim stays valid for ${EscrowConfig.claimLifetime.inDays} days.' : ''}',

@@ -19,12 +19,12 @@ class WalletOption {
 
   bool get isWalletConnect => id == walletConnect.id;
 
-  /// The wallets to offer: the browser wallets found (EIP-6963), then WalletConnect when it is enabled.
+  /// The wallets to offer: WalletConnect first when it is enabled, then the browser wallets found (EIP-6963).
   static List<WalletOption> offered(
     Iterable<WalletOption> discovered, {
     required bool walletConnectEnabled,
   }) => [
-    ...discovered.where((wallet) => !wallet.isWalletConnect),
     if (walletConnectEnabled) walletConnect,
+    ...discovered.where((wallet) => !wallet.isWalletConnect),
   ];
 }
