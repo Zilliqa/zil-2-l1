@@ -70,7 +70,7 @@ CHAIN=$(cast chain-id --rpc-url "$RPC")
 [ "$(get chainId)" = "$CHAIN" ] || fail "$DEPLOYMENT is for chain $(get chainId), the RPC is chain $CHAIN"
 # the timelock that upgrades: the escrow's admin as the chain says now (the deployment's timelock until the admin moves)
 TIMELOCK=$(cast call --rpc-url "$RPC" "$ESCROW" 'defaultAdmin()(address)')
-cast call --rpc-url "$RPC" "$TIMELOCK" 'getMinDelay()(uint256)' >/dev/null 2>&1 \
+[ "$1" = finish ] || cast call --rpc-url "$RPC" "$TIMELOCK" 'getMinDelay()(uint256)' >/dev/null 2>&1 \
   || fail "the escrow's admin $TIMELOCK is not a timelock: upgrade.sh checks an upgrade through a timelock only"
 IMPL_SLOT=0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
 implementation() { cast parse-bytes32-address "$(cast storage --rpc-url "$1" "$ESCROW" $IMPL_SLOT)" | lower; }

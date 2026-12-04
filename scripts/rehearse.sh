@@ -569,6 +569,9 @@ LIST=$WORK/merkle SAFE=$NEW_SAFE SEND_KEY=$NEW_SAFE_KEY "$HERE/governance.sh" pa
 new_gov schedule unpause
 new_gov schedule sweep "$NEW_SAFE" 1000000000000000000
 warp 3600
+# the first Safe no longer executes or cancels
+expect_refusal "does not hold the executor role" execute unpause
+expect_refusal "does not hold the canceller role" cancel unpause
 new_gov execute unpause
 new_gov execute sweep "$NEW_SAFE" 1000000000000000000
 [ "$(call "$ESCROW" 'paused()(bool)')" = false ] && [ "$(balance "$NEW_SAFE")" = 1000000000000000000 ] \
@@ -582,13 +585,15 @@ NEW_TIMELOCK=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC"
   --constructor-args 3600 "[$NEW_SAFE]" "[$NEW_SAFE]" 0x0000000000000000000000000000000000000000 | jq -r .deployedTo)
 SAFE=$NEW_SAFE expect_refusal "no pending admin" schedule accept-admin
 new_gov schedule transfer-admin "$NEW_TIMELOCK"
+# left pending on the old timelock, cancelled below once the admin has moved
+SALT=0x$(printf '%064x' 9) new_gov schedule sweep "$NEW_SAFE" 1
 warp 3600
 new_gov execute transfer-admin "$NEW_TIMELOCK"
 [ "$(admin)" = "$(echo "$TIMELOCK" | lower)" ] || fail "the admin changed before the new timelock accepted"
 SAFE=$NEW_SAFE expect_refusal "is a timelock: it accepts through its own operation" accept-admin
 expect_refusal "does not hold the proposer role of the timelock" schedule accept-admin
 new_gov schedule accept-admin
-new_gov execute accept-admin && fail "the new timelock accepted before its delay"
+SAFE=$NEW_SAFE expect_refusal "not executable before" execute accept-admin
 warp 3600
 new_gov execute accept-admin
 [ "$(admin)" = "$(echo "$NEW_TIMELOCK" | lower)" ] && [ "$(is_admin "$TIMELOCK")" = false ] \
@@ -600,13 +605,17 @@ new_gov schedule sweep "$NEW_SAFE" 1000000000000000000
 warp 3600
 new_gov execute sweep "$NEW_SAFE" 1000000000000000000
 [ "$(balance "$NEW_SAFE")" = 2000000000000000000 ] || fail "the sweep through the new timelock did not execute"
+# an operation left on the old timelock: the script points to TIMELOCK, which reaches it
+SALT=0x$(printf '%064x' 9) SAFE=$NEW_SAFE expect_refusal "TIMELOCK=$TIMELOCK reaches an operation pending there" cancel sweep "$NEW_SAFE" 1
+TIMELOCK=$TIMELOCK SALT=0x$(printf '%064x' 9) new_gov cancel sweep "$NEW_SAFE" 1 || fail "TIMELOCK did not reach the old timelock's operation"
+TIMELOCK=$TIMELOCK SALT=0x$(printf '%064x' 9) SAFE=$NEW_SAFE expect_refusal "not scheduled on the timelock" cancel sweep "$NEW_SAFE" 1
 SAFE=$NEW_SAFE KEYS=$SMALL_KEYHASH "$HERE/upgrade.sh" check "$OLD_IMPL" >"$WORK/upgrade-check.log" 2>&1 \
   || { cat "$WORK/upgrade-check.log" >&2; fail "upgrade.sh check through the new timelock"; }
 echo "the new timelock $NEW_TIMELOCK is the escrow's admin; governance.sh and upgrade.sh go through it"
 unset SALT
 
 step "9. admin: the timelock names a key as the new admin, who must accept"
-TIMELOCK=$NEW_TIMELOCK
+TIMELOCK=$NEW_TIMELOCK   # the rehearsal's own variable, not exported: governance.sh follows the escrow's admin
 new_gov schedule transfer-admin "$NEW_ADMIN"
 new_gov execute transfer-admin "$NEW_ADMIN" && fail "admin transfer begun before the delay"
 warp 3600
