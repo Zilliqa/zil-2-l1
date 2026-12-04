@@ -76,4 +76,29 @@ void main() {
       ),
     );
   });
+
+  test('the health URL sits beside the relayer\'s endpoint', () {
+    expect(ManualSubmissionService.healthUrl('/rpc').toString(), '/health');
+    expect(ManualSubmissionService.healthUrl('https://relayer.example/rpc').toString(), 'https://relayer.example/health');
+    expect(ManualSubmissionService.healthUrl('https://relayer.example').toString(), 'https://relayer.example/health');
+  });
+
+  test('the relayer is available only when GET /health succeeds', () async {
+    Uri? checked;
+    final up = ManualSubmissionService(
+      client: MockClient((request) async {
+        checked = request.url;
+        expect(request.method, 'GET');
+        return http.Response('{"jsonrpc":"2.0","id":0,"result":"ok"}', 200);
+      }),
+    );
+    expect(await up.isAvailable(endpoint: 'https://relayer.example/rpc'), isTrue);
+    expect(checked.toString(), 'https://relayer.example/health');
+
+    final down = ManualSubmissionService(client: MockClient((_) async => http.Response('', 502)));
+    expect(await down.isAvailable(endpoint: 'https://relayer.example/rpc'), isFalse);
+
+    final unreachable = ManualSubmissionService(client: MockClient((_) async => throw http.ClientException('refused')));
+    expect(await unreachable.isAvailable(endpoint: 'https://relayer.example/rpc'), isFalse);
+  });
 }

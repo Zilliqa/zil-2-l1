@@ -69,6 +69,22 @@ class ManualSubmissionService {
     return hash;
   }
 
+  /// Whether the relayer answers `GET /health` with a success: its health URL is `health` resolved against
+  /// [endpoint] (`/rpc` → `/health`, `https://relayer.example/rpc` → `https://relayer.example/health`).
+  Future<bool> isAvailable({required String endpoint}) async {
+    try {
+      final client = _client ??= http.Client();
+      final response = await client
+          .get(healthUrl(endpoint))
+          .timeout(const Duration(seconds: 10));
+      return response.statusCode >= 200 && response.statusCode < 300;
+    } on Object {
+      return false;
+    }
+  }
+
+  static Uri healthUrl(String endpoint) => Uri.parse(endpoint).resolve('health');
+
   void dispose() {
     if (_ownsClient) _client?.close();
     _client = null;

@@ -484,13 +484,27 @@ class _InstructionsStep extends StatelessWidget {
                 !submitting &&
                     flow.submissionTxHash == null &&
                     calldata != null &&
-                    !flow.proofPaid
+                    !flow.proofPaid &&
+                    flow.relayerAvailable == true
                 ? flow.submitManually
                 : null,
             icon: const Icon(Icons.cloud_upload_outlined),
             label: const Text('Gasless Submission'),
           ),
         ),
+        if (flow.relayerAvailable != true) ...[
+          const SizedBox(height: 8),
+          Text(
+            flow.relayerAvailable == null
+                ? 'Checking the relayer...'
+                : 'The relayer is unavailable at the moment, so Gasless Submission is disabled. Submit with your wallet, or come back later.',
+            key: const Key('relayer-status'),
+            style: TextStyle(
+              color: flow.relayerAvailable == null ? ClaimColors.mutedInk : const Color(0xFFB3261E),
+              height: 1.45,
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
         Text(
           'With Gasless Submission, the relayer submits your claim and pays the gas fees, for entitlements of at least ${EscrowConfig.relayerMinimumZil} ZIL; smaller ones are submitted with your wallet. The relayer sends claims while Ethereum gas is below its limit, so yours may wait in its queue until gas is low enough.${flow.draft.accountType == ClaimAccountType.individual ? ' Your signed claim stays valid for ${EscrowConfig.claimLifetime.inDays} days.' : ''}',

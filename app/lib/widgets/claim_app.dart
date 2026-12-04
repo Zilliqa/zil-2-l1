@@ -4,6 +4,7 @@ import '../config.dart';
 import '../services/account_balance_service.dart';
 import '../services/claim_flow_service.dart';
 import '../services/entitlement_service.dart';
+import '../services/manual_submission_service.dart';
 import '../services/wallet_connector.dart';
 import '../services/wallet_connector_factory.dart';
 import 'claim_theme.dart';
@@ -11,11 +12,12 @@ import 'claim_wizard.dart';
 import 'landing_page.dart';
 
 class MyApp extends StatelessWidget {
-  const MyApp({this.walletConnector, this.balanceReader, this.entitlementReader, super.key});
+  const MyApp({this.walletConnector, this.balanceReader, this.entitlementReader, this.manualSubmissionService, super.key});
 
   final WalletConnector? walletConnector;
   final AccountBalanceReader? balanceReader;
   final EntitlementReader? entitlementReader;
+  final ManualSubmissionService? manualSubmissionService;
 
   @override
   Widget build(BuildContext context) {
@@ -26,17 +28,19 @@ class MyApp extends StatelessWidget {
         walletConnector: walletConnector,
         balanceReader: balanceReader,
         entitlementReader: entitlementReader,
+        manualSubmissionService: manualSubmissionService,
       ),
     );
   }
 }
 
 class ClaimPortal extends StatefulWidget {
-  const ClaimPortal({this.walletConnector, this.balanceReader, this.entitlementReader, super.key});
+  const ClaimPortal({this.walletConnector, this.balanceReader, this.entitlementReader, this.manualSubmissionService, super.key});
 
   final WalletConnector? walletConnector;
   final AccountBalanceReader? balanceReader;
   final EntitlementReader? entitlementReader;
+  final ManualSubmissionService? manualSubmissionService;
 
   @override
   State<ClaimPortal> createState() => _ClaimPortalState();
@@ -52,6 +56,7 @@ class _ClaimPortalState extends State<ClaimPortal> {
       widget.walletConnector ?? createWalletConnector(),
       widget.balanceReader ?? AccountBalanceService(rpcUrl: EscrowConfig.rpcUrl),
       entitlementReader: widget.entitlementReader,
+      manualSubmissionService: widget.manualSubmissionService,
     );
   }
 
