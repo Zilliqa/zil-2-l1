@@ -7,13 +7,14 @@ name: Pages
 #   ESCROW_ADDRESS            the escrow (L1Escrow proxy) the app claims from (required)
 #   RELAYER_URL               the relayer's full JSON-RPC URL, e.g. https://relayer.example/rpc (required)
 #   WALLETCONNECT_PROJECT_ID  the WalletConnect (Reown) project ID; without it the app offers browser wallets only.
-#                             Its allowlist on dashboard.reown.com must hold the Pages origin
+#                             Its allowlist on dashboard.reown.com must hold https://claim.zilliqa.com
 # They are public: they end up in the built app.
 #
 # For now the app bundles the Merkle files of the mock anvil list (app/tool/anvil.csv, via app/tool/mock_merkle.sh):
 # replace LIST once the list is published. An app built with another list's files refuses every lookup.
 #
-# Settings > Pages > Source must be "GitHub Actions".
+# Settings > Pages > Source must be "GitHub Actions", and its custom domain claim.zilliqa.com (a CNAME record to
+# zilliqa.github.io): the app is built for the root of its origin, so it does not load from <owner>.github.io/<repo>/.
 
 on:
   push:
@@ -88,7 +89,7 @@ jobs:
           # the packages exactly as app/pubspec.lock pins them
           flutter pub get --enforce-lockfile
           flutter build web --release \
-            --base-href "/${GITHUB_REPOSITORY#*/}/" \
+            --base-href / \
             --dart-define=ESCROW_ADDRESS="$ESCROW_ADDRESS" \
             --dart-define=RELAYER_URL="$RELAYER_URL" \
             --dart-define=WALLETCONNECT_PROJECT_ID="$WALLETCONNECT_PROJECT_ID"
