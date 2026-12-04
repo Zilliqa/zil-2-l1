@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Upgrades the L1Escrow proxy of a deployment (deploy.sh's JSON) to a new implementation. Three steps, around the
-# Safe's timelock calls:
+# Upgrades the L1Escrow proxy of a deployment (deploy.sh's JSON) to a new implementation (upgrade.sh -h prints this
+# help). Three steps, around the Safe's timelock calls:
 #
 #   upgrade.sh deploy             deploys the new implementation, after a dry run on a fork of the chain; records it
 #                                 in DEPLOYMENT (.upgrades) and, with VERIFY=1, publishes its source on Etherscan and
@@ -32,22 +32,35 @@
 #                  for deploy: the new implementation's immutables [the deployment's claimWindow, freezeWindow]
 #   KEYS           account keys (keccak256 of the address, space-separated) whose override and freeze the dry run
 #                  compares too, e.g. corrected or claimed ones [none]
-#   ALLOW_CHANGES  1: the dry run reports a changed view instead of failing, for an upgrade that changes one on purpose
+#   ALLOW_CHANGES  1: the dry run reports a changed view instead of failing, for an upgrade that changes one on purpose;
+#                  it does not relax the window rules: the new implementation's CLAIM_WINDOW must be at least 6 days
+#                  and its FREEZE_WINDOW at least the timelock's delay plus FREEZE_MARGIN
+#   FREEZE_MARGIN  the time governance.sh leaves to execute a lowering before its key's freeze ends, in seconds
+#                  [86400, 1 day]
+#   CONFIRM        for deploy: 1 deploys without the prompt (after the dry run, it shows what it will deploy and
+#                  asks to type "deploy") [0]
 #   VERIFY         for deploy: 1 publishes the source (verify.sh; ETHERSCAN_API_KEY, mainnet and Sepolia only) [0]
 #   ETHERSCAN_API_KEY
 #                  for finish: links the proxy on Etherscan, on mainnet and Sepolia (skipped without it)
 #   FORK_PORT      the dry run's anvil port [8547]
 set -euo pipefail
 
+help() { sed -n "2,$(( $(grep -n '^set -euo pipefail' "$0" | cut -d: -f1) - 1 ))p" "$0" | sed -E 's/^# ?//'; }
+usage() { echo "upgrade.sh: $*. upgrade.sh -h for help" >&2; exit 2; }
+case "${1:-}" in
+  -h | --help | help) help; exit 0 ;;
+  '') help >&2; exit 2 ;;
+  check | finish) [ $# = 2 ] || usage "$1 takes one argument, the new implementation's address: upgrade.sh $1 <implementation>" ;;
+  deploy) [ $# = 1 ] || usage "deploy takes no arguments; its settings are environment variables" ;;
+  *) usage "unknown command $1: deploy, check or finish" ;;
+esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 CONTRACTS=$(cd "$HERE/../contracts" && pwd)
-: "${RPC:?RPC is required}"
+[ -n "${RPC:-}" ] || { echo "upgrade.sh: RPC is required (upgrade.sh -h lists the settings)" >&2; exit 2; }
 DEPLOYMENT=$(realpath "${DEPLOYMENT:-deployment.json}")
 FORK_PORT=${FORK_PORT:-8547}
 fail() { echo "UPGRADE FAILED: $*" >&2; exit 1; }
-usage() { sed -n "2,$(( $(grep -n '^set -euo pipefail' "$0" | cut -d: -f1) - 1 ))p" "$0" >&2; exit 2; }
 lower() { tr 'A-F' 'a-f'; }
-[ $# -ge 1 ] || usage
 [ -f "$DEPLOYMENT" ] || fail "no deployment at $DEPLOYMENT (DEPLOYMENT=...)"
 get() { jq -er ".$1" "$DEPLOYMENT"; }
 ESCROW=$(get escrow) TIMELOCK=$(get timelock) TOKEN=$(get token) SAFE=$(get safe)
@@ -104,6 +117,15 @@ dry_run() {   # <implementation>, deployed on the fork (it may exist only there)
     || fail "$impl is not a UUPS implementation (proxiableUUID)"
   [ "$(cast call --rpc-url "$FORK" "$impl" 'TOKEN()(address)' 2>/dev/null | lower)" = "$(echo "$TOKEN" | lower)" ] \
     || fail "$impl is not built for the deployment's token $TOKEN"
+  # the windows are immutables of the implementation: the same rules as deploy.sh's, whatever ALLOW_CHANGES says
+  local claim freeze delay
+  claim=$(cast call --rpc-url "$FORK" "$impl" 'CLAIM_WINDOW()(uint64)' | cut -d' ' -f1)
+  freeze=$(cast call --rpc-url "$FORK" "$impl" 'FREEZE_WINDOW()(uint64)' | cut -d' ' -f1)
+  [[ ${FREEZE_MARGIN:-86400} =~ ^[0-9]+$ ]] || fail "FREEZE_MARGIN is a number of seconds, not $FREEZE_MARGIN"
+  delay=$(cast call --rpc-url "$FORK" "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1)
+  [ "$claim" -ge 518400 ] || fail "$impl's CLAIM_WINDOW is $claim s, shorter than the claim app's 6-day claim lifetime: its claims would revert"
+  [ "$freeze" -ge $((delay + ${FREEZE_MARGIN:-86400})) ] \
+    || fail "$impl's FREEZE_WINDOW is $freeze s, shorter than the timelock's delay of $delay s plus FREEZE_MARGIN ${FREEZE_MARGIN:-86400} s: a frozen key's correction could not execute before its freeze ends"
   previous=$(implementation "$FORK")
   [ "$impl" != "$previous" ] || fail "the escrow already runs $impl"
   before=$(state "$FORK")
@@ -129,13 +151,11 @@ dry_run() {   # <implementation>, deployed on the fork (it may exist only there)
 
 case $1 in
   check)
-    [ $# = 2 ] || usage
     is_address "$2"
     fork
     dry_run "$2" ;;
 
   deploy)
-    [ $# = 1 ] || usage
     : "${DEPLOYER_KEY:?DEPLOYER_KEY is required}"
     CONTRACT=${CONTRACT:-src/L1Escrow_v1.sol:L1Escrow}
     CLAIM_WINDOW=${CLAIM_WINDOW:-$(get claimWindow)} FREEZE_WINDOW=${FREEZE_WINDOW:-$(get freezeWindow)}
@@ -159,6 +179,21 @@ case $1 in
     [ "$(create "$FORK")" = "$IMPL_AT" ] || fail "the fork's deployment is not at $IMPL_AT"
     FORK_CODE=$(cast code --rpc-url "$FORK" "$IMPL_AT")
     dry_run "$IMPL_AT"
+    # UUPS implementations hold their own address in their code (an immutable): compared without it
+    CURRENT_IMPL=$(implementation "$RPC")
+    own_code() { cast code --rpc-url "$1" "$2" | lower | sed "s/$(echo "${2#0x}" | lower)/<self>/g"; }
+    [ "$(own_code "$FORK" "$IMPL_AT")" != "$(own_code "$RPC" "$CURRENT_IMPL")" ] \
+      || echo "warning: the new implementation's code is the same as the current implementation's ($CURRENT_IMPL): this upgrade changes nothing" >&2
+    {
+      echo "about to deploy the new implementation on chain $CHAIN: $CONTRACT from commit $COMMIT, at $IMPL_AT"
+      echo "  deployer $DEPLOYER (balance $(cast balance --ether --rpc-url "$RPC" "$DEPLOYER") ETH), claim window $CLAIM_WINDOW s, freeze window $FREEZE_WINDOW s"
+      echo "  it has no role until the Safe schedules and executes governance.sh upgrade $IMPL_AT"
+    } >&2
+    if [ "${CONFIRM:-0}" != 1 ]; then
+      [ -t 0 ] || fail "no confirmation: run it in a terminal and type deploy at the prompt, or set CONFIRM=1"
+      read -r -p "type deploy to go ahead: " answer
+      [ "$answer" = deploy ] || fail "not confirmed: nothing was sent"
+    fi
 
     echo "== deploying on chain $CHAIN"
     IMPL=$(create "$RPC") || fail "the deployment failed"
@@ -185,7 +220,6 @@ case $1 in
       "then upgrade.sh finish $IMPL" ;;
 
   finish)
-    [ $# = 2 ] || usage
     is_address "$2"
     IMPL=$(echo "$2" | lower)
     jq -e --arg impl "$IMPL" '.upgrades // [] | any(.implementation == $impl)' "$DEPLOYMENT" >/dev/null \
@@ -200,5 +234,5 @@ case $1 in
       echo "not linked on Etherscan (ETHERSCAN_API_KEY, mainnet or Sepolia)"
     fi ;;
 
-  *) usage ;;
+  *) usage "unknown command $1" ;;
 esac

@@ -10,10 +10,12 @@
 #      without sinking it), ZK proof
 #      and a correction raced by the ZK claim, which must revert and is then cancelled; after a correction up for
 #      the legacy account the proof that was paid is refused, and only a new proof for another destination is paid (in 6)
-#   5. corrections: up after a claim, down for an unclaimed key of the real list, and an entitlement for a key that is
-#      not in the list; governance.sh refuses to schedule a correction that does not match the key's entitlement; the
-#      Safe freezes one key at once, which cannot claim until its correction down has waited for the delay; the Safe
-#      pauses the claims at once, and unpausing waits for the timelock's delay
+#   5. corrections, named by key, 0x… or zil1… address: up after a claim, down for an unclaimed key of the real list
+#      (frozen in the same transaction), and an entitlement for a key that is not in the list; governance.sh refuses a
+#      correction that does not match the key's entitlement, a malformed account and a correction without the list, and
+#      gives the Safe a lowering as one transaction of the freeze and the schedule; a frozen key cannot claim until its
+#      correction down has waited for the delay, and a key whose freeze ran out refuses a lowering; the Safe pauses the
+#      claims at once, and unpausing waits for the timelock's delay
 #   6. the relayer (its default 1000 ZIL minimum) against the same chain: claims wait while the base fee is above
 #      the gas ceiling, then while the escrow is paused, and go out together once it is unpaused (one Multicall3
 #      batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
@@ -25,12 +27,19 @@
 #   8. the two-step admin transfer: the timelock names a new admin, who must accept
 #   9. a gas report
 #
+#   rehearse.sh        runs the rehearsal, with the settings below as environment variables (it takes no arguments)
+#   rehearse.sh -h     prints this help and does nothing else
+#
 # Environment:
 #   LIST       the migration list [../snapshot/out/snapshot.csv]
 #   FORK_URL   Ethereum mainnet RPC to fork (anvil fetches the state it touches on demand); unset: a fresh local chain
 #   FORK_BLOCK block to fork at [latest]
 #   PORT       anvil's port [8546]
 set -euo pipefail
+
+help() { sed -n "2,$(( $(grep -n '^set -euo pipefail' "$0" | cut -d: -f1) - 1 ))p" "$0" | sed -E 's/^# ?//'; }
+case "${1:-}" in -h | --help | help) help; exit 0 ;; esac
+[ $# = 0 ] || { echo "rehearse.sh takes no arguments: its settings are environment variables (rehearse.sh -h)" >&2; exit 2; }
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
@@ -82,11 +91,13 @@ A_SOURCE_HALF=1500000000000000000000 RAISE=100000000000000000000 A_DIRECT_RAISED
 A_SOURCE_RAISE=1200000000000000000000   # above the relayer's minimum
 # the relayer's default minimum is 1000 ZIL: two claims above it, one just below
 A_RELAYED=1500000000000000000000 A_RELAYED2=1600000000000000000000 A_SMALL=999000000000000000000
+# the claim app's zil1 test vector, in the list as 0x…: its corrections are scheduled with the zil1 address
+VECTOR=0x680ffaeb3f8d74072d1a202d57ac8df8fada5fdf VECTOR_ZIL1=zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9z A_VECTOR=1234000000000000000000
 
 step "1. rehearsal list and Merkle tree"
 (cd "$SNAPSHOT" && cargo build --release --locked -q)
 ZS=$SNAPSHOT/target/release/zil-snapshot
-{ cat "$LIST"; printf '%s,%s\n' "$SIGNER" $A_SIGNER "$DIRECT" $A_DIRECT "$SOURCE" $A_SOURCE "$RELAYED" $A_RELAYED "$RELAYED2" $A_RELAYED2 "$SMALL" $A_SMALL; } \
+{ cat "$LIST"; printf '%s,%s\n' "$VECTOR" $A_VECTOR "$SIGNER" $A_SIGNER "$DIRECT" $A_DIRECT "$SOURCE" $A_SOURCE "$RELAYED" $A_RELAYED "$RELAYED2" $A_RELAYED2 "$SMALL" $A_SMALL; } \
   > "$WORK/list.csv"
 "$ZS" merkle "$WORK/list.csv" "$WORK/merkle"
 proof() { "$ZS" proof "$1" "$WORK/list.csv"; }
@@ -98,9 +109,38 @@ ANVIL_ARGS=(--port "$PORT" --silent --chain-id 1)
 anvil "${ANVIL_ARGS[@]}" & ANVIL_PID=$!
 for _ in $(seq 60); do cast chain-id --rpc-url "$RPC" >/dev/null 2>&1 && break; sleep 1; done
 export DEPLOYMENT=$WORK/deployment.json
-RPC=$RPC DEPLOYER_KEY=$DEPLOYER_KEY SAFE=$SAFE TEST_SAFE=1 MIN_DELAY=3600 FREEZE_WINDOW=10800 OUT=$DEPLOYMENT "$HERE/deploy.sh" >/dev/null
+# the rehearsal's short windows (a 3 h freeze, a 1 h delay) leave less than governance.sh's default day of margin
+export FREEZE_MARGIN=1800
+RPC=$RPC DEPLOYER_KEY=$DEPLOYER_KEY SAFE=$SAFE TEST_SAFE=1 MIN_DELAY=3600 FREEZE_WINDOW=10800 DEPLOYMENT=$DEPLOYMENT CONFIRM=1 \
+  "$HERE/deploy.sh" >/dev/null
 ESCROW=$(jq -r .escrow "$DEPLOYMENT") TOKEN=$(jq -r .token "$DEPLOYMENT")
 echo "escrow $ESCROW, token $TOKEN, timelock $(jq -r .timelock "$DEPLOYMENT")"
+
+step "2b. the operator's checks: help, and deploy.sh's refusals before anything is sent"
+for s in deploy verify upgrade governance rehearse; do
+  out=$(env -i PATH="$PATH" HOME="$HOME" "$HERE/$s.sh" -h 2>&1) || fail "$s.sh -h failed: $out"
+  echo "$out" | grep -q "$s.sh" || fail "$s.sh -h printed no help: $out"
+done
+# from an empty directory, without DEPLOYMENT, OUT or CONFIRM: each run must stop for its own reason, with nothing sent
+mkdir -p "$WORK/plain"
+NONCE_BEFORE=$(cast nonce --rpc-url "$RPC" "$(cast wallet address --private-key $DEPLOYER_KEY)")
+deploy_refused() {   # <deploy.sh's reason> [VAR=value...]
+  local reason=$1 out; shift
+  out=$(cd "$WORK/plain" && env -u DEPLOYMENT -u OUT -u CONFIRM RPC="$RPC" DEPLOYER_KEY=$DEPLOYER_KEY SAFE="$SAFE" TEST_SAFE=1 \
+    MIN_DELAY=3600 FREEZE_WINDOW=10800 "$@" "$HERE/deploy.sh" </dev/null 2>&1) && fail "deploy.sh deployed: $*"
+  echo "$out" | grep -q "$reason" || fail "deploy.sh $* stopped for another reason than '$reason': $out"
+}
+deploy_refused "no confirmation"
+deploy_refused "wrong checksum" SAFE="$(cast to-check-sum-address "$SAFE" | sed 's/\([a-f]\)/\U\1/')"
+deploy_refused "DEPLOYER_KEY is a private key" DEPLOYER_KEY=0x12
+deploy_refused "is a number of seconds" CLAIM_WINDOW=abc
+deploy_refused "plus FREEZE_MARGIN" FREEZE_WINDOW=4000
+deploy_refused "6-day claim lifetime" CLAIM_WINDOW=60
+OUT_ARG=$(cd "$WORK/plain" && "$HERE/deploy.sh" extra 2>&1) && fail "deploy.sh took an argument"
+echo "$OUT_ARG" | grep -q "takes no arguments" || fail "deploy.sh with an argument stopped for another reason: $OUT_ARG"
+[ "$(cast nonce --rpc-url "$RPC" "$(cast wallet address --private-key $DEPLOYER_KEY)")" = "$NONCE_BEFORE" ] || fail "a refused deploy.sh sent a transaction"
+[ -z "$(ls -A "$WORK/plain")" ] || fail "a refused deploy.sh left files behind: $(ls -A "$WORK/plain")"
+echo "every script prints its help; deploy.sh without DEPLOYMENT stops for its own reasons (no confirmation, a mistyped Safe, bad settings, windows), sending and writing nothing"
 
 GAS=()
 send() {   # <label> <key> <to> <calldata> -> records gas; fails on revert
@@ -116,6 +156,19 @@ balance() { call "$TOKEN" 'balanceOf(address)(uint256)' "$1"; }
 
 step "3. first root: scheduled with a 48 h delay"
 DELAY=172800 gov schedule set-root "$WORK/merkle/root.json"
+# for the Safe (no SEND_KEY), a transaction that would revert is refused before anyone signs it, with the reason
+safe_tx() { LIST=$WORK/merkle "$HERE/governance.sh" "$@" 2>&1; }
+expect_refusal() {   # <reason> <governance.sh args>
+  local reason=$1 out; shift
+  out=$(safe_tx "$@") && fail "governance.sh printed a Safe transaction that would revert: $*"
+  echo "$out" | grep -q "$reason" || fail "governance.sh $* was refused for another reason: $out"
+}
+expect_refusal "not executable before" execute set-root "$WORK/merkle/root.json"
+expect_refusal "scheduled already" schedule set-root "$WORK/merkle/root.json"
+expect_refusal "not scheduled" execute update-delay 1800
+expect_refusal "unpause would revert" execute unpause
+expect_refusal "not a timelock action" schedule pause
+expect_refusal "set-root takes one argument" schedule set-root
 gov execute set-root "$WORK/merkle/root.json" 2>/dev/null && fail "the root executed before its delay"
 warp 172800
 EXEC=$(cast calldata 'execute(address,uint256,bytes,bytes32,bytes32)' "$ESCROW" 0 \
@@ -124,6 +177,38 @@ EXEC=$(cast calldata 'execute(address,uint256,bytes,bytes32,bytes32)' "$ESCROW" 
 send "setRoot (via timelock)" $SAFE_KEY "$(jq -r .timelock "$DEPLOYMENT")" "$EXEC"
 [ "$(call "$ESCROW" 'root()(bytes32)')" = "$(jq -r .root "$WORK/merkle/root.json")" ] || fail root
 [ "$(call "$ESCROW" 'outstanding()(uint256)')" = "$(jq -r .total "$WORK/merkle/root.json")" ] || fail outstanding
+expect_refusal "executed already" execute set-root "$WORK/merkle/root.json"
+DELAY=60 expect_refusal "below the timelock's minimum delay" schedule unpause
+DELAY=1x expect_refusal "DELAY is a number of seconds" schedule unpause
+expect_refusal "would revert (ExceedsCap)" schedule sweep "$SAFE" 1e30
+expect_refusal "zero address reverts" schedule sweep 0x0000000000000000000000000000000000000000 1
+expect_refusal "is an amount in wei" schedule set-entitlement "$DIRECT" 2000ZIL 1
+expect_refusal "is an address" schedule transfer-admin 0x1234
+expect_refusal "nothing to cancel" cancel unpause
+expect_refusal "needs an action" schedule
+DELAY=2592001 expect_refusal "more than 30 days" schedule unpause
+LONG_DELAY=1 DELAY=2592001 safe_tx schedule unpause >/dev/null || fail "a long DELAY was refused with LONG_DELAY=1"
+expect_refusal "not a recipient" schedule sweep "$ESCROW" 1
+expect_refusal "not a recipient" schedule sweep "$(jq -r .timelock "$DEPLOYMENT")" 1
+jq '.chainId = 5' "$DEPLOYMENT" > "$WORK/other-chain.json"
+DEPLOYMENT=$WORK/other-chain.json expect_refusal "a deployment on chain 5" schedule unpause
+jq --arg e "$SIGNER" '.escrow = $e' "$DEPLOYMENT" > "$WORK/no-escrow.json"
+DEPLOYMENT=$WORK/no-escrow.json expect_refusal "no escrow at" schedule unpause
+# a mistyped (wrong-checksum) address, a sweep to the token, a delay that would lock governance, a malformed SALT
+expect_refusal "wrong checksum" schedule transfer-admin "$(cast to-check-sum-address "$SIGNER" | sed 's/\([a-f]\)/\U\1/')"
+expect_refusal "not a recipient" schedule sweep "$TOKEN" 1
+expect_refusal "more than 30 days" schedule update-delay 99999999999
+expect_refusal "freeze window" schedule update-delay 10800
+SALT=0x1 expect_refusal "SALT is 32 bytes" schedule unpause
+expect_refusal "wrong checksum" schedule set-entitlement "$(cast to-check-sum-address "$DIRECT" | sed 's/\([a-f]\)/\U\1/')" 0 1
+SALT=0x$(printf '%064x' 9) expect_refusal "root is set already" schedule set-root "$WORK/merkle/root.json"
+# the Safe's transaction names its chain and Safe, and what to enter in the Safe app
+OUT=$(LIST=$WORK/merkle "$HERE/governance.sh" schedule unpause 2>/dev/null)
+[ "$(echo "$OUT" | jq -r '.chainId, .safe | tostring' | tr 'A-F' 'a-f' | paste -sd' ')" = "1 $(echo "$SAFE" | tr 'A-F' 'a-f')" ] \
+  || fail "the Safe transaction does not name its chain and Safe: $OUT"
+REFUSAL=$(SEND_KEY=$SIGNER_KEY "$HERE/governance.sh" schedule unpause 2>&1) && fail "a transaction was sent from a key that is not the Safe's"
+echo "$REFUSAL" | grep -q "must come from" || fail "a key that is not the Safe's was refused for another reason: $REFUSAL"
+echo "for the Safe, governance.sh refuses a phase that would revert, a guardian call as an operation and a missing argument, and names the chain and the Safe"
 
 step "3b. a holder's check: fetch the published files, recompute the root and the total offline, compare them with the escrow's"
 HTTP_PORT=$((PORT + 2))
@@ -169,7 +254,8 @@ fi
 step "4c. a correction scheduled now, before the ZK claim below lands: executing it must revert"
 SOURCE_KEY=$(cast keccak "$SOURCE")
 SOURCE_PROOF=$(proof "$SOURCE" | jq -c .proof)
-SALT=0x$(printf '%064x' 1) gov schedule set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF $A_SOURCE "$SOURCE_PROOF"
+# NO_FREEZE=1: a lowering left unfrozen on purpose, so that the claim below can outrun it
+SALT=0x$(printf '%064x' 1) NO_FREEZE=1 gov schedule set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF
 
 step "4d. ZK claim (the ZKP app's proof, domain 1), its calldata from zil-snapshot proof --zkp-calldata"
 # one argument per line; cast annotates large numbers ("123 [1.2e2]"), which calldata does not take
@@ -186,18 +272,18 @@ send "claim: ZK proof" $RELAYER_KEY "$ESCROW" "$TOOL_ZK"
 [ "$(balance "$DESTINATION")" = $A_SOURCE ] || fail "ZK destination paid $(balance "$DESTINATION")"
 
 warp 3600
-RACED=$(SALT=0x$(printf '%064x' 1) "$HERE/governance.sh" execute set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF $A_SOURCE "$SOURCE_PROOF" | jq -r .data)
+RACED=$(SALT=0x$(printf '%064x' 1) LIST=$WORK/merkle "$HERE/governance.sh" execute set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF 2>/dev/null | jq -r .data)
 OUTCOME=$(cast call --rpc-url "$RPC" --from "$SAFE" "$(jq -r .timelock "$DEPLOYMENT")" "$RACED" 2>&1) \
   && fail "the correction would execute after the claim it raced"
 echo "$OUTCOME" | grep -q "$(cast sig 'BalanceChanged(uint256)')" || fail "the raced correction reverted for another reason: $OUTCOME"
-SALT=0x$(printf '%064x' 1) SEND_KEY=$SAFE_KEY "$HERE/governance.sh" cancel set-entitlement "$SOURCE_KEY" $A_SOURCE $A_SOURCE_HALF \
-  $A_SOURCE "$SOURCE_PROOF" | grep -q '(none)$' || fail "the stale correction was not cancelled"
+SALT=0x$(printf '%064x' 1) LIST=$WORK/merkle SEND_KEY=$SAFE_KEY "$HERE/governance.sh" cancel set-entitlement "$SOURCE_KEY" \
+  $A_SOURCE $A_SOURCE_HALF 2>/dev/null | grep -q '(none)$' || fail "the stale correction was not cancelled"
 echo "the raced correction reverts with BalanceChanged(0) and is cancelled"
 
 step "4e. a correction up for the legacy account: the proof that was paid is refused"
-SALT=0x$(printf '%064x' 4) gov schedule set-entitlement "$SOURCE_KEY" 0 $A_SOURCE_RAISE
+SALT=0x$(printf '%064x' 4) gov schedule set-entitlement "$SOURCE" 0 $A_SOURCE_RAISE
 warp 3600
-SALT=0x$(printf '%064x' 4) gov execute set-entitlement "$SOURCE_KEY" 0 $A_SOURCE_RAISE
+SALT=0x$(printf '%064x' 4) gov execute set-entitlement "$SOURCE" 0 $A_SOURCE_RAISE
 [ "$(call "$ESCROW" 'proofPaid(uint256[4])(bool)' "${ZK[3]}")" = true ] || fail "the paid proof is not recorded"
 # anyone can send the paid proof again, with the leaf or, now that the key has an override, without it
 for RESENT in "$TOOL_ZK" "$(cast calldata 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4],uint256,bytes32[])' "${ZK[@]}" 0 '[]')"; do
@@ -212,21 +298,23 @@ echo "the correction is owed; the paid proof reverts with ProofAlreadyPaid, the 
 
 step "5a. correction up after a claim, claimed without a proof"
 DIRECT_KEYHASH=$(cast keccak "$DIRECT")
-gov schedule set-entitlement "$DIRECT_KEYHASH" 0 $RAISE
+gov schedule set-entitlement "$DIRECT" 0 $RAISE
 warp 3600
-gov execute set-entitlement "$DIRECT_KEYHASH" 0 $RAISE
+gov execute set-entitlement "$DIRECT" 0 $RAISE
 send "claim: direct, override (no proof)" $DIRECT_KEY "$ESCROW" "$(cast calldata 'claim(uint256,bytes32[])' 0 '[]')"
 [ "$(balance "$DIRECT")" = $A_DIRECT_RAISED ] || fail "raise not paid"
 
-step "5b. correction down for an unclaimed key of the real list"
+step "5b. correction down for an unclaimed key of the real list: frozen in the same transaction"
 ROW=$(sed -n "$(( $(wc -l < "$LIST") / 2 ))p" "$LIST")
 KEY=$(echo "$ROW" | cut -d, -f1) AMOUNT=$(echo "$ROW" | cut -d, -f2)
 case ${#KEY} in 42) KEY=$(cast keccak "$KEY") ;; esac
 P=$(proof "$KEY" | jq -c .proof)
 BEFORE=$(call "$ESCROW" 'outstanding()(uint256)')
-SALT=0x$(printf '%064x' 2) gov schedule set-entitlement "$KEY" "$AMOUNT" 1 "$AMOUNT" "$P"
+SALT=0x$(printf '%064x' 2) gov schedule set-entitlement "$KEY" "$AMOUNT" 1
+[ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$KEY")" -gt "$(cast block --rpc-url "$RPC" latest -f timestamp)" ] \
+  || fail "the lowering's key was not frozen"
 warp 3600
-SALT=0x$(printf '%064x' 2) gov execute set-entitlement "$KEY" "$AMOUNT" 1 "$AMOUNT" "$P"
+SALT=0x$(printf '%064x' 2) gov execute set-entitlement "$KEY" "$AMOUNT" 1
 [ "$(call "$ESCROW" 'claimable(bytes32,uint256,bytes32[])(uint256)' "$KEY" "$AMOUNT" "$(echo "$P" | tr -d '"')")" = 1 ] || fail "lowered amount"
 python3 -c "import sys; b,a,n=map(int,sys.argv[1:]); sys.exit(0 if b-a==n-1 else 1)" "$BEFORE" "$(call "$ESCROW" 'outstanding()(uint256)')" "$AMOUNT" \
   || fail "outstanding after the reduction"
@@ -247,39 +335,70 @@ refused() {   # <governance.sh's reason> <set-entitlement args>: scheduling the 
   out=$(gov schedule set-entitlement "$@" 2>&1) && fail "a correction was scheduled that must be refused: $reason"
   echo "$out" | grep -q "$reason" || fail "a correction was refused, but not because '$reason': $out"
 }
-# RELAYED2 is in the list and has not claimed. Without its leaf the correction would replace the leaf and leave its
-# amount in outstanding; with 0 as <expected> it would execute once RELAYED2 has claimed, on top of the claim.
-RELAYED2_KEYHASH=$(cast keccak "$RELAYED2") RELAYED2_PROOF=$(proof "$RELAYED2" | jq -c .proof)
-refused "is in the list with $A_RELAYED2" "$RELAYED2_KEYHASH" 0 $RAISE
-refused "the unclaimed amount of $RELAYED2_KEYHASH is $A_RELAYED2 now" "$RELAYED2_KEYHASH" 0 $RAISE $A_RELAYED2 "$RELAYED2_PROOF"
-refused "are not the leaf of $RELAYED2_KEYHASH" "$RELAYED2_KEYHASH" $A_RELAYED $RAISE $A_RELAYED "$RELAYED2_PROOF"
-# without the list, nothing shows that a key without an override is not in it
-REFUSAL=$(env -u LIST SEND_KEY=$SAFE_KEY "$HERE/governance.sh" schedule set-entitlement "$RELAYED2_KEYHASH" 0 $RAISE 2>&1) \
-  && fail "a correction without a leaf was scheduled without the list"
+# RELAYED2 is in the list and has not claimed: with 0 as <expected> the correction would execute once RELAYED2 has
+# claimed, on top of the claim
+RELAYED2_KEYHASH=$(cast keccak "$RELAYED2")
+refused "the unclaimed amount of $RELAYED2_KEYHASH is $A_RELAYED2 now" "$RELAYED2" 0 $RAISE
+refused "<account> is a key" 0x1234 0 $RAISE
+refused "<account> is a key" zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9q 0 $RAISE   # bad checksum
+# the key's leaf comes from the list: without it, nothing is scheduled
+REFUSAL=$(env -u LIST SEND_KEY=$SAFE_KEY "$HERE/governance.sh" schedule set-entitlement "$RELAYED2" $A_RELAYED2 $RAISE 2>&1) \
+  && fail "a correction was scheduled without the list"
 echo "$REFUSAL" | grep -q "LIST is needed" || fail "a correction without the list was refused for another reason: $REFUSAL"
-echo "the added key is paid; a listed key's correction is refused without its leaf, with 0 as expected and with another leaf"
+# for the Safe, a lowering of an unfrozen key is one transaction of two calls: the freeze, then the schedule
+BATCH=$(LIST=$WORK/merkle "$HERE/governance.sh" schedule set-entitlement "$RELAYED2" $A_RELAYED2 $RAISE 2>/dev/null)
+[ "$(echo "$BATCH" | jq -r '.calls | length')" = 2 ] \
+  && [ "$(echo "$BATCH" | jq -r '.calls[0].data')" = "$(cast calldata 'freeze(bytes32)' "$RELAYED2_KEYHASH")" ] \
+  && [ "$(echo "$BATCH" | jq -r '.calls[1].to' | tr 'A-F' 'a-f')" = "$(jq -r .timelock "$DEPLOYMENT" | tr 'A-F' 'a-f')" ] \
+  || fail "a lowering for the Safe is not the freeze and the schedule in one transaction: $BATCH"
+echo "the added key is paid; a correction with the wrong expected amount, a malformed account or no list is refused; a lowering for the Safe is a freeze and a schedule in one transaction"
 
-step "5d. the Safe freezes one key at once (guardian): it cannot claim before its correction down has waited for the delay"
+step "5d. a frozen key cannot claim before its correction down has waited for the delay; a used-up freeze refuses a lowering"
 # SMALL is in the list and has not claimed; without the freeze it could claim its leaf during the correction's delay
 SMALL_KEYHASH=$(cast keccak "$SMALL") SMALL_PROOF=$(proof "$SMALL" | jq -c .proof) A_SMALL_LOWERED=1000000000000000000
 SMALL_CLAIM=$(proof "$SMALL" | jq -r .directClaimCalldata)
-gov freeze "$SMALL_KEYHASH"
-[ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$SMALL_KEYHASH")" = $(( $(cast block --rpc-url "$RPC" latest -f timestamp) + 10800 )) ] \
+# the lowering freezes the key in the same transaction as its schedule
+SALT=0x$(printf '%064x' 3) gov schedule set-entitlement "$SMALL" $A_SMALL $A_SMALL_LOWERED
+[ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$SMALL_KEYHASH")" -ge $(( $(cast block --rpc-url "$RPC" latest -f timestamp) + 10800 - 5 )) ] \
   || fail "the key is not frozen for the freeze window"
-SALT=0x$(printf '%064x' 3) gov schedule set-entitlement "$SMALL_KEYHASH" $A_SMALL $A_SMALL_LOWERED $A_SMALL "$SMALL_PROOF"
 FROZEN=$(cast call --rpc-url "$RPC" --from "$SMALL" "$ESCROW" "$SMALL_CLAIM" 2>&1) && fail "a frozen key's claim would go through"
 echo "$FROZEN" | grep -q "$(cast sig 'KeyFrozen(uint64)')" || fail "the frozen key's claim reverted for another reason: $FROZEN"
 gov freeze "$SMALL_KEYHASH" 2>/dev/null && fail "the key was frozen a second time"
 warp 3600
-SALT=0x$(printf '%064x' 3) gov execute set-entitlement "$SMALL_KEYHASH" $A_SMALL $A_SMALL_LOWERED $A_SMALL "$SMALL_PROOF"
+SALT=0x$(printf '%064x' 3) gov execute set-entitlement "$SMALL" $A_SMALL $A_SMALL_LOWERED
 [ "$(call "$ESCROW" 'frozenUntil(bytes32)(uint64)' "$SMALL_KEYHASH")" = 0 ] || fail "the correction did not end the freeze"
 cast send -q --rpc-url "$RPC" --private-key $SMALL_KEY "$ESCROW" 'claim(uint256,bytes32[])' 0 '[]' >/dev/null \
   || fail "the corrected key's claim reverted"
 [ "$(balance "$SMALL")" = $A_SMALL_LOWERED ] || fail "the frozen key was paid $(balance "$SMALL"), not the corrected amount"
 echo "the frozen key cannot claim its leaf; after the delay its correction executes, ends the freeze, and it is paid the lowered amount"
+# a lowering frozen in the same transaction must execute before its freeze ends: a DELAY of the freeze window or more
+# is refused
+DELAY=9001 expect_refusal "less than FREEZE_MARGIN" schedule set-entitlement "$RELAYED2" $A_RELAYED2 1
+# VECTOR, by its zil1 address: frozen by itself, its freeze runs out without a correction, so a lowering is refused
+gov freeze "$VECTOR_ZIL1"
+warp 10801
+REFUSAL=$(SEND_KEY=$SAFE_KEY LIST=$WORK/merkle "$HERE/governance.sh" schedule set-entitlement "$VECTOR_ZIL1" $A_VECTOR 1 2>&1) \
+  && fail "a lowering was scheduled although the key's freeze is used up"
+echo "$REFUSAL" | grep -q "freeze is used up" || fail "the lowering was refused for another reason: $REFUSAL"
+echo "a key whose freeze ran out without a correction: its lowering is refused (a correction must come first)"
+# a key of the real list that no later step uses, frozen by itself: a lowering with enough of the freeze left is
+# scheduled alone, with its deadline; once the freeze ends before the delay plus the margin, the lowering is refused
+ROW3=$(sed -n "$(( $(wc -l < "$LIST") / 3 ))p" "$LIST")
+KEY3=$(echo "$ROW3" | cut -d, -f1) AMOUNT3=$(echo "$ROW3" | cut -d, -f2)
+case ${#KEY3} in 42) KEY3=$(cast keccak "$KEY3") ;; esac
+[ "$KEY3" != "$KEY" ] || fail "the rehearsal list is too short for two distinct keys of the real list"
+gov freeze "$KEY3"
+ALONE=$(LIST=$WORK/merkle "$HERE/governance.sh" schedule set-entitlement "$KEY3" "$AMOUNT3" 1 2>/dev/null) \
+  || fail "a lowering of a key frozen long enough was refused"
+echo "$ALONE" | jq -e '(has("calls") | not) and (.deadline | test("mine this Safe transaction before"))' >/dev/null \
+  || fail "a lowering of a key frozen long enough is not the schedule alone with its deadline: $ALONE"
+warp 6000   # the freeze (3 h) now ends sooner than the delay (1 h) plus the margin (30 min)
+expect_refusal "freeze is used up" schedule set-entitlement "$KEY3" "$AMOUNT3" 1
+echo "a key frozen long enough: its lowering is the schedule alone, with its deadline; when the freeze ends too soon, it is refused"
 
 step "5e. the Safe pauses the claims at once (guardian); they resume only through the timelock, in 6"
 gov pause
+expect_refusal "paused already" pause
 [ "$(call "$ESCROW" 'paused()(bool)')" = true ] || fail "not paused"
 cast send -q --rpc-url "$RPC" --private-key $RELAYED2_KEY "$ESCROW" "$(proof "$RELAYED2" | jq -r .directClaimCalldata)" 2>/dev/null \
   && fail "a claim went through while paused"
@@ -384,12 +503,20 @@ refused_upgrade "$TOKEN" "is not a UUPS implementation"
 OTHER_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" --private-key $DEPLOYER_KEY --json \
   src/L1Escrow_v1.sol:L1Escrow --constructor-args "$SAFE" 604800 10800 | jq -r .deployedTo)
 refused_upgrade "$OTHER_IMPL" "is not built for the deployment's token"
+SHORT_FREEZE_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" --private-key $DEPLOYER_KEY --json \
+  src/L1Escrow_v1.sol:L1Escrow --constructor-args "$TOKEN" 604800 3600 | jq -r .deployedTo)
+refused_upgrade "$SHORT_FREEZE_IMPL" "shorter than the timelock's delay"
+SHORT_CLAIM_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$RPC" --private-key $DEPLOYER_KEY --json \
+  src/L1Escrow_v1.sol:L1Escrow --constructor-args "$TOKEN" 60 10800 | jq -r .deployedTo)
+refused_upgrade "$SHORT_CLAIM_IMPL" "6-day claim lifetime"
 echo "refused before scheduling: an upgrade to the token, and to an escrow implementation for another token"
 OLD_IMPL=$(running)
-DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH "$HERE/upgrade.sh" deploy >"$WORK/upgrade.log" 2>&1 \
+DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH CONFIRM=1 "$HERE/upgrade.sh" deploy >"$WORK/upgrade.log" 2>&1 \
   || { cat "$WORK/upgrade.log" >&2; fail "upgrade.sh deploy"; }
 NEW_IMPL=$(jq -r '.upgrades[-1].implementation' "$DEPLOYMENT")
 grep "dry run" "$WORK/upgrade.log"
+# the rehearsal deploys the same code again: upgrade.sh must say that this upgrade changes nothing
+grep -q "changes nothing" "$WORK/upgrade.log" || fail "upgrade.sh did not flag an implementation with the current one's code"
 BEFORE=$(escrow_state)
 gov schedule upgrade "$NEW_IMPL" 2>/dev/null
 gov execute upgrade "$NEW_IMPL" 2>/dev/null && fail "the upgrade executed before the delay"

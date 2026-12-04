@@ -12,18 +12,28 @@
 # hash, which covers the exact sources and settings, so an exact match is what Etherscan needs for an exact match and
 # Sourcify for a full one; any difference stops the script before anything is published.
 #
+#   verify.sh          publishes, with the settings below as environment variables (it takes no arguments)
+#   verify.sh -h       prints this help and does nothing else
+#
 # Environment:
 #   RPC                Ethereum JSON-RPC endpoint of the chain the deployment is on (mainnet or Sepolia)
-#   ETHERSCAN_API_KEY  Etherscan API key (one key covers mainnet and Sepolia)
+#   ETHERSCAN_API_KEY  Etherscan API key (one key covers mainnet and Sepolia); needed for Sourcify too, since the
+#                      contracts' creation transactions are looked up on Etherscan
 #   DEPLOYMENT         deploy.sh's JSON [deployment.json]
 #   VERIFIERS          where to publish, of "etherscan sourcify" [etherscan sourcify]
 #   IMPLEMENTATION     publish only this implementation, one of DEPLOYMENT's upgrades [unset: the whole deployment]
 #   LINK_ONLY          1: publish nothing, only link the proxy on Etherscan to its current implementation [0]
 set -euo pipefail
 
+help() { sed -n "2,$(( $(grep -n '^set -euo pipefail' "$0" | cut -d: -f1) - 1 ))p" "$0" | sed -E 's/^# ?//'; }
+case "${1:-}" in -h | --help | help) help; exit 0 ;; esac
+[ $# = 0 ] || { echo "verify.sh takes no arguments: its settings are environment variables (verify.sh -h)" >&2; exit 2; }
+
 HERE=$(cd "$(dirname "$0")" && pwd)
 CONTRACTS=$(cd "$HERE/../contracts" && pwd)
-: "${RPC:?RPC is required}" "${ETHERSCAN_API_KEY:?ETHERSCAN_API_KEY is required}"
+for v in RPC ETHERSCAN_API_KEY; do
+  [ -n "${!v:-}" ] || { echo "verify.sh: $v is required (verify.sh -h lists the settings)" >&2; exit 2; }
+done
 DEPLOYMENT=$(realpath "${DEPLOYMENT:-deployment.json}")
 VERIFIERS=${VERIFIERS-etherscan sourcify}
 fail() { echo "VERIFY FAILED: $*" >&2; exit 1; }

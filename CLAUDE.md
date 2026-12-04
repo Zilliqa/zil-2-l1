@@ -30,10 +30,10 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
 | Path | What | Language / tooling |
 |---|---|---|
 | `contracts/` | `L1Escrow_v1.sol`, `ZilToken.sol`, the Groth16 verifier; tests and the shared Merkle fixture (`test/fixtures/merkle.json`); OpenZeppelin v5.7 as submodules in `lib/` | Foundry (GPL-3.0) |
-| `scripts/` | `deploy.sh`, `verify.sh` (Etherscan and Sourcify, after a bytecode check), `upgrade.sh` (a new escrow implementation: dry run on a fork of the chain, deployment, verification, Etherscan's proxy link once executed), `governance.sh` (schedule, execute or cancel the Safe's timelock calls; pause; freeze; accept the admin role), `rehearse.sh` (end to end on anvil or a mainnet fork) | Bash, cast |
+| `scripts/` | (each prints its usage and settings with `-h`) `deploy.sh`, `verify.sh` (Etherscan and Sourcify, after a bytecode check), `upgrade.sh` (a new escrow implementation: dry run on a fork of the chain, deployment, verification, Etherscan's proxy link once executed), `governance.sh` (schedule, execute or cancel the Safe's timelock calls; pause; freeze; accept the admin role), `rehearse.sh` (end to end on anvil or a mainnet fork) | Bash, cast |
 | `relayer/` | the relayer: JSON-RPC `zil_sendTransaction` (any path; the app uses `/rpc`) and `GET /health`; local checks (Merkle proof, minimum, signature or proof), one request a day per account (per proof for a ZK claim) whatever becomes of the claim, a proof the escrow has paid before is refused, batches through Multicall3 (`allowFailure`) while the base fee is under the gas ceiling and the escrow is not paused; does not serve the app | Rust (jsonrpsee, alloy) |
 | `app/` | the claim app: a landing page with a read-only address check (`0x…` or `zil1…`) and a five-step flow: wallet linking (EIP-6963, and WalletConnect with `WALLETCONNECT_PROJECT_ID`), account type, the direct claim's calldata or the ZKP app's, review, submission with the wallet or the relayer (`RELAYER_URL`, by default `/rpc` on the app's origin; an EVM account then signs the EIP-712 claim). Merkle proofs from the shards bundled as assets; a static site, built with `--dart-define=ESCROW_ADDRESS=…` | Flutter (web) |
-| `snapshot/` | `zil-snapshot`: compiles the list from a Zilliqa 2 checkpoint and a zq2 node's database, `merkle` writes the published files; holders' tools: `fetch`, `verify`, `proof` (also a legacy account's ZK claim); `state-export/` (`zil-state-export`, its own crate and Dockerfile): exports one block's account state from a zq2 node's database as a checkpoint file | Rust |
+| `snapshot/` | `zil-snapshot`: compiles the list from a Zilliqa 2 checkpoint and a zq2 node's database, `merkle` writes the published files; holders' tools: `fetch`, `verify`, `key` (an account's key, from a `0x…` or `zil1…` address), `proof` (also a legacy account's ZK claim); `state-export/` (`zil-state-export`, its own crate and Dockerfile): exports one block's account state from a zq2 node's database as a checkpoint file | Rust |
 | `Dockerfile` | the relayer and a build of the app in one image; the relayer no longer serves the app (nothing reads `FLUTTER_HTDOCS`), so the app is hosted separately. `relayer/Dockerfile` builds the relayer alone | Docker |
 | `.github/workflows/ci.yaml` | forge tests, the Rust crates, the Flutter tests, `bash -n` on scripts | GitHub Actions |
 | `.github/workflows/pages.yaml` | builds the app (with `LIST`'s Merkle files and the repository variables `ESCROW_ADDRESS`, `RELAYER_URL` and `WALLETCONNECT_PROJECT_ID`), force-pushes the build to the `gh_pages` branch and deploys that branch to GitHub Pages, at https://claim.zilliqa.com | GitHub Actions |
@@ -100,12 +100,17 @@ DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600; an e
   origin that serves the app.
 - `CLAIM_WINDOW` must be at least the app's 6-day claim lifetime (`EscrowConfig.claimLifetime`); `deploy.sh`
   refuses shorter windows.
-- `governance.sh schedule set-entitlement` refuses a correction that does not match the key's entitlement as it is
-  now: `<expected>` must be its unclaimed amount, and a key without an override is passed without a leaf only if it
-  is not in the list. That lookup needs `LIST` (the published files or `snapshot.csv`) and the built `zil-snapshot`;
-  the escrow itself cannot tell such a key from a listed one.
-- `FREEZE_WINDOW` must be longer than the timelock's delay, or a frozen key's correction cannot execute before the
-  freeze ends; `deploy.sh` refuses otherwise. It is an immutable of the implementation: raising the delay beyond it
-  (`update-delay`) needs an upgrade too. A freeze has no counterpart that ends it: it runs out, or the key's
+- `governance.sh set-entitlement <account> <expected> <amount>` takes a key, a `0x…` or a `zil1…` address, and always
+  passes the key's leaf from `LIST` (the published files or `snapshot.csv`, read by the built `zil-snapshot`), so
+  schedule, execute and cancel build the same call and a listed key is never passed without its leaf (the escrow
+  cannot tell such a key from one that is not in the list). `schedule` refuses a correction whose `<expected>` is not
+  the key's unclaimed amount. A lowering freezes the key in the same Safe transaction, unless the key is already
+  frozen until well after the delay (then it is scheduled alone); either way it must leave `FREEZE_MARGIN` [1 day]
+  between the time it becomes executable and the end of the freeze, and the Safe JSON says by when to act. When the
+  key's freeze is used up, it refuses (a correction must reset it first), and `NO_FREEZE=1` lowers unprotected.
+- `FREEZE_WINDOW` must be at least the timelock's delay plus `FREEZE_MARGIN` [1 day], or a frozen key's correction
+  cannot execute in time before the freeze ends; `deploy.sh`, `upgrade.sh` (whatever `ALLOW_CHANGES` says) and
+  `governance.sh update-delay` refuse otherwise. It is an immutable of the implementation: raising the delay beyond
+  it needs an upgrade too. A freeze has no counterpart that ends it: it runs out, or the key's
   correction ends it.
 - Licensing: MIT OR Apache-2.0, except the escrow contract and the verifier (GPL-3.0). Keep SPDX headers.

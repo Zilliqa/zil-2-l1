@@ -4,6 +4,12 @@
 # pause the claims without the delay), and ZilToken, which mints the whole supply to the proxy. No root is set: claims open when the Safe schedules the first root through the timelock and
 # executes it after the delay (scripts/governance.sh).
 #
+#   deploy.sh          deploys, with the settings below as environment variables (it takes no arguments)
+#   deploy.sh -h       prints this help and does nothing else
+#
+# Before its first transaction it prints the chain, the deployer, the Safe and the settings, and deploys only after a
+# confirmation: typing "deploy" at the prompt, or CONFIRM=1 (for scripts).
+#
 # The timelock, the implementation, the proxy and the token are created from one deployer in that nonce order, so
 # their addresses are known before any of them exists: the implementation needs the token's address, the token the
 # proxy's.
@@ -15,41 +21,67 @@
 #                  owners, which are printed); code alone does not show one: on mainnet a test key can have code too
 #                  (an EIP-7702 delegation)
 #   TEST_SAFE      1: SAFE is a test key, not a Safe (rehearse.sh) [0]
-#   MIN_DELAY      the timelock's minimum delay in seconds [172800, 48 h]
+#   MIN_DELAY      the timelock's minimum delay in seconds [172800, 48 h]; on Ethereum mainnet (chain 1, other than
+#                  a local anvil) it must be at least 48 h, unless SHORT_DELAY=1
 #   CLAIM_WINDOW   how far ahead an EIP-712 claim's deadline may lie, in seconds [604800, 7 days]; at least the
 #                  claim app's 6-day claim lifetime (EscrowConfig.claimLifetime in app/lib/config.dart), or its claims would revert
-#   FREEZE_WINDOW  how long the guardian's freeze stops the claims of one key, in seconds [604800, 7 days]; longer than
-#                  MIN_DELAY, so that a correction of the key can be scheduled and executed before the freeze ends
-#   OUT            where to write the addresses [deployment.json]
+#   FREEZE_WINDOW  how long the guardian's freeze stops the claims of one key, in seconds [604800, 7 days]; at least
+#                  MIN_DELAY plus FREEZE_MARGIN, so that a correction of the key can be scheduled and executed before
+#                  the freeze ends
+#   FREEZE_MARGIN  the time governance.sh leaves to execute a lowering before its key's freeze ends, in seconds
+#                  [86400, 1 day]
+#   DEPLOYMENT     where to write the addresses, the file that governance.sh, verify.sh and upgrade.sh read
+#                  [deployment.json] (OUT is accepted as an older name)
 #   VERIFY         1: publish the source code on Etherscan and Sourcify afterwards (scripts/verify.sh, which needs
 #                  ETHERSCAN_API_KEY; mainnet and Sepolia only) [0]
-# Prints the addresses and writes them to OUT as JSON.
+#   CONFIRM        1: deploy without the prompt [0]
+# Prints the addresses and writes them to DEPLOYMENT as JSON. Amounts and windows are in seconds; addresses are 0x….
 #
 # If the script stops (a failed transaction, an RPC error, a check that fails), run it again with the same settings.
-# Before its first transaction it records the deployer's nonce and the settings in OUT.incomplete, and a later run
+# Before its first transaction it records the deployer's nonce and the settings in DEPLOYMENT.incomplete, and a later run
 # continues from that record: a nonce makes an address once, so it creates only the contracts that do not exist yet,
 # never a second set, and then repeats the checks. It continues only with the contracts the deployment was begun with:
 # the record holds a hash of their build, and a run from other code is refused. A check that fails every time means
-# the deployment is wrong: do not use it; find and fix the cause, then remove OUT.incomplete and run the script again.
-# Removing OUT.incomplete abandons the deployment it records (its contracts stay on the chain, unused), and the next
-# run deploys a new set. An existing OUT is a complete deployment and is not overwritten. The deployer must send no
+# the deployment is wrong: do not use it; find and fix the cause, then remove DEPLOYMENT.incomplete and run the script again.
+# Removing DEPLOYMENT.incomplete abandons the deployment it records (its contracts stay on the chain, unused), and the next
+# run deploys a new set. An existing DEPLOYMENT is a complete deployment and is not overwritten. The deployer must send no
 # other transaction until the deployment is complete: its next four nonces are the four contracts.
 set -euo pipefail
 
+help() { sed -n "2,$(( $(grep -n '^set -euo pipefail' "$0" | cut -d: -f1) - 1 ))p" "$0" | sed -E 's/^# ?//'; }
+case "${1:-}" in -h | --help | help) help; exit 0 ;; esac
+[ $# = 0 ] || { echo "deploy.sh takes no arguments: its settings are environment variables (deploy.sh -h)" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 CONTRACTS=$(cd "$HERE/../contracts" && pwd)
-: "${RPC:?RPC is required}" "${DEPLOYER_KEY:?DEPLOYER_KEY is required}" "${SAFE:?SAFE is required}"
+for v in RPC DEPLOYER_KEY SAFE; do
+  [ -n "${!v:-}" ] || { echo "deploy.sh: $v is required (deploy.sh -h lists the settings)" >&2; exit 2; }
+done
 MIN_DELAY=${MIN_DELAY:-172800}
 CLAIM_WINDOW=${CLAIM_WINDOW:-604800}
 FREEZE_WINDOW=${FREEZE_WINDOW:-604800}
-OUT=${OUT:-deployment.json}
-RECORD=$OUT.incomplete
+DEPLOYMENT=${DEPLOYMENT:-${OUT:-deployment.json}}
+OUT=$DEPLOYMENT
+# the settings' form, before anything else: a malformed one would fail only after the confirmation
+bad() { echo "deploy.sh: $*" >&2; exit 2; }
+[[ $SAFE =~ ^0x[0-9a-fA-F]{40}$ ]] || bad "SAFE is an address, 0x and 40 hex digits, not $SAFE"
+if [[ ${SAFE#0x} =~ [a-f] && ${SAFE#0x} =~ [A-F] ]]; then
+  [ "$(cast to-check-sum-address "$SAFE")" = "$SAFE" ] || bad "SAFE $SAFE has a wrong checksum (EIP-55): a mistyped address?"
+fi
+[[ $DEPLOYER_KEY =~ ^0x[0-9a-fA-F]{64}$ ]] || bad "DEPLOYER_KEY is a private key, 0x and 64 hex digits"
+for v in MIN_DELAY CLAIM_WINDOW FREEZE_WINDOW; do
+  [[ ${!v} =~ ^[0-9]+$ ]] || bad "$v is a number of seconds, not ${!v}"
+done
+RECORD=$DEPLOYMENT.incomplete
 fail() { echo "CHECK FAILED: $*" >&2; exit 1; }
 [ ! -e "$OUT" ] || fail "$OUT exists: that deployment is complete (scripts/verify.sh publishes its source). Move the file away to deploy another one"
 lower() { tr 'A-F' 'a-f'; }
 [ "$CLAIM_WINDOW" -ge 518400 ] || fail "CLAIM_WINDOW $CLAIM_WINDOW is shorter than the claim app's 6-day claim lifetime"
-[ "$FREEZE_WINDOW" -gt "$MIN_DELAY" ] \
-  || fail "FREEZE_WINDOW $FREEZE_WINDOW is not longer than MIN_DELAY $MIN_DELAY: a frozen key's correction could not be executed in time"
+# a lowering freezes its key for FREEZE_WINDOW and must execute after the delay with a margin to spare (FREEZE_MARGIN,
+# governance.sh's rule): the freeze window has to cover both
+FREEZE_MARGIN=${FREEZE_MARGIN:-86400}
+[[ $FREEZE_MARGIN =~ ^[0-9]+$ ]] || bad "FREEZE_MARGIN is a number of seconds, not $FREEZE_MARGIN"
+[ "$FREEZE_WINDOW" -ge $((MIN_DELAY + FREEZE_MARGIN)) ] \
+  || fail "FREEZE_WINDOW $FREEZE_WINDOW is shorter than MIN_DELAY $MIN_DELAY plus FREEZE_MARGIN $FREEZE_MARGIN: a frozen key's lowering could not execute in time; at least $((MIN_DELAY + FREEZE_MARGIN))"
 # the contracts are compiled with the optimizer (contracts/foundry.toml): without it L1Escrow nears the 24,576-byte
 # limit, and verify.sh compiles with the same settings, so an override (e.g. FOUNDRY_OPTIMIZER=false) is refused
 [ "$(cd "$CONTRACTS" && forge config --json | jq -r .optimizer)" = true ] \
@@ -78,6 +110,27 @@ fi
 
 # The deployment is recorded before its first transaction, and a later run continues it (see the top of this file).
 CHAIN=$(cast chain-id --rpc-url "$RPC")
+CLIENT=$(cast client --rpc-url "$RPC" 2>/dev/null || echo unknown)
+if [ "$CHAIN" = 1 ] && [[ $CLIENT != anvil* ]] && [ "$MIN_DELAY" -lt 172800 ] && [ "${SHORT_DELAY:-0}" != 1 ]; then
+  fail "MIN_DELAY $MIN_DELAY on Ethereum mainnet: the timelock's delay is the time anyone has to see a governance action before it executes; at least 172800 (48 h), or SHORT_DELAY=1"
+fi
+# what is about to happen, and the operator's go
+{
+  echo "about to deploy (or continue the deployment in $OUT.incomplete, if it exists):"
+  echo "  chain          $CHAIN ($CLIENT)"
+  echo "  deployer       $DEPLOYER, balance $(cast balance --ether --rpc-url "$RPC" "$DEPLOYER") ETH, nonce $(cast nonce --block pending --rpc-url "$RPC" "$DEPLOYER")"
+  echo "  Safe           $SAFE"
+  echo "  MIN_DELAY      $MIN_DELAY s ($((MIN_DELAY / 3600)) h)"
+  echo "  CLAIM_WINDOW   $CLAIM_WINDOW s ($((CLAIM_WINDOW / 86400)) days)"
+  echo "  FREEZE_WINDOW  $FREEZE_WINDOW s ($((FREEZE_WINDOW / 86400)) days)"
+  echo "  DEPLOYMENT     $OUT"
+  echo "  contracts      commit $COMMIT, build ${BUILD:0:16}"
+} >&2
+if [ "${CONFIRM:-0}" != 1 ]; then
+  [ -t 0 ] || fail "no confirmation: run it in a terminal and type deploy at the prompt, or set CONFIRM=1"
+  read -r -p "type deploy to go ahead: " answer
+  [ "$answer" = deploy ] || fail "not confirmed: nothing was sent"
+fi
 settings() {   # <nonce> -> what identifies this deployment
   jq -n --arg deployer "$DEPLOYER" --arg safe "$SAFE" --arg build "$BUILD" --argjson chainId "$CHAIN" --argjson nonce "$1" \
     --argjson minDelay "$MIN_DELAY" --argjson window "$CLAIM_WINDOW" --argjson freeze "$FREEZE_WINDOW" \
