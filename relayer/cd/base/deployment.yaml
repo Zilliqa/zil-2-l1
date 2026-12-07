@@ -23,6 +23,9 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
+        # The Dockerfile's user, by UID: the image says `USER relayer`, a name the kubelet cannot check against
+        # runAsNonRoot, so without a numeric runAsUser the container would be refused.
+        runAsUser: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
