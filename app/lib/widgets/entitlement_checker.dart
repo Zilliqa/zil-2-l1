@@ -60,16 +60,22 @@ class _EntitlementCheckerState extends State<EntitlementChecker> {
   bool _checking = false;
   int _request = 0;
 
-  /// The entered address as `0x…`: an EVM address as typed, a legacy `zil1…` address converted; null if neither.
-  String? get _address {
+  /// The entered address as `0x…` (an EVM address as typed, a legacy `zil1…` address converted), or why it is not
+  /// one: null while it is still too short to be either, so that a partly typed address shows no error.
+  ({String? address, String? error}) get _parsed {
     final text = _controller.text.trim();
-    if (RegExp(r'^0x[0-9a-fA-F]{40}$').hasMatch(text)) return text;
+    if (RegExp(r'^0x[0-9a-fA-F]{40}$').hasMatch(text)) return (address: text, error: null);
     try {
-      return ZilliqaAddress.toHex(text);
-    } on FormatException {
-      return null;
+      return (address: ZilliqaAddress.toHex(text), error: null);
+    } on FormatException catch (e) {
+      // both forms are 42 characters long
+      if (text.length < 42) return (address: null, error: null);
+      final error = text.toLowerCase().startsWith('zil1') ? e.message : 'Not a 0x… or zil1… address.';
+      return (address: null, error: error);
     }
   }
+
+  String? get _address => _parsed.address;
 
   bool get _valid => _address != null;
 
@@ -119,7 +125,7 @@ class _EntitlementCheckerState extends State<EntitlementChecker> {
               child: TextField(
                 key: const Key('entitlement-check-address'),
                 controller: _controller,
-                decoration: const InputDecoration(hintText: '0x… or zil1… address'),
+                decoration: InputDecoration(hintText: '0x… or zil1… address', errorText: _parsed.error),
                 onChanged: (_) => setState(() {}),
                 onSubmitted: (_) => _valid && !_checking ? _check() : null,
               ),

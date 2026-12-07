@@ -49,10 +49,26 @@ void main() {
         return 'Claimable: 5 ZIL.';
       });
 
-      // the last character changed: the checksum fails
+      // partly typed: no error yet
+      await tester.enterText(_field, 'zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9');
+      await tester.pump();
+      expect(_enabled(tester), isFalse);
+      expect(find.textContaining('checksum'), findsNothing);
+
+      // the last character changed: the checksum fails, and the field says so
       await tester.enterText(_field, 'zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9q');
       await tester.pump();
       expect(_enabled(tester), isFalse);
+      expect(find.text('The zil1… address has a bad checksum.'), findsOneWidget);
+
+      await tester.enterText(_field, 'zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9b');
+      await tester.pump();
+      expect(find.text('Not a bech32 character: b.'), findsOneWidget);
+
+      await tester.enterText(_field, '0x1234567890abcdef1234567890abcdef1234567g');
+      await tester.pump();
+      expect(_enabled(tester), isFalse);
+      expect(find.text('Not a 0x… or zil1… address.'), findsOneWidget);
 
       await tester.enterText(_field, ' ZIL1DQ8L46EL346QWTG6YQK40TYDLRAD5H7LU9DQ9Z ');
       await tester.pump();
