@@ -1,0 +1,24 @@
+# ABOUTME: Gateway load balancer health check of the claim relayer, on GET /health (always 200 "ok" while serving)
+# ABOUTME: Without it the GKE gateway probes GET /, which the JSON-RPC server does not answer with a 200
+
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata:
+  name: zil-2-l1-relayer
+  labels:
+    app.kubernetes.io/name: zil-2-l1-relayer
+spec:
+  default:
+    checkIntervalSec: 10
+    timeoutSec: 5
+    healthyThreshold: 1
+    unhealthyThreshold: 3
+    config:
+      type: HTTP
+      httpHealthCheck:
+        portSpecification: USE_SERVING_PORT
+        requestPath: /health
+  targetRef:
+    group: ""
+    kind: Service
+    name: zil-2-l1-relayer

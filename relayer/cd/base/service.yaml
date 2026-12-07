@@ -1,0 +1,18 @@
+# ABOUTME: ClusterIP Service in front of the claim relayer, the backend of the overlay's HTTPRoute
+# ABOUTME: Port 80 forwards to the container's named port http (8080)
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: zil-2-l1-relayer
+  labels:
+    app.kubernetes.io/name: zil-2-l1-relayer
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: zil-2-l1-relayer
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

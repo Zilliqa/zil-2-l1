@@ -1,0 +1,63 @@
+# ABOUTME: The claim relayer's Deployment: one pod, JSON-RPC on 8080, settings from env and the overlay's Secret
+# ABOUTME: `z` rewrites the image to <registry>/zil-2-l1-relayer:<tag> at deploy time
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zil-2-l1-relayer
+  labels:
+    app.kubernetes.io/name: zil-2-l1-relayer
+spec:
+  # Exactly one pod, never two at once: the queue and the 24 h allowances are in memory, and two pods signing with the
+  # same key would race for its nonces. Recreate stops the old pod before the new one starts.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zil-2-l1-relayer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zil-2-l1-relayer
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: zil-2-l1-relayer
+          image: zil-2-l1-relayer
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # The relayer listens on 127.0.0.1:8546 by default; the Service and the gateway need it on the pod's IP.
+            - name: LISTEN
+              value: 0.0.0.0:8080
+          # PRIVATE_KEY and JSONRPC, from 1Password through the overlay's Secret.
+          envFrom:
+            - secretRef:
+                name: zil-2-l1-relayer
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi

@@ -1,0 +1,9 @@
+# ABOUTME: Namespace of the claim relayer; overlays rename it per environment (e.g. zil-2-l1-relayer-stg)
+# ABOUTME: Labelled so `z` and log filters can select the relayer's resources
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: zil-2-l1-relayer
+  labels:
+    app.kubernetes.io/name: zil-2-l1-relayer
