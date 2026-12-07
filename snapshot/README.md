@@ -27,11 +27,17 @@ already in `out/`.
 | Blocks and event logs of the Zilliqa 2 escrow, the deposit contract and the delegation pools and liquid staking tokens | a zq2 mainnet node's SQLite database (`DB` or `--db`, opened read-only; ~27 GB), its canonical blocks and receipts, from block 4,770,088, mainnet's first | its canonical blocks must be contiguous from 4,770,088 (or earlier) through the snapshot block, and its snapshot block's hash must be the checkpoint's |
 
 A checkpoint `<N>.ckpt` holds the state of block N − 3,600, the snapshot block (`SNAPSHOT_BLOCK` or `--block`); the
-tool refuses a checkpoint whose block is not the snapshot block or whose hash differs from the database's block.
-That check binds the checkpoint's block (`epoch_parent.bincode`, or `block.json` of an export), not its state
-(`state.bincode`): the checkpoint's SHA-256, published with the list, is what identifies the state. The database's
-earlier blocks and logs are not authenticated either; a missing position would fail the escrow's, the deposit
-contract's or the pools' balance checks.
+tool refuses a checkpoint whose block is not the snapshot block or whose hash differs from the database's block. The
+state is checked too: the `checkpoint` stage recomputes the state root from `state.bincode` (every account's storage
+trie, checked against the storage root the account records, then the account trie) and refuses a file whose root is
+not the database's state root of that block; the stages that read contract state from the file refuse one the
+`checkpoint` stage has not checked (`out/CHECKPOINT` records the file, its SHA-256, its state root and whether
+`accounts.tsv` was decoded from it; a rerun hashes the file again and checks it again unless both match). So the
+state file need not be trusted beyond the database's block, whoever made it (a zq2 checkpoint or an export), and
+anyone can check it against the block's public state root: recompute its root (`state-root` below) and compare it
+with the one a block explorer or any node shows for the block. The database's blocks and logs are not authenticated
+by it: logs only name the accounts, the amounts are read from the checked state, and a missing position would fail
+the escrow's, the deposit contract's or the pools' balance checks.
 
 **A node's own state.** `zil-state-export` (`state-export/`) writes the state of any canonical block of a stopped zq2
 node, that block's own rather than the state 3,600 blocks earlier, as a checkpoint file holding only the accounts:
@@ -73,12 +79,17 @@ copy of a live SQLite file can be torn, and a read-only RocksDB reader does not 
    network: the tool writes nothing to the node's directory (it opens `db.sqlite3` as immutable without a
    `db.sqlite3-wal`; with one, read-only without locks and with the WAL's index in memory, so it needs no
    `db.sqlite3-shm`). It prints the block's hash and state root and refuses a block that is not
-   canonical. Mainnet's state of block 40,172,400 (6.4M accounts) took 9 minutes and 220 MB:
+   canonical. It walks the state with `--threads` (32 by default) reads in flight, as on a node's disk each trie node
+   is a random read; it prints its progress every `--threads` of the 256 key prefixes. Mainnet's state of block
+   40,172,400 (6.4M accounts), from a 2.4 GB database held in memory, took 2.5 minutes and 1.5 GB. RocksDB opens
+   every SST file at once, more than Docker's default limit of open files, so the limit is raised as for the node
+   itself:
 
    ```bash
    N=42940800
    mkdir -p ~/export
-   docker run --rm --network none -v /data:/data:ro -v ~/export:/out zil-state-export /data/32769 $N /out/$N.ckpt
+   docker run --rm --network none --ulimit nofile=1000000:1000000 -v /data:/data:ro -v ~/export:/out \
+     zil-state-export /data/32769 $N /out/$N.ckpt
    ```
 
    The file is owned by root; `--user "$(id -u):$(id -g)"` writes it as you, if that user can read `/data`. Use it
@@ -100,7 +111,8 @@ copy of a live SQLite file can be torn, and a read-only RocksDB reader does not 
    SNAPSHOT_BLOCK=$N`.
 
 Without Docker: `(cd state-export && cargo build --release)` (it needs libclang), then
-`state-export/target/release/zil-state-export <data_dir>/<shard_id> <N> <N>.ckpt`.
+`state-export/target/release/zil-state-export <data_dir>/<shard_id> <N> <N>.ckpt` (after `ulimit -n 1000000`, which
+needs a hard limit at least that high).
 
 ## Stages
 
@@ -108,7 +120,7 @@ Without Docker: `(cd state-export && cargo build --release)` (it needs libclang)
 
 | Stage | Computes | Output |
 |---|---|---|
-| `checkpoint` | records the checkpoint file with its SHA-256 and decodes every account of its state (`state.bincode`: key = `keccak256(address)`, nonce, balance, kind: EOA, EVM contract or Scilla contract) | `accounts.tsv`, `CHECKPOINT` |
+| `checkpoint` | checks the checkpoint's state root against its block's in the database (needs `--db`), records the checkpoint file with its SHA-256, its state root and whether it decoded `accounts.tsv` (the later stages refuse a file it has not checked) and decodes every account of its state (`state.bincode`: key = `keccak256(address)`, nonce, balance, kind: EOA, EVM contract or Scilla contract) | `accounts.tsv`, `CHECKPOINT` |
 | `ckpt-block` | checks that `accounts.tsv` is the checkpoint's state: the balances of probe accounts (deposit contract, escrow, zero address, four pools) at the snapshot block | |
 | `validators` | the validator keys of the deposit contract's committee at the snapshot block | `validator_keys.json` |
 | `staked-zils` | the entries of `staked_zils_001.bin` (after checking its SHA-256): source, destination, amount, payout block (the fork pays 100 entries per block from block 39,257,675) | `staked_zils.tsv` |
@@ -135,7 +147,8 @@ everything held by or owed to the attacker addresses in `ATTACKER_ADDRESSES` (`s
   full holdings, including what they owe to contracts.
 - `excluded_contract_recipients.tsv`: the staking and escrow amounts owed to contracts, and everything held by or
   owed to the attacker addresses, which are not in the list.
-- `CHECKPOINT`, `SNAPSHOT_BLOCK`: the checkpoint file the list was compiled from, with its SHA-256, and the snapshot
+- `CHECKPOINT`, `SNAPSHOT_BLOCK`: the checkpoint file the list was compiled from, with its SHA-256, its checked state
+  root and whether `accounts.tsv` was decoded from it (`decoded`, or `external` with `--accounts`), and the snapshot
   block.
 
 ## Merkle tree and proofs
@@ -165,7 +178,7 @@ Holders check the published list with the same binary, which needs neither a che
 
 - `fetch <url> <dir>` downloads the published files from where `merkle`'s output was uploaded: the 4,096 shards,
   `top.txt` and, if published, `root.json` (~120 MB for the test compilation; 32 downloads at a time, with
-  retries). It is the only step that needs the network.
+  retries). Apart from the `--escrow`/`--eth-rpc` options below, it is the only step that needs the network.
 - `verify <dir>`, offline: reads every shard (each must hold only 32-byte keys of its own prefix, in ascending
   order, with non-zero amounts), recomputes the shard roots and the root, and compares them with `top.txt`, which the
   claim app proves against, and with `root.json`'s root, total and entries. `--escrow <address> --eth-rpc <url>`
@@ -186,6 +199,16 @@ Holders check the published list with the same binary, which needs neither a che
   `zkClaimCalldata`, the escrow's ZK claim with the account's leaf, together with the destination and the proof's
   domain. Anyone can send it; it pays the destination. With `--escrow`, it also checks the domain against the
   escrow's `DOMAIN`.
+
+Anyone can also check a state file itself, a zq2 checkpoint or a `zil-state-export` file, with
+`state-root <file> [--eth-rpc <url>]`. It recomputes the file's state root, checking every account's storage root on
+the way, and prints the block, its hash and the root, to compare with the state root a block explorer or another node
+shows for that block; `--eth-rpc` compares with a node's automatically. It proves that the file holds exactly that
+block's state: a change to any account's nonce, balance, code or storage value changes the root. Without
+`--eth-rpc`, exit 0 means only that the root was computed: the comparison is yours. For mainnet's 6.4 million
+accounts it takes about 1.5 minutes and 1.7 GB of memory, plus a scratch file of about 1.8 GB in the system's temporary
+directory (`TMPDIR` moves it, e.g. off a RAM-backed `/tmp`), removed when it finishes and left behind only if it is
+killed.
 
 ## Results
 

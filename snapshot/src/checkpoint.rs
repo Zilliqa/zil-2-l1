@@ -129,6 +129,43 @@ pub fn read(
     Ok(())
 }
 
+/// Every account of the state as the trie holds it: its key, its raw account value and its raw storage records.
+pub fn read_raw(ckpt: &Path, mut f: impl FnMut(Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>) -> Result<()>) -> Result<()> {
+    let mut r = member(ckpt, "state.bincode")?;
+    let mut n = 0u64;
+    while let Some(klen) = r.varint()? {
+        let key = r.bytes(klen as usize)?;
+        let alen = r.len()?;
+        let value = r.bytes(alen)?;
+        let nrec = r.len()?;
+        let mut recs = Vec::with_capacity(nrec.min(1 << 20));
+        for _ in 0..nrec {
+            let k = r.len()?;
+            let k = r.bytes(k)?;
+            let v = r.len()?;
+            recs.push((k, r.bytes(v)?));
+        }
+        f(key, value, recs)?;
+        n += 1;
+        if n % 1_000_000 == 0 {
+            eprintln!("{n} accounts");
+        }
+    }
+    Ok(())
+}
+
+/// The state root that a zil-state-export file records for its block (`block.json`); `None` for a zq2 checkpoint.
+pub fn recorded_state_root(ckpt: &Path) -> Result<Option<[u8; 32]>> {
+    if zip::ZipArchive::new(BufReader::new(File::open(ckpt)?))?.index_for_name("block.json").is_none() {
+        return Ok(None);
+    }
+    let mut s = String::new();
+    member(ckpt, "block.json")?.r.read_to_string(&mut s)?;
+    let b: serde_json::Value = serde_json::from_str(&s).context("block.json")?;
+    let root = crate::abi::unhex(b["stateRoot"].as_str().context("block.json: stateRoot")?)?;
+    Ok(Some(root.try_into().map_err(|_| anyhow!("block.json: the state root is not 32 bytes"))?))
+}
+
 /// The number and hash of the block whose state the checkpoint holds: `block.json` of a zil-state-export file, the
 /// epoch parent of a zq2 checkpoint.
 pub fn block(ckpt: &Path) -> Result<(u64, [u8; 32])> {
