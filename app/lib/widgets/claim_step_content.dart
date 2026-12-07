@@ -293,7 +293,7 @@ class _UserInputsStep extends StatelessWidget {
           StepHeading(
             title: 'Your claim',
             description: [
-              'Your connected wallet signs a time-limited EIP-712 claim authorization, which pays your entitlement to the connected account whoever submits it. Submit it from your wallet, which pays the gas in ETH, or choose Gasless Submission in the last step: the relayer submits the claim and pays the gas.\nIf the claim is not processed by the deadline, you can sign another one later.',
+              'Your claim pays your entitlement to the connected account. Submit it from your wallet, which pays the gas in ETH, or choose Gasless Submission in the last step: your wallet then signs a time-limited authorization, and the relayer submits the claim and pays the gas.',
             ],
           ),
           const SizedBox(height: 20),
@@ -307,7 +307,7 @@ class _UserInputsStep extends StatelessWidget {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 ),
                 SizedBox(width: 10),
-                Text('Reading the migration list and waiting for the wallet signature...'),
+                Text('Reading the migration list...'),
               ],
             ),
           ],
@@ -323,7 +323,7 @@ class _UserInputsStep extends StatelessWidget {
                   ? null
                   : flow.generateIndividualClaimCalldata,
               icon: const Icon(Icons.refresh_rounded),
-              label: const Text('Try signing again'),
+              label: const Text('Try again'),
             ),
           ],
           if (flow.individualCalldata case final calldata?) ...[

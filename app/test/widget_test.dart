@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -272,12 +270,11 @@ void main() {
     );
     final continueButton = find.widgetWithText(FilledButton, 'Continue');
     expect(tester.widget<FilledButton>(continueButton).onPressed, isNotNull);
-    // the EIP-712 claim, signed for the linked account
-    expect(walletConnector.signedAccount, '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd');
-    expect(walletConnector.signedTypedData, isNotNull);
+    // a direct claim: nothing to sign
+    expect(walletConnector.signedTypedData, isNull);
     expect(tester.widget<FilledButton>(continueButton).onPressed, isNotNull);
     expect(find.text('Claim calldata'), findsOneWidget);
-    expect(find.text(_signedClaim(walletConnector)), findsOneWidget);
+    expect(find.text(ClaimCalldata.encodeDirect(leaf: _leaf)), findsOneWidget);
     await tester.ensureVisible(find.text('Continue'));
     await tester.tap(find.text('Continue'));
     await tester.pumpAndSettle();
@@ -294,7 +291,7 @@ void main() {
     // the leaf read for the claim, and the entitlement on the confirmation
     expect(entitlements.leafAccounts, everyElement('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'));
     expect(entitlements.accounts, ['0xabcdefabcdefabcdefabcdefabcdefabcdefabcd']);
-    expect(find.text(_signedClaim(walletConnector)), findsOneWidget);
+    expect(find.text(ClaimCalldata.encodeDirect(leaf: _leaf)), findsOneWidget);
 
     await tester.tap(find.text('Continue'));
     await tester.pumpAndSettle();
@@ -490,66 +487,13 @@ void main() {
     await tester.tap(find.text('Submit on Ethereum'));
     await tester.pumpAndSettle();
     expect(walletConnector.submittedTo, EscrowConfig.address);
-    expect(walletConnector.submittedData, _signedClaim(walletConnector));
+    expect(walletConnector.submittedData, ClaimCalldata.encodeDirect(leaf: _leaf));
+    expect(walletConnector.signedTypedData, isNull);
     expect(walletConnector.switchedChainId, EscrowConfig.chainId);
     expect(find.textContaining('Transaction submitted.'), findsOneWidget);
 
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-  });
-  testWidgets('Gasless Submission sends the EIP-712 signed calldata to the relayer, without signing again', (
-    WidgetTester tester,
-  ) async {
-    final walletConnector = _FakeWalletConnector();
-    final requests = <Map<String, dynamic>>[];
-    final relayer = ManualSubmissionService(
-      client: MockClient((request) async {
-        if (request.method == 'GET') return http.Response('ok', 200); // the health check
-        requests.add(jsonDecode(request.body) as Map<String, dynamic>);
-        return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
-      }),
-    );
-    tester.view.physicalSize = const Size(1280, 1600);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    await tester.pumpWidget(
-      MyApp(
-        walletConnector: walletConnector,
-        balanceReader: _FakeAccountBalanceReader(),
-        entitlementReader: _FakeEntitlementReader(),
-        manualSubmissionService: relayer,
-      ),
-    );
-
-    await tester.tap(find.text('Get Started'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Connect MetaMask'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Continue'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Individual'));
-    await tester.tap(find.text('Continue')); // the calldata step: the wallet signs the claim
-    await tester.pumpAndSettle();
-    expect(walletConnector.signatures, 1);
-    await tester.tap(find.text('Continue'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Continue'));
-    await tester.pumpAndSettle();
-    expect(find.text('Submit your claim'), findsOneWidget);
-
-    await tester.ensureVisible(find.text('Gasless Submission'));
-    await tester.tap(find.text('Gasless Submission'));
-    await tester.pumpAndSettle();
-
-    final account = walletConnector.signedAccount!;
-    final calldata = _signedClaim(walletConnector);
-    expect(calldata, startsWith('0x${ClaimCalldata.signedSelector}'));
-    expect(requests, hasLength(1));
-    expect(requests.single['method'], 'zil_sendTransaction');
-    expect((requests.single['params'] as List).single, {'from': account, 'to': account, 'data': calldata});
-    expect(walletConnector.signatures, 1); // signed once, at the calldata step
-    expect(walletConnector.submittedData, isNull); // nothing sent from the wallet
   });
 }
 
@@ -609,7 +553,6 @@ class _FakeWalletConnector implements WalletConnector {
   String? submittedData;
   Map<String, Object?>? signedTypedData;
   String? signedAccount;
-  int signatures = 0;
   static final signature = '0x${List.filled(65, '11').join()}';
 
   void emitAccountsChanged(List<String> accounts) {
@@ -669,7 +612,6 @@ class _FakeWalletConnector implements WalletConnector {
     required String account,
     required Map<String, Object?> typedData,
   }) async {
-    signatures++;
     signedAccount = account;
     signedTypedData = typedData;
     return signature;
@@ -731,15 +673,4 @@ class _FakeEntitlementReader implements EntitlementReader {
 
   @override
   void dispose() {}
-}
-
-/// The EIP-712 claim the app built from the wallet's last signature.
-String _signedClaim(_FakeWalletConnector wallet) {
-  final message = wallet.signedTypedData!['message']! as Map<String, Object?>;
-  return ClaimCalldata.encodeSigned(
-    account: message['account']! as String,
-    deadline: message['deadline']! as int,
-    signature: _FakeWalletConnector.signature,
-    leaf: _leaf,
-  );
 }
