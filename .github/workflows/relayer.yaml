@@ -14,11 +14,6 @@ on:
   push:
     branches: [main]
 
-# A newer commit cancels a run still building or deploying an older one, so deployments land in order.
-concurrency:
-  group: relayer-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
@@ -31,7 +26,10 @@ env:
 jobs:
   build-image:
     name: Build image
-    if: github.actor != 'dependabot[bot]'
+    # A newer commit cancels the build of an older one (whose deploy is then skipped).
+    concurrency:
+      group: relayer-build-${{ github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -62,6 +60,10 @@ jobs:
     name: Deploy to relayer.zilliqa.com
     needs: [build-image]
     if: github.event_name == 'push' && github.ref_name == 'main'
+    # One deploy at a time, never cancelled halfway through an apply; a newer pending deploy replaces an older one.
+    concurrency:
+      group: relayer-deploy
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -74,7 +76,23 @@ jobs:
       GITHUB_PAT: ${{ secrets.GH_PAT }}
       Z_IMAGE: asia-docker.pkg.dev/prj-p-devops-services-tvwmrf63/zilliqa-private/z:latest
     steps:
+      # z deploys main's HEAD, not this run's commit: when main has moved on, the newer commit's own run deploys it
+      # (once its image exists), so this one stops rather than deploy an image that may not be pushed yet.
+      - name: Check this commit is still main's HEAD
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
+          if [[ "${head}" == "${GITHUB_SHA}" ]]; then
+            echo "current=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::main has moved on to ${head}; its own run deploys it"
+            echo "current=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Checkout the devops repository
+        if: steps.head.outputs.current == 'true'
         uses: actions/checkout@v6
         with:
           repository: Zilliqa/devops
@@ -84,6 +102,7 @@ jobs:
             ${{ env.Z_ENV }}
 
       - name: Authenticate to Google Cloud
+        if: steps.head.outputs.current == 'true'
         id: google-auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
         with:
@@ -95,6 +114,7 @@ jobs:
       # z clones this repository at main's HEAD, renders relayer/cd/overlays/staging, fills the Secret from 1Password
       # and applies it to gke-p-prod-apps-03-ase1.
       - name: Deploy with z app sync
+        if: steps.head.outputs.current == 'true'
         env:
           CREDENTIALS_FILE: ${{ steps.google-auth.outputs.credentials_file_path }}
         run: |
