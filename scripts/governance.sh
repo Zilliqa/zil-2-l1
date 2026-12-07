@@ -5,7 +5,7 @@
 #   governance.sh schedule|execute|cancel <action> [args]   a timelock operation (actions below)
 #   governance.sh pause                                     the guardian's call: stops all claims at once
 #   governance.sh freeze <account>                          the guardian's call: stops one key's claims at once
-#   governance.sh accept-admin                              the pending admin's call
+#   governance.sh accept-admin                              the call of a pending admin that is not a timelock
 #   governance.sh -h                                        this help
 #
 # <account> is a key (keccak256 of the address, 0x + 64 hex digits), an EVM address (0x…) or a legacy Zilliqa address
@@ -29,16 +29,29 @@
 # correction, the guardian alone can block a key for FREEZE_WINDOW at most; anything longer is a correction, scheduled
 # in public through the timelock.
 #
-# The admin role has one holder and moves in two steps (OpenZeppelin's default admin rules): the timelock schedules and
-# executes transfer-admin <new admin>, which only names the pending admin; the timelock stays the admin until the new
-# admin calls acceptDefaultAdminTransfer() on the escrow itself, once the escrow's admin delay (defaultAdminDelay, 0 at
-# deployment) has passed (accept-admin: SEND_KEY is the new admin's key, UNLOCKED=1 sends as the pending admin; a
-# contract admin, e.g. another timelock, makes that call itself). A later transfer-admin replaces the pending admin,
-# and cancel-admin-transfer withdraws it. grantRole and revokeRole cannot move the admin role. Renouncing it
-# leaves the escrow without an admin for good (no root, correction, sweep, upgrade or unpause): it takes a
-# transfer-admin 0x0000000000000000000000000000000000000000, then the admin's own renounceRole after the admin delay.
+# Who governs, and how it changes. The operations go to the escrow's admin as the chain says now (defaultAdmin), which
+# must be a timelock; the deployment's timelock only until the admin moves. They are sent by SAFE (below): the
+# timelock's proposer schedules, its executor executes, its canceller cancels, and a guardian pauses and freezes; the
+# script refuses a transaction whose sender lacks that role, since it would revert. Governance is replaced in one of
+# two ways:
+#   - new holders of the timelock's roles, the timelock staying the escrow's admin (the usual way, e.g. a voting
+#     contract as proposer): the timelock administers its own roles, so grant-role and revoke-role proposer, executor
+#     and canceller are operations of the timelock on itself. Grant the new holder each role, execute those grants,
+#     then revoke the old holder's (the timelock cannot list a role's holders: a revocation that leaves a role without a
+#     holder stops that role for good). From then on, SAFE is the new holder;
+#   - a new timelock as the escrow's admin: the admin role has one holder and moves in two steps (OpenZeppelin's
+#     default admin rules). The current timelock schedules and executes transfer-admin <new timelock>, which only names
+#     the pending admin; the new timelock then schedules and executes accept-admin, its own call to
+#     acceptDefaultAdminTransfer() (SAFE is the new timelock's proposer and executor), once the escrow's admin delay
+#     (defaultAdminDelay, 0 at deployment) has passed. Until then the current timelock stays the admin; a later
+#     transfer-admin replaces the pending admin, and cancel-admin-transfer withdraws it.
+# A pending admin that is not a timelock (a key, or a Safe) accepts with its own call instead, governance.sh
+# accept-admin: SEND_KEY is its key, UNLOCKED=1 sends as it on anvil, and otherwise the script prints the transaction
+# for it. grantRole and revokeRole cannot move the escrow's admin role. Renouncing it leaves the escrow without an
+# admin for good (no root, correction, sweep, upgrade or unpause): it takes a transfer-admin
+# 0x0000000000000000000000000000000000000000, then the admin's own renounceRole after the admin delay.
 #
-# cancel removes a scheduled operation that has not executed (the Safe is the timelock's canceller), e.g. a correction
+# cancel removes a scheduled operation that has not executed (SAFE, the timelock's canceller), e.g. a correction
 # whose execute reverts with BalanceChanged because a claim landed during the delay: its <expected> is fixed when it
 # is scheduled, and it could become executable again if a later correction restores that balance. Schedule a new
 # correction with the current amount as <expected>, and cancel the stale one with the same action, args and SALT.
@@ -58,10 +71,16 @@
 #   unpause                                     unpause(): claims resume
 #   transfer-admin <address>                    beginDefaultAdminTransfer(address): names the pending admin
 #   cancel-admin-transfer                       cancelDefaultAdminTransfer(): withdraws the pending admin
-#   grant-role guardian <address>               grantRole(GUARDIAN_ROLE, address): who can pause and freeze (there can
-#                                               be several)
-#   revoke-role guardian <address>              revokeRole(GUARDIAN_ROLE, address); replacing a guardian is a grant
-#                                               and a revoke
+#   accept-admin                                acceptDefaultAdminTransfer(), through the pending admin, a new timelock:
+#                                               it takes over the escrow's admin role
+#   grant-role <role> <address>                 grantRole: guardian, the escrow's role, who can pause and freeze; or
+#                                               proposer, executor or canceller, the timelock's roles, granted by the
+#                                               timelock itself. Each role can have several holders. A proposer cannot
+#                                               cancel: grant it canceller as well. Executor to
+#                                               0x0000000000000000000000000000000000000000: anyone can execute an
+#                                               operation once it is ready
+#   revoke-role <role> <address>                revokeRole, the same roles; replacing a holder is a grant, executed,
+#                                               then a revoke
 #
 # set-entitlement passes the key's leaf from LIST (its amount and proof, or 0 and no proof for a key that is not in
 # the list), so schedule, execute and cancel always build the same call. The escrow cannot tell a key that is not in
@@ -75,7 +94,9 @@
 #   - the key is not frozen: schedule outputs one Safe transaction of two calls, the guardian's freeze and then the
 #     timelock's schedule (with SEND_KEY or UNLOCKED it sends both, in that order); its DELAY must be shorter than the
 #     escrow's freeze window, or the freeze would end before the correction can execute;
-#   - the key is frozen until after the correction can execute: schedule outputs the schedule alone;
+#   - the key is frozen until after the correction can execute: schedule outputs the schedule alone; so when the
+#     guardian and the proposer are different accounts, the guardian freezes the key first (governance.sh freeze),
+#     and the proposer then schedules the lowering;
 #   - the key's freeze is used up (it ran out, or ends before the correction can execute): schedule refuses, since the
 #     escrow allows another freeze only after a correction of the key. Schedule and execute a correction that keeps
 #     the current amount (<amount> = <expected>) first; the key can claim during its delay. Then lower it, frozen.
@@ -87,6 +108,10 @@
 # the escrow does not pay the proof it claimed with again (ProofAlreadyPaid).
 #
 # Environment: RPC (of the deployment's chain, which is checked), DEPLOYMENT (deploy.sh's JSON) [deployment.json];
+# SAFE, the account that sends the transactions: the timelock's proposer, executor or canceller for an operation, a
+# guardian for pause and freeze [the deployment's Safe]; set it once those roles have moved to another account;
+# TIMELOCK, the timelock an operation goes to [the escrow's admin; for accept-admin, the pending admin]: set it only
+# to cancel, or execute, an operation still pending on a timelock that is no longer the admin (the script says so);
 # DELAY, in seconds, for schedule: this operation's delay [the timelock's minimum delay], at least that minimum
 # (MIN_DELAY in deploy.sh) and at most 30 days unless LONG_DELAY=1; FREEZE_MARGIN, in seconds [86400, 1 day]: the time
 # left to execute a lowering before its key's freeze ends (see set-entitlement), and the margin update-delay keeps:
@@ -96,8 +121,8 @@
 # files (a directory, as zil-snapshot merkle or fetch writes it) or as the list itself (snapshot.csv); ZIL_SNAPSHOT,
 # the binary that reads it and turns addresses into keys [../snapshot/target/release/zil-snapshot, built with cargo
 # build --release in snapshot/].
-# Output: without SEND_KEY or UNLOCKED it prints, as JSON, the transaction for the Safe: chainId and safe (to check
-# that it is the right Safe on the right chain), and to, value and data, which are what to enter in the Safe app; call
+# Output: without SEND_KEY or UNLOCKED it prints, as JSON, the transaction for the Safe: chainId and safe (the
+# sender, to check that it is the right Safe on the right chain), and to, value and data, which are what to enter in the Safe app; call
 # (what the timelock will call) and operationId are for information. A frozen lowering is one Safe transaction of two
 # calls ({calls: [...]}), sent as one batch in that order (e.g. the Safe app's Transaction Builder). After a schedule
 # it says from when the operation is executable. SEND_KEY=<key> sends the transaction from that key and UNLOCKED=1 as
@@ -121,12 +146,23 @@ ZIL_SNAPSHOT=${ZIL_SNAPSHOT:-$(cd "$(dirname "$0")" && pwd)/../snapshot/target/r
 die() { echo "governance.sh: $*" >&2; exit 1; }
 [ -f "$DEPLOYMENT" ] || die "no deployment file at $DEPLOYMENT: set DEPLOYMENT to deploy.sh's JSON"
 ESCROW=$(jq -r .escrow "$DEPLOYMENT")
-TIMELOCK=$(jq -r .timelock "$DEPLOYMENT")
-SAFE=$(jq -r .safe "$DEPLOYMENT")
+SAFE=${SAFE:-$(jq -r .safe "$DEPLOYMENT")}
 CHAIN=$(cast chain-id --rpc-url "$RPC") || die "the RPC $RPC does not answer"
 [ "$CHAIN" = "$(jq -r .chainId "$DEPLOYMENT")" ] \
   || die "the RPC is chain $CHAIN, but $DEPLOYMENT is a deployment on chain $(jq -r .chainId "$DEPLOYMENT")"
 [ "$(cast code --rpc-url "$RPC" "$ESCROW")" != 0x ] || die "no escrow at $ESCROW on chain $CHAIN: is $DEPLOYMENT this chain's deployment?"
+[ "$1" = accept-admin ] || [[ $SAFE =~ ^0x[0-9a-fA-F]{40}$ ]] || die "SAFE is the address of the account that sends the transactions, not $SAFE"
+# the escrow's admin as the chain says now: the timelock the operations go to (see "Who governs" in governance.sh -h)
+ADMIN=$(cast call --rpc-url "$RPC" "$ESCROW" 'defaultAdmin()(address)')
+is_timelock() { cast call --rpc-url "$RPC" "$1" 'getMinDelay()(uint256)' >/dev/null 2>&1; }
+GUARDIAN_ROLE=$(cast keccak GUARDIAN_ROLE)
+is_guardian() { [ "$(cast call --rpc-url "$RPC" "$ESCROW" 'hasRole(bytes32,address)(bool)' "$GUARDIAN_ROLE" "$1")" = true ]; }
+need_guardian() {   # SAFE sends a guardian's call
+  is_guardian "$SAFE" || die "$SAFE is not a guardian of the escrow: its pause or freeze would revert. SAFE=<a guardian> sends it (governance.sh -h, \"Who governs\")"
+}
+need_guardian_for_lowering() {   # <account>: SAFE freezes the key and schedules the lowering in one transaction
+  is_guardian "$SAFE" || die "a lowering freezes its key and is scheduled in one transaction from SAFE, but $SAFE is not a guardian of the escrow. If the guardian and the proposer are different accounts: the guardian freezes the key first (SAFE=<a guardian> governance.sh freeze $1), then run this schedule again, which then schedules the lowering alone"
+}
 zil() { echo "$(cast to-unit "$(dec "$1")" ether) ZIL"; }   # an amount in wei, as ZIL
 when() { date -u -d "@$1" '+%Y-%m-%d %H:%M UTC'; }
 is_address() {   # <value> <name>: 0x and 40 hex digits; a mixed-case address must have a valid EIP-55 checksum
@@ -145,16 +181,21 @@ sender_is() {   # <address>: SEND_KEY (rehearsals) must be that account's key, o
   local from
   from=$(cast wallet address --private-key "$SEND_KEY" 2>/dev/null) || die "SEND_KEY is not a private key"
   [ "$(echo "$from" | tr 'A-F' 'a-f')" = "$(echo "$1" | tr 'A-F' 'a-f')" ] \
-    || die "SEND_KEY is the key of $from, but this transaction must come from $1 (the Safe in $DEPLOYMENT, or the pending admin)"
+    || die "SEND_KEY is the key of $from, but this transaction must come from $1 (SAFE, or the pending admin)"
 }
 [[ $SALT =~ ^0x[0-9a-fA-F]{64}$ ]] || die "SALT is 32 bytes, 0x and 64 hex digits, not $SALT"
 
-role() {   # guardian -> the role's bytes32; the admin role moves with transfer-admin
+role() {   # <role> -> ROLE (its bytes32) and ROLE_AT (the contract that holds it); the admin role moves with transfer-admin
   case $1 in
-    guardian) cast keccak GUARDIAN_ROLE ;;
-    admin) die "the admin role moves with transfer-admin and accept-admin, not grant-role or revoke-role" ;;
-    *) die "<role> is guardian, not $1" ;;
+    guardian) ROLE=$GUARDIAN_ROLE ROLE_AT=$ESCROW ;;
+    proposer | executor | canceller) ROLE=$(cast keccak "$(echo "$1" | tr 'a-z' 'A-Z')_ROLE") ROLE_AT=$TIMELOCK ;;
+    admin) die "the escrow's admin role moves with transfer-admin and accept-admin, not grant-role or revoke-role" ;;
+    *) die "<role> is guardian, proposer, executor or canceller, not $1" ;;
   esac
+}
+holds() {   # <role> <account>: whether the account holds the role (ROLE and ROLE_AT from role)
+  role "$1"
+  [ "$(cast call --rpc-url "$RPC" "$ROLE_AT" 'hasRole(bytes32,address)(bool)' "$ROLE" "$2")" = true ]
 }
 escrow_call() { cast call --rpc-url "$RPC" "$ESCROW" "$@" | cut -d' ' -f1; }
 word() { cast abi-encode 'f(uint256)' "$1"; }   # an amount as cast reads it (decimal, hex, 1e21), as one 32-byte word
@@ -239,15 +280,15 @@ check_freeze() {   # <key> <expected> <amount> <delay>: a lowering is frozen dur
     echo "$DEADLINE" >&2
   fi
 }
-direct() {   # <sender for UNLOCKED> <calldata>: a call straight to the escrow, not through the timelock
+direct() {   # <sender> <calldata>: a call straight to the escrow, not through the timelock
   if [ -n "${SEND_KEY:-}" ]; then
     sender_is "$1"
     cast send -q --rpc-url "$RPC" --private-key "$SEND_KEY" "$ESCROW" "$2"
   elif [ "${UNLOCKED:-0}" = 1 ]; then
     cast send -q --rpc-url "$RPC" --unlocked --from "$1" "$ESCROW" "$2"
   else
-    jq -n --arg to "$ESCROW" --arg data "$2" --arg safe "$SAFE" --argjson chainId "$CHAIN" \
-      '{note: "one Safe transaction from the Safe on this chain: enter to, value and data in the Safe app", chainId: $chainId,
+    jq -n --arg to "$ESCROW" --arg data "$2" --arg safe "$1" --argjson chainId "$CHAIN" \
+      '{note: "one transaction from safe (the guardian, or the pending admin) on this chain: enter to, value and data in the Safe app", chainId: $chainId,
         safe: $safe, to: $to, value: "0", data: $data}'
     exit 0
   fi
@@ -256,6 +297,7 @@ case $1 in
   pause)   # the Safe as guardian
     [ $# = 1 ] || usage "pause takes no arguments (it is the guardian's own call, not a timelock action)"
     [ "$(escrow_call 'paused()(bool)')" = false ] || die "the escrow is paused already: nothing to pause (claims resume with schedule and execute unpause)"
+    need_guardian
     echo "pause: stops all claims at once; they resume only through the timelock (schedule unpause, then execute it after the delay)" >&2
     direct "$SAFE" "$(cast calldata 'pause()')"
     echo "pause: paused=$(escrow_call 'paused()(bool)')"
@@ -263,6 +305,7 @@ case $1 in
   freeze)   # the Safe as guardian
     [ $# = 2 ] || usage "freeze takes one argument: freeze <account>"
     KEY=$(account_key "$2")
+    need_guardian
     [ "$(escrow_call 'frozenUntil(bytes32)(uint64)' "$KEY")" = 0 ] \
       || die "$KEY's freeze is used up (frozen until $(when "$(escrow_call 'frozenUntil(bytes32)(uint64)' "$KEY")")); only a correction of the key allows another"
     echo "warning: this uses $KEY's only freeze until a correction of the key executes; to lower its entitlement, run schedule set-entitlement instead, which freezes the key in the same Safe transaction" >&2
@@ -274,10 +317,12 @@ case $1 in
     direct "$SAFE" "$(cast calldata 'freeze(bytes32)' "$KEY")"
     echo "freeze: $KEY frozen until $(date -u -d "@$(escrow_call 'frozenUntil(bytes32)(uint64)' "$KEY")" '+%Y-%m-%d %H:%M UTC')"
     exit 0 ;;
-  accept-admin)   # the pending admin
+  accept-admin)   # a pending admin that is not a timelock
     [ $# = 1 ] || usage "accept-admin takes no arguments"
     PENDING=$(cast call --rpc-url "$RPC" "$ESCROW" 'pendingDefaultAdmin()(address,uint48)' | sed -n 1p)
     [ "$PENDING" != 0x0000000000000000000000000000000000000000 ] || die "no pending admin"
+    ! is_timelock "$PENDING" \
+      || die "the pending admin $PENDING is a timelock: it accepts through its own operation, schedule accept-admin and then execute accept-admin, with SAFE=<its proposer and executor>"
     echo "accept-admin: $PENDING takes over the admin role from $(escrow_call 'defaultAdmin()(address)'); the transaction must come from $PENDING" >&2
     direct "$PENDING" "$(cast calldata 'acceptDefaultAdminTransfer()')"
     echo "accept-admin: admin=$(escrow_call 'defaultAdmin()(address)')"
@@ -286,8 +331,53 @@ esac
 [ $# -ge 2 ] || usage "$1 needs an action: $1 <action> [args]"
 PHASE=$1 ACTION=$2; shift 2
 case $ACTION in
-  pause | freeze | accept-admin) usage "$ACTION is not a timelock action: run governance.sh $ACTION directly" ;;
+  pause | freeze) usage "$ACTION is not a timelock action: run governance.sh $ACTION directly" ;;
 esac
+# the timelock the operation goes to: the escrow's admin; for accept-admin, the pending admin, a new timelock; or the
+# TIMELOCK setting, for an operation still pending on another timelock
+lc() { echo "$1" | tr 'A-F' 'a-f'; }
+DEPLOYED=$(jq -r .timelock "$DEPLOYMENT")
+MOVED= OFF_ADMIN=
+if [ "$ACTION" = accept-admin ]; then
+  [ $# = 0 ] || usage "accept-admin takes no arguments"
+  PENDING=$(cast call --rpc-url "$RPC" "$ESCROW" 'pendingDefaultAdmin()(address,uint48)')
+  PENDING_ADMIN=$(echo "$PENDING" | sed -n 1p) ACCEPT_FROM=$(echo "$PENDING" | sed -n 2p | cut -d' ' -f1)
+  if [ -n "${TIMELOCK:-}" ]; then
+    [[ $TIMELOCK =~ ^0x[0-9a-fA-F]{40}$ ]] || die "TIMELOCK is a timelock's address, not $TIMELOCK"
+    is_timelock "$TIMELOCK" || die "TIMELOCK $TIMELOCK is not a timelock"
+  else
+    TIMELOCK=$PENDING_ADMIN
+    MOVED=" (if the accept-admin was scheduled on a timelock that is no longer the pending admin, TIMELOCK=<that timelock> reaches it)"
+  fi
+  if [ "$PHASE" != cancel ]; then
+    [ "$PENDING_ADMIN" != 0x0000000000000000000000000000000000000000 ] \
+      || die "the escrow has no pending admin: the current admin's timelock schedules and executes transfer-admin <new timelock> first"
+    [ "$(lc "$TIMELOCK")" = "$(lc "$PENDING_ADMIN")" ] \
+      || die "the escrow's pending admin is $PENDING_ADMIN, not TIMELOCK $TIMELOCK: only the pending admin can accept"
+  fi
+  [ "$TIMELOCK" != 0x0000000000000000000000000000000000000000 ] \
+    || die "the escrow has no pending admin: set TIMELOCK to the timelock whose accept-admin you cancel"
+  is_timelock "$TIMELOCK" || die "the pending admin $TIMELOCK is not a timelock: it accepts with its own call, governance.sh accept-admin"
+else
+  if [ -n "${TIMELOCK:-}" ]; then
+    [[ $TIMELOCK =~ ^0x[0-9a-fA-F]{40}$ ]] || die "TIMELOCK is a timelock's address, not $TIMELOCK"
+    is_timelock "$TIMELOCK" || die "TIMELOCK $TIMELOCK is not a timelock"
+    if [ "$(lc "$TIMELOCK")" != "$(lc "$ADMIN")" ]; then
+      [ "$PHASE" != schedule ] \
+        || die "TIMELOCK $TIMELOCK is not the escrow's admin ($ADMIN): an operation scheduled there could not govern the escrow. Unset TIMELOCK to schedule on the admin; TIMELOCK only reaches an operation still pending on a former admin, to cancel or execute it"
+      OFF_ADMIN=1
+      echo "note: TIMELOCK $TIMELOCK is not the escrow's admin ($ADMIN): it can cancel, or execute an operation that does not call the escrow" >&2
+    fi
+  else
+    TIMELOCK=$ADMIN
+    is_timelock "$TIMELOCK" || die "the escrow's admin $TIMELOCK is not a timelock: governance.sh builds timelock operations only"
+  fi
+  if [ "$(lc "$ADMIN")" != "$(lc "$DEPLOYED")" ]; then
+    MOVED=" (the escrow's admin moved from $DEPLOYMENT's timelock $DEPLOYED: TIMELOCK=$DEPLOYED reaches an operation pending there)"
+    [ "$(lc "$TIMELOCK")" != "$(lc "$ADMIN")" ] \
+      || echo "note: the escrow's admin is the timelock $TIMELOCK, not $DEPLOYMENT's $DEPLOYED: the operation goes to $TIMELOCK" >&2
+  fi
+fi
 
 case $ACTION in
   set-root)
@@ -314,7 +404,7 @@ case $ACTION in
     [ $# = 2 ] || usage "sweep takes two arguments: sweep <to> <amount wei>"
     is_address "$1" "<to>"; is_amount "$2" "<amount>"
     [ "$1" != "$ZERO_ADDRESS" ] || die "sweep to the zero address reverts (ZeroAddress)"
-    for c in "$(jq -r .token "$DEPLOYMENT"):the token contract (the ZIL would be lost)" "$ESCROW:the escrow itself" "$TIMELOCK:the timelock"; do
+    for c in "$(jq -r .token "$DEPLOYMENT"):the token contract (the ZIL would be lost)" "$ESCROW:the escrow itself" "$TIMELOCK:the timelock" "$DEPLOYED:the deployment's timelock"; do
       [ "$(echo "$1" | tr 'A-F' 'a-f')" != "$(echo "${c%%:*}" | tr 'A-F' 'a-f')" ] || die "sweep to ${c#*:}: not a recipient"
     done
     FREE=$(escrow_call 'unallocated()(uint256)')
@@ -341,6 +431,12 @@ case $ACTION in
     [ "$PHASE" = cancel ] || RPC=$RPC DEPLOYMENT=$DEPLOYMENT "$(dirname "$0")/upgrade.sh" check "$1" >&2 \
       || die "the upgrade's dry run failed"
     TARGET=$ESCROW DATA=$(cast calldata 'upgradeToAndCall(address,bytes)' "$1" 0x) ;;
+  accept-admin)
+    echo "accept-admin: the timelock $TIMELOCK takes over the escrow's admin role from $ADMIN" >&2
+    if [ "$PHASE" = execute ] && [ "$ACCEPT_FROM" -gt "$(cast block --rpc-url "$RPC" -f timestamp latest)" ]; then
+      die "the escrow's admin delay has not passed: the transfer can be accepted from $(when "$ACCEPT_FROM")"
+    fi
+    TARGET=$ESCROW DATA=$(cast calldata 'acceptDefaultAdminTransfer()') ;;
   unpause)
     [ $# = 0 ] || usage "unpause takes no arguments"
     echo "unpause: claims resume" >&2
@@ -363,15 +459,52 @@ case $ACTION in
     echo "cancel-admin-transfer: withdraws the pending admin" >&2
     TARGET=$ESCROW DATA=$(cast calldata 'cancelDefaultAdminTransfer()') ;;
   grant-role|revoke-role)
-    [ $# = 2 ] || usage "$ACTION takes two arguments: $ACTION guardian <address>"
+    [ $# = 2 ] || usage "$ACTION takes two arguments: $ACTION guardian|proposer|executor|canceller <address>"
     is_address "$2" "<address>"
-    [ "$ACTION" != revoke-role ] || [ "$(echo "$2" | tr 'A-F' 'a-f')" != "$(echo "$SAFE" | tr 'A-F' 'a-f')" ] \
-      || echo "WARNING: this revokes the Safe's own guardian role: unless another address holds it, nobody can pause the claims or freeze a key" >&2
-    echo "$ACTION: $2 $([ "$ACTION" = grant-role ] && echo "becomes a guardian (it can pause the claims and freeze keys at once)" || echo "is no longer a guardian")" >&2
-    TARGET=$ESCROW DATA=$(cast calldata "${ACTION%-role}Role(bytes32,address)" "$(role "$1")" "$2") ;;
+    role "$1"
+    case $1 in
+      guardian) WHAT="a guardian (it can pause the claims and freeze keys at once)"
+        LOSS="nobody can pause the claims or freeze a key" ;;
+      proposer) WHAT="a proposer of the timelock (it can schedule operations)"
+        LOSS="nobody can schedule an operation again: no root, correction, sweep, upgrade, unpause or role change, ever" ;;
+      executor) WHAT="an executor of the timelock (it can execute an operation once it is ready)"
+        LOSS="no operation can execute again" ;;
+      canceller) WHAT="a canceller of the timelock (it can cancel a scheduled operation)"
+        LOSS="nobody can cancel a scheduled operation" ;;
+    esac
+    if [ "$ROLE_AT" = "$TIMELOCK" ]; then
+      [ "$(cast call --rpc-url "$RPC" "$TIMELOCK" 'hasRole(bytes32,address)(bool)' 0x0000000000000000000000000000000000000000000000000000000000000000 "$TIMELOCK")" = true ] \
+        || die "the timelock $TIMELOCK does not administer its own roles: its operations cannot grant or revoke them"
+    fi
+    if [ "$2" = "$ZERO_ADDRESS" ] && [ "$1" != executor ]; then
+      die "the zero address cannot act: a $1 role there does nothing (only executor has a meaning there: anyone can execute)"
+    fi
+    if [ "$PHASE" = schedule ]; then
+      if [ "$ACTION" = grant-role ]; then
+        ! holds "$1" "$2" || die "$2 holds the $1 role already: nothing to grant"
+      else
+        holds "$1" "$2" || die "$2 does not hold the $1 role: nothing to revoke"
+      fi
+    fi
+    if [ "$ACTION" = grant-role ]; then
+      [ "$2" != "$ZERO_ADDRESS" ] || WHAT="open: anyone can execute an operation of the timelock once it is ready"
+      echo "grant-role: $2 becomes $WHAT" >&2
+      [ "$1" != proposer ] || echo "note: a proposer cannot cancel; grant it canceller as well" >&2
+    else
+      if [ "$1" = executor ] && [ "$2" = "$ZERO_ADDRESS" ]; then
+        echo "revoke-role: execution is no longer open to anyone; only the executors can execute" >&2
+      else
+        echo "revoke-role: $2 is no longer ${WHAT%% (*}" >&2
+      fi
+      echo "WARNING: if nobody else holds the $1 role, $LOSS. Grant it to the new holder and execute that first: the contract cannot list a role's holders, so the script cannot check it" >&2
+    fi
+    TARGET=$ROLE_AT DATA=$(cast calldata "${ACTION%-role}Role(bytes32,address)" "$ROLE" "$2") ;;
   *) usage "unknown action $ACTION" ;;
 esac
 
+if [ -n "${OFF_ADMIN:-}" ] && [ "$PHASE" = execute ] && [ "$(lc "$TARGET")" = "$(lc "$ESCROW")" ]; then
+  die "TIMELOCK $TIMELOCK is not the escrow's admin: its call to the escrow would revert. Cancel this operation instead (cancel with the same TIMELOCK, action, arguments and SALT)"
+fi
 ID=$(cast call --rpc-url "$RPC" "$TIMELOCK" 'hashOperation(address,uint256,bytes,bytes32,bytes32)(bytes32)' \
   "$TARGET" 0 "$DATA" "$PREDECESSOR" "$SALT")
 # the operation's state at the timelock (OpenZeppelin: 0 unset, 1 waiting, 2 ready, 3 done): a Safe transaction for the
@@ -383,11 +516,16 @@ case $PHASE:$OP_STATE in
   schedule:0 | execute:2 | cancel:1 | cancel:2) ;;
   schedule:1 | schedule:2) die "operation $ID is scheduled already, executable from $(when "$OP_READY"): execute it ($SAME), or SALT=<new value> to schedule the same call again" ;;
   *:3) die "operation $ID has executed already: nothing to $PHASE (SALT=<new value> schedules the same call again)" ;;
-  execute:0) die "operation $ID is not scheduled: schedule it first ($SAME)" ;;
-  cancel:0) die "operation $ID is not scheduled: nothing to cancel (is it the same action, arguments and SALT as the schedule?)" ;;
+  execute:0) die "operation $ID is not scheduled on the timelock $TIMELOCK: schedule it first ($SAME)$MOVED" ;;
+  cancel:0) die "operation $ID is not scheduled on the timelock $TIMELOCK: nothing to cancel (is it the same action, arguments and SALT as the schedule?)$MOVED" ;;
   execute:1) die "operation $ID is not executable before $(when "$OP_READY") (the timelock's delay); execute it then" ;;
   *) die "operation $ID is in an unknown state $OP_STATE" ;;
 esac
+# the sender must hold the timelock's role for this phase, or the Safe transaction would revert
+case $PHASE in schedule) NEED=proposer ;; execute) NEED=executor ;; cancel) NEED=canceller ;; esac
+timelock_holds() { [ "$(cast call --rpc-url "$RPC" "$TIMELOCK" 'hasRole(bytes32,address)(bool)' "$(cast keccak "$(echo "$1" | tr 'a-z' 'A-Z')_ROLE")" "$2")" = true ]; }
+timelock_holds "$NEED" "$SAFE" || { [ "$NEED" = executor ] && timelock_holds executor "$ZERO_ADDRESS"; } \
+  || die "$SAFE does not hold the $NEED role of the timelock $TIMELOCK: its $PHASE would revert. SAFE=<the account that holds it> sends it (governance.sh -h, \"Who governs\")"
 case $PHASE in
   schedule)
     MIN=$(cast call --rpc-url "$RPC" "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1)
@@ -409,7 +547,7 @@ case $PHASE in
 esac
 
 FREEZE_TX=
-[ "$FREEZE_FIRST" = 0 ] || FREEZE_TX=$(cast calldata 'freeze(bytes32)' "$KEY")
+[ "$FREEZE_FIRST" = 0 ] || { need_guardian_for_lowering "$1"; FREEZE_TX=$(cast calldata 'freeze(bytes32)' "$KEY"); }
 if [ -n "${SEND_KEY:-}" ]; then
   sender_is "$SAFE"
   [ -z "$FREEZE_TX" ] || cast send -q --rpc-url "$RPC" --private-key "$SEND_KEY" "$ESCROW" "$FREEZE_TX"

@@ -14,7 +14,7 @@
 #
 #   upgrade.sh check <implementation>
 #                                 the dry run on its own: on a local fork (anvil) of the chain as it is now, the
-#                                 timelock upgrades the proxy; the escrow's state (root, outstanding, balance, pause,
+#                                 timelock (the escrow's admin now) upgrades the proxy; the escrow's state (root, outstanding, balance, pause,
 #                                 token, windows, the timelock's admin role, the Safe's guardian role, KEYS'
 #                                 overrides) must read the same afterwards, and the timelock must still be able to
 #                                 upgrade it again. Nothing is sent to the chain.
@@ -26,6 +26,8 @@
 # Environment:
 #   RPC            Ethereum JSON-RPC endpoint
 #   DEPLOYMENT     deploy.sh's JSON, updated in place [deployment.json]
+#   SAFE           the guardian whose role the dry run compares [the deployment's Safe]; set it as for governance.sh
+#                  once the guardian role has moved
 #   DEPLOYER_KEY   for deploy: the key that pays for the implementation's deployment (has no role)
 #   CONTRACT       for deploy: the implementation, path:name in contracts/ [src/L1Escrow_v1.sol:L1Escrow]
 #   CLAIM_WINDOW, FREEZE_WINDOW
@@ -63,9 +65,13 @@ fail() { echo "UPGRADE FAILED: $*" >&2; exit 1; }
 lower() { tr 'A-F' 'a-f'; }
 [ -f "$DEPLOYMENT" ] || fail "no deployment at $DEPLOYMENT (DEPLOYMENT=...)"
 get() { jq -er ".$1" "$DEPLOYMENT"; }
-ESCROW=$(get escrow) TIMELOCK=$(get timelock) TOKEN=$(get token) SAFE=$(get safe)
+ESCROW=$(get escrow) TOKEN=$(get token) SAFE=${SAFE:-$(get safe)}
 CHAIN=$(cast chain-id --rpc-url "$RPC")
 [ "$(get chainId)" = "$CHAIN" ] || fail "$DEPLOYMENT is for chain $(get chainId), the RPC is chain $CHAIN"
+# the timelock that upgrades: the escrow's admin as the chain says now (the deployment's timelock until the admin moves)
+TIMELOCK=$(cast call --rpc-url "$RPC" "$ESCROW" 'defaultAdmin()(address)')
+[ "$1" = finish ] || cast call --rpc-url "$RPC" "$TIMELOCK" 'getMinDelay()(uint256)' >/dev/null 2>&1 \
+  || fail "the escrow's admin $TIMELOCK is not a timelock: upgrade.sh checks an upgrade through a timelock only"
 IMPL_SLOT=0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
 implementation() { cast parse-bytes32-address "$(cast storage --rpc-url "$1" "$ESCROW" $IMPL_SLOT)" | lower; }
 is_address() { [[ $1 =~ ^0x[0-9a-fA-F]{40}$ ]] || fail "not an address: $1"; }
