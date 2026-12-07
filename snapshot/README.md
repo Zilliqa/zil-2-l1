@@ -166,7 +166,7 @@ The tree has two levels, so that a holder's proof follows from two small static 
 `merkle <snapshot.csv> <dir>` writes the files to publish with the list: `shards/<prefix>.csv` (the shard's rows of
 the list, in key order; ~28 KB each), `top.txt` (the 4,096 shard roots, ~270 KB) and `root.json` (root, total, number
 of entries, the list's SHA-256). The claim app bundles the directory (`app/merkle`) and reads one shard and `top.txt`; anyone can regenerate both from the
-list. For the test compilation's 1,355,599 entries it takes about 2.5 s.
+list. For the test compilation's 1,355,598 entries it takes about 2.5 s.
 
 With `--components <components.tsv>` it also writes `components/<prefix>.csv`: where each entry's amount comes from
 (`key,balance,stake,unbonding,rewards,commission,lst_value,escrow`, in wei), for the entries that are more than a
@@ -212,13 +212,12 @@ killed.
 
 ## Results
 
-Test compilations, each from the checkpoint it names (the first two were compiled before the attacker addresses were
-excluded):
+Test compilations, each from the checkpoint it names:
 
 | Snapshot block | Entries | Total ZIL | Excluded ZIL (recipients) | `snapshot.csv` SHA-256 |
 |---|---|---|---|---|
-| 39,567,600 (`039571200.ckpt`) | 1,355,599 | 20,335,211,225.282979570845117157 | 111,152,759.245360998780552708 (524 contracts) | `636146420c64881921ace32a154649b237557f17027014071057822d8a5783d0` |
-| 40,086,000 (`040089600.ckpt`) | 1,355,699 | 20,352,640,034.999137848554091424 | 110,750,435.900385358578968882 (524 contracts) | `488e2f1aae8e4af66dc83a166b3cd07e2728e47dea33e6d74e9fb51305080bf7` |
+| 39,567,600 (`039571200.ckpt`) | 1,355,598 | 20,335,162,057.891978817035917157 | 111,201,926.636361752589752708 (524 contracts, 1 attacker address) | `5efa7566dd0952f1da9f4cbecf1a49427f48bf2a5db4fa0d45f930203afc1ff8` |
+| 40,086,000 (`040089600.ckpt`) | 1,355,698 | 20,352,590,867.608137094744891424 | 110,799,603.291386112388168882 (524 contracts, 1 attacker address) | `e3c6434ef1e1e037bed981ad96fca5989aa2684ee049701542831adf922f9156` |
 | 40,172,400 (`040176000.ckpt`) | 1,355,804 | 20,353,788,756.508107038137219321 | 110,495,640.309203961690411948 (524 contracts, 1 attacker address) | `75ebb0953f96f4479dca2d6bc8ec03e9efa1beca0321e8fa1cf657cc13464cde` |
 
 Every list in the table reconciles: the deposit contract's balance exactly, the staking pools' to within rounding. The
