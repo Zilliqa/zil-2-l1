@@ -46,7 +46,6 @@ class ClaimFlowService extends ChangeNotifier {
   String? _individualCalldataError;
   String? _individualCalldata;
   int? _claimDeadline;
-  LeafProof? _individualLeaf;
   /// The legacy source account's leaf, read from the list files once the ZKP app's calldata parses.
   LeafProof? _legacyLeaf;
   bool _hasLegacyLeaf = false;
@@ -272,7 +271,6 @@ class ClaimFlowService extends ChangeNotifier {
       _walletName = null;
       _individualCalldataError = null;
       _individualCalldata = null;
-      _individualLeaf = null;
       _claimDeadline = null;
       _invalidateEntitlement();
       _invalidateSubmission();
@@ -298,7 +296,6 @@ class ClaimFlowService extends ChangeNotifier {
       _invalidateEntitlement();
       _isGeneratingIndividualCalldata = false;
       _individualCalldata = null;
-      _individualLeaf = null;
       _claimDeadline = null;
       _individualCalldataError = null;
       _invalidateSubmission();
@@ -308,7 +305,6 @@ class ClaimFlowService extends ChangeNotifier {
       _walletAddress = accounts.first;
       _isGeneratingIndividualCalldata = false;
       _individualCalldata = null;
-      _individualLeaf = null;
       _claimDeadline = null;
       _individualCalldataError = null;
       _walletError = null;
@@ -446,16 +442,14 @@ class ClaimFlowService extends ChangeNotifier {
       return;
     }
 
-    await _runSubmission(toRelayer: true, () async {
+    await _runSubmission(toRelayer: true, () {
       final String from;
       final String to;
-      var data = calldata;
       switch (_accountType) {
         case ClaimAccountType.individual:
+          // `calldata` is the account's EIP-712 claim, signed when it was generated
           from = account;
           to = account;
-          // the relayer sends the claim, so the account authorizes it with a signature
-          data = await _signedIndividualClaim(account);
         case ClaimAccountType.legacy:
           // the accounts come from the ZKP app's calldata; `calldata` is its re-encoding with the leaf
           final legacyCalldata = LegacyClaimCalldata.tryParse(_legacyCalldata);
@@ -472,14 +466,15 @@ class ClaimFlowService extends ChangeNotifier {
         endpoint: EscrowConfig.relayerUrl,
         from: from,
         to: to,
-        data: data,
+        data: calldata,
       );
     });
   }
 
-  /// The account's claim for the relayer: an EIP-712 authorization of `Claim(account, deadline)` with a deadline
-  /// [EscrowConfig.claimLifetime] ahead, so the claim outlives the relayer's queue while gas is above its ceiling.
-  Future<String> _signedIndividualClaim(String account) async {
+  /// The account's EIP-712 authorization of `Claim(account, deadline)` with a deadline [EscrowConfig.claimLifetime]
+  /// ahead, so the claim outlives the relayer's queue while gas is above its ceiling. Anyone can send the signed
+  /// claim, the relayer or the account's own wallet; the escrow pays the account either way.
+  Future<({String signature, int deadline})> _signClaim(String account) async {
     final deadline = DateTime.now().millisecondsSinceEpoch ~/ 1000 + EscrowConfig.claimLifetime.inSeconds;
     final signature = await _walletConnector.signTypedData(
       account: account,
@@ -506,8 +501,7 @@ class ClaimFlowService extends ChangeNotifier {
         'message': {'account': account, 'deadline': deadline},
       },
     );
-    _claimDeadline = deadline;
-    return ClaimCalldata.encodeSigned(account: account, deadline: deadline, signature: signature, leaf: _individualLeaf);
+    return (signature: signature, deadline: deadline);
   }
 
   Future<void> _runSubmission(Future<String> Function() submit, {bool toRelayer = false}) async {
@@ -635,25 +629,40 @@ class ClaimFlowService extends ChangeNotifier {
     _isGeneratingIndividualCalldata = true;
     _individualCalldataError = null;
     _individualCalldata = null;
-    _individualLeaf = null;
     _claimDeadline = null;
     notifyListeners();
 
+    var leafRead = false;
     try {
       // the claim carries the account's leaf and proof, read from the list files alone: whatever the account's
       // entitlement is (the confirmation shows it), the calldata is generated, without a leaf for a key not in the list
       final leaf = await _entitlementReader.leaf(account: account);
+      leafRead = true;
       if (_isDisposed || attempt != _claimSigningAttempt) return;
       if (_walletAddress?.toLowerCase() != account.toLowerCase() ||
           _accountType != ClaimAccountType.individual) {
         return;
       }
-      // a direct claim pays the account that sends it: no signature; the relayer's claim is signed when it is chosen
-      _individualLeaf = leaf;
-      _individualCalldata = ClaimCalldata.encodeDirect(leaf: leaf);
+      // the EIP-712 claim, which anyone can send (the relayer or the wallet); the direct claim
+      // (`claim(uint256,bytes32[])`, which pays its sender) is reserved for an account's own transaction
+      final signed = await _signClaim(account);
+      if (_isDisposed || attempt != _claimSigningAttempt) return;
+      if (_walletAddress?.toLowerCase() != account.toLowerCase() ||
+          _accountType != ClaimAccountType.individual) {
+        return;
+      }
+      _claimDeadline = signed.deadline;
+      _individualCalldata = ClaimCalldata.encodeSigned(
+        account: account,
+        deadline: signed.deadline,
+        signature: signed.signature,
+        leaf: leaf,
+      );
     } catch (error) {
       if (_isDisposed || attempt != _claimSigningAttempt) return;
-      _individualCalldataError = 'Could not read the migration list: $error';
+      _individualCalldataError = leafRead
+          ? 'Could not sign the claim: $error'
+          : 'Could not read the migration list: $error';
     } finally {
       if (!_isDisposed && attempt == _claimSigningAttempt) {
         _isGeneratingIndividualCalldata = false;
@@ -681,7 +690,6 @@ class ClaimFlowService extends ChangeNotifier {
     _walletError = null;
     _individualCalldataError = null;
     _individualCalldata = null;
-    _individualLeaf = null;
     _claimDeadline = null;
     _entitlement = null;
     _entitlementError = null;

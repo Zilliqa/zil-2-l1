@@ -39,6 +39,8 @@ class _Wallet implements WalletConnector {
   Map<String, Object?>? typedData;
   String? sentTo;
   String? sentData;
+  int signatures = 0;
+  Object? signError;
   static final signature = '0x${List.filled(64, '22').join()}1b';
 
   @override
@@ -60,6 +62,8 @@ class _Wallet implements WalletConnector {
   }
   @override
   Future<String> signTypedData({required String account, required Map<String, Object?> typedData}) async {
+    if (signError case final error?) throw error;
+    signatures++;
     this.typedData = typedData;
     return signature;
   }
@@ -118,6 +122,14 @@ class _Entitlements implements EntitlementReader {
   @override
   void dispose() {}
 }
+
+/// The signed claim of [_signer], with the deadline the flow signed.
+String _signedClaim(ClaimFlowService flow) => ClaimCalldata.encodeSigned(
+  account: _signer,
+  deadline: flow.claimDeadline!,
+  signature: _Wallet.signature,
+  leaf: _leaf,
+);
 
 Future<void> _settle() async {
   for (var i = 0; i < 10; i++) {
@@ -178,16 +190,17 @@ void main() {
     expect(wallet.chainId, '0x${EscrowConfig.chainId.toRadixString(16)}');
   });
 
-  test('an EVM account claims directly from its wallet: no signature, and the calldata carries the leaf', () async {
+  test('an EVM account signs an EIP-712 claim, which its wallet can send, and the calldata carries the leaf', () async {
     final (flow, wallet, entitlements, balances) = await _connected(_signer);
     flow.continueFlow(); // account type: individual
-    flow.continueFlow(); // calldata: reads the leaf
+    flow.continueFlow(); // calldata: reads the leaf and signs the claim
     await _settle();
 
-    expect(wallet.typedData, isNull);
+    expect(wallet.typedData, isNotNull);
     expect(entitlements.leafAccounts, [_signer]);
     expect(entitlements.accounts, isEmpty);
-    expect(flow.individualCalldata, ClaimCalldata.encodeDirect(leaf: _leaf));
+    expect(flow.individualCalldata, _signedClaim(flow));
+    expect(flow.individualCalldata, startsWith('0x${ClaimCalldata.signedSelector}'));
 
     flow.continueFlow(); // confirmation: the entitlement from the list files
     await _settle();
@@ -197,8 +210,23 @@ void main() {
     await _settle();
     await flow.submitWithWallet();
     expect(wallet.sentTo, EscrowConfig.address);
-    expect(wallet.sentData, ClaimCalldata.encodeDirect(leaf: _leaf));
-    expect(wallet.typedData, isNull);
+    expect(wallet.sentData, _signedClaim(flow));
+  });
+
+  test('a rejected signature leaves no calldata and can be retried', () async {
+    final (flow, wallet, _, _) = await _connected(_signer);
+    wallet.signError = StateError('User rejected the request.');
+    flow.continueFlow(); // account type: individual
+    flow.continueFlow(); // calldata
+    await _settle();
+    expect(flow.individualCalldata, isNull);
+    expect(flow.individualCalldataError, contains('User rejected the request.'));
+    expect(flow.canContinue, isFalse);
+
+    wallet.signError = null;
+    await flow.generateIndividualClaimCalldata();
+    expect(flow.individualCalldataError, isNull);
+    expect(flow.individualCalldata, _signedClaim(flow));
   });
 
   test('an EVM account\'s Gasless Submission signs a claim for the Ethereum escrow and sends it to the relayer', () async {
@@ -218,7 +246,9 @@ void main() {
     await _settle();
     flow.continueFlow(); // submission
     await _settle();
+    final signatures = wallet.signatures;
     await flow.submitManually();
+    expect(wallet.signatures, signatures); // the claim was signed with the calldata, not again
 
     final domain = wallet.typedData!['domain']! as Map<String, Object?>;
     expect(domain['name'], 'L1Escrow');
@@ -243,7 +273,7 @@ void main() {
     await _settle();
     expect(entitlements.accounts, isEmpty);
     expect(flow.individualCalldataError, isNull);
-    expect(flow.individualCalldata, ClaimCalldata.encodeDirect(leaf: _leaf));
+    expect(flow.individualCalldata, _signedClaim(flow));
     flow.continueFlow(); // confirmation
     await _settle();
     expect(flow.entitlement, isNull);
@@ -253,7 +283,7 @@ void main() {
     await _settle();
     await flow.submitWithWallet();
     expect(flow.submissionError, isNull);
-    expect(wallet.sentData, ClaimCalldata.encodeDirect(leaf: _leaf));
+    expect(wallet.sentData, _signedClaim(flow));
   });
 
   testWidgets('the confirmation shows a failed entitlement query as an error, next to the calldata', (tester) async {
@@ -273,7 +303,7 @@ void main() {
     ));
     expect(find.byKey(const Key('entitlement-error')), findsOneWidget);
     expect(find.textContaining('RPC returned HTTP 503.'), findsOneWidget);
-    expect(find.text(ClaimCalldata.encodeDirect(leaf: _leaf)), findsOneWidget);
+    expect(find.text(_signedClaim(flow)), findsOneWidget);
   });
 
   test('an account with nothing left to claim still gets its calldata', () async {
@@ -283,7 +313,7 @@ void main() {
     flow.continueFlow(); // calldata
     await _settle();
     expect(flow.individualCalldataError, isNull);
-    expect(flow.individualCalldata, ClaimCalldata.encodeDirect(leaf: _leaf));
+    expect(flow.individualCalldata, _signedClaim(flow));
     expect(flow.canContinue, isTrue);
   });
 
