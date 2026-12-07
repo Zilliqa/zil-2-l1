@@ -28,14 +28,10 @@ holds the public RPC endpoints, which are free and rate-limited; replace them wh
 - **Link Wallet:** the app discovers EIP-6963 browser wallets, requests account access via EIP-1193, switches the
   wallet to the escrow's chain and follows account changes. With a WalletConnect project ID it also offers
   WalletConnect, for wallets that are not browser extensions (Fireblocks, mobile wallets): see below.
-- **Account Type:** Individual (an EVM account, which signs its own claim) or Legacy (a Zilliqa account with a
+- **Account Type:** Individual (an EVM account, which claims for itself) or Legacy (a Zilliqa account with a
   Schnorr key, which proves ownership with the ZKP app).
-- **Call Data:** an individual claim reads the account's leaf and Merkle proof, then asks the wallet for an EIP-712
-  signature of `Claim(address account,uint64 deadline)` in the `L1Escrow` domain, with a deadline 6 days ahead, so
-  the claim outlives the relayer's queue while gas is above its ceiling. The signed claim
-  (`claim(address,uint64,bytes,uint256,bytes32[])`) pays the account whoever sends it, the wallet or the relayer.
-  The app never builds the direct claim (`claim(uint256,bytes32[])`, which pays its sender): it is reserved for
-  an account's own transaction. A legacy claim takes the ZKP
+- **Call Data:** an individual claim reads the account's leaf and Merkle proof and builds the direct claim,
+  `claim(leafAmount, proof)`, which pays the account that sends it; nothing is signed. A legacy claim takes the ZKP
   app's calldata (`claim(uint256[2],uint256[2][2],uint256[2],uint256[4])`) and checks its selector, its domain (the
   app's chain ID, as the escrow requires) and that its destination is the linked wallet.
 - **Confirmation:** the source and destination accounts, the entitlement and the claim calldata. For a legacy claim
@@ -43,8 +39,10 @@ holds the public RPC endpoints, which are free and rate-limited; replace them wh
   not submitted, and the app says that a correction is claimed with a new proof, for another destination.
 - **Submission:** the calldata and the escrow's address to copy; **Submit on Ethereum** sends the claim from the
   linked wallet, which pays the gas (enabled when the account holds ETH and claims are not paused); **Gasless
-  Submission** sends the same calldata to the relayer, which submits it and pays the gas, for entitlements of at
-  least 1,000 ZIL.
+  Submission** sends it to the relayer, which submits it and pays the gas, for entitlements of at least 1,000 ZIL.
+  For an individual claim, the wallet then first signs an EIP-712 `Claim(address account,uint64 deadline)` in the
+  `L1Escrow` domain, with a deadline 6 days ahead, so the claim outlives the relayer's queue while gas is above its
+  ceiling.
 
 Every claim carries the account's leaf and Merkle proof. The app computes them from the account's shard and the top
 file of `zil-snapshot merkle`, bundled as assets in the directory it writes (`merkle/shards/<prefix>.csv`, `merkle/top.txt`)

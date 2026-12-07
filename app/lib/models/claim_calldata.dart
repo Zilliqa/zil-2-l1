@@ -1,11 +1,9 @@
 import 'legacy_claim_calldata.dart';
 import 'merkle_proof.dart';
 
-/// Calldata of the escrow's (L1Escrow's) claims that anyone can send: the EIP-712 and ZK claims (the direct
-/// `claim(uint256,bytes32[])`, which pays its sender, is reserved for an account's own transaction and not built
-/// here). Each carries the account's leaf: its amount and Merkle proof. Without a leaf (a key added by a correction
-/// only) it is sent as amount 0 and no proof, which the escrow accepts for a key with an override and the relayer
-/// refuses.
+/// Calldata of the escrow's (L1Escrow's) claims, each with the account's leaf: its amount and Merkle proof. Without a
+/// leaf (a key added by a correction only) it is sent as amount 0 and no proof, which the escrow accepts for a key
+/// with an override and the relayer refuses.
 class ClaimCalldata {
   const ClaimCalldata._();
 
@@ -14,6 +12,9 @@ class ClaimCalldata {
 
   /// claim(uint256[2],uint256[2][2],uint256[2],uint256[4],uint256,bytes32[])
   static const zkSelector = 'dbe45fa3';
+
+  /// claim(uint256,bytes32[]): the account's own transaction
+  static const directSelector = '2f52ebb7';
 
   /// The EIP-712 claim: head (account, deadline, signature offset, amount, proof offset), then the signature and
   /// the proof.
@@ -59,6 +60,13 @@ class ClaimCalldata {
         '${_word(BigInt.from(14 * 32))}'
         '${_array(leaf)}';
   }
+
+  /// The account's own claim, sent from its wallet.
+  static String encodeDirect({required LeafProof? leaf}) =>
+      '0x$directSelector'
+      '${_word(leaf?.amount ?? BigInt.zero)}'
+      '${_word(BigInt.from(2 * 32))}'
+      '${_array(leaf)}';
 
   static String _array(LeafProof? leaf) {
     final proof = leaf?.proof ?? const [];
