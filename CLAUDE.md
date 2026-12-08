@@ -35,9 +35,10 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
 | `app/` | the claim app: a landing page with a read-only address check (`0x…` or `zil1…`) and a five-step flow: wallet linking (EIP-6963, and WalletConnect with `WALLETCONNECT_PROJECT_ID`), account type, the direct claim's calldata or the ZKP app's, review, submission with the wallet or the relayer (`RELAYER_URL`, by default `/rpc` on the app's origin; an EVM account then signs the EIP-712 claim). Merkle proofs from the shards bundled as assets; a static site, built with `--dart-define=ESCROW_ADDRESS=…` | Flutter (web) |
 | `snapshot/` | `zil-snapshot`: compiles the list from a Zilliqa 2 checkpoint and a zq2 node's database, `merkle` writes the published files; holders' tools: `fetch`, `verify`, `key` (an account's key, from a `0x…` or `zil1…` address), `state-root` (a state file's state root, recomputed, to compare with its block's), `proof` (also a legacy account's ZK claim); `state-export/` (`zil-state-export`, its own crate and Dockerfile): exports one block's account state from a zq2 node's database as a checkpoint file | Rust |
 | `Dockerfile` | the relayer and a build of the app in one image; the relayer no longer serves the app (nothing reads `FLUTTER_HTDOCS`), so the app is hosted separately. `relayer/Dockerfile` builds the relayer alone | Docker |
-| `.github/workflows/ci.yaml` | forge tests, the Rust crates, the Flutter tests, `bash -n` on scripts | GitHub Actions |
+| `.github/workflows/ci.yaml` | forge tests, the Rust crates, the Flutter tests, `bash -n` on scripts, the Sepolia test accounts (derived, and `TESTING.md`'s table up to date) | GitHub Actions |
+| `TESTING.md`, `app/tool/testing/` | the Sepolia test accounts of #39 and #52–#56: one random master mnemonic per issue (public: Sepolia only), the accounts of each test case (`accounts.tsv`), and `accounts.py` (standard library only), which derives them, writes the test list and its `components.tsv`, and the table in `TESTING.md` | Python |
 | `.github/workflows/relayer.yaml` | builds `relayer/Dockerfile` (release) on pull requests that touch `relayer/`; on every push to `main`, pushes the image and deploys the Sepolia relayer at https://relayer.zilliqa.com with the devops repo's `z app sync` (app `zil-2-l1-relayer`, manifests in `relayer/cd/`, key and RPC URL from 1Password item `zil-2-l1-relayer`) | GitHub Actions |
-| `.github/workflows/pages.yaml` | builds the app (with `LIST`'s Merkle files and the repository variables `ESCROW_ADDRESS`, `RELAYER_URL` and `WALLETCONNECT_PROJECT_ID`), force-pushes the build to the `gh_pages` branch and deploys that branch to GitHub Pages, at https://claim.zilliqa.com | GitHub Actions |
+| `.github/workflows/pages.yaml` | builds the app (with the Sepolia test list's Merkle files and breakdowns, uploaded as the `test-list` artifact with its `root.json`, and the repository variables `ESCROW_ADDRESS`, `RELAYER_URL` and `WALLETCONNECT_PROJECT_ID`), force-pushes the build to the `gh_pages` branch and deploys that branch to GitHub Pages, at https://claim.zilliqa.com | GitHub Actions |
 
 ## Branch strategy
 
@@ -58,6 +59,7 @@ Prerequisites: Rust, Foundry, Flutter, `jq`, and Node 22 for the app's WalletCon
 (cd app && flutter test)
 (cd app/walletconnect && npm ci --ignore-scripts && npm run build)
 git ls-files '*.sh' | xargs -n1 bash -n
+python3 app/tool/testing/accounts.py --out /tmp/test-list --check TESTING.md
 
 # end to end on anvil: list, deployment, root, claims of every kind, corrections, pause, the relayer, an upgrade, the admin handover
 scripts/rehearse.sh   # LIST=<snapshot.csv> [snapshot/out/snapshot.csv]; FORK_URL=<mainnet RPC> runs it on a fork
@@ -90,8 +92,10 @@ DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600; an e
   `WALLETCONNECT_PROJECT_ID` (optional; without it, browser wallets only) and `RELAYER_URL`, which must be the relayer's full URL when the app is not behind the relayer's origin (GitHub Pages;
   the relayer answers CORS requests from any origin). Only release builds use Ethereum mainnet: debug and profile
   builds (the `Dockerfile`'s default `BUILD_PROFILE`) use Sepolia.
-- `pages.yaml` builds with the mock anvil list (`app/tool/anvil.csv`) for now: change its `LIST` once the list is
-  published. Its `ESCROW_ADDRESS`, `RELAYER_URL` (required; it fails without them) and `WALLETCONNECT_PROJECT_ID` are
+- `pages.yaml` builds with the Sepolia test list for now (`TESTING.md`'s accounts, after the optional base list of the
+  repository variables `BASE_LIST_URL` and `BASE_COMPONENTS_URL`): bundle the published list once there is one. After
+  editing `app/tool/testing/accounts.tsv`, run `accounts.py --doc TESTING.md`; the Sepolia escrow's root is set once,
+  so the accounts must not change after #57 sets it (the page would refuse every lookup). Its `ESCROW_ADDRESS`, `RELAYER_URL` (required; it fails without them) and `WALLETCONNECT_PROJECT_ID` are
   repository variables, read when it runs: after changing one, rerun the workflow. `gh_pages` is
   overwritten on every run (one orphan commit). The base href is `/`: the app is served from the custom domain
   `claim.zilliqa.com` (Settings > Pages), not from `<owner>.github.io/<repository>/`.

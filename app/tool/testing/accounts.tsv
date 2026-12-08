@@ -1,0 +1,119 @@
+# The Sepolia test accounts: one row per account, derived from its issue's master mnemonic (accounts.py). Tab-separated.
+#   id          <issue>-<case><letter>; case 0 is the issue's wallet table, 1, 2, … its checklist items in order
+#   derivation  evm     m/44'/60'/0'/0/<index>       EVM wallets (MetaMask, Trust, Ledger via MetaMask "BIP44 Standard"…)
+#               ledger  m/44'/313'/<index>'/0'/0'    legacy, Zillet with the Ledger Zilliqa app (all-hardened)
+#               bip44   m/44'/313'/0'/0/<index>      legacy, Bearby (BIP-44)
+#               badsum  the bip44 account's zil1… address with its last character changed: a bad checksum
+#               address an account whose keys are not derived (e.g. a Fireblocks vault): its 0x… address in index
+#   zil         the entitlement in ZIL (up to 18 decimals); - for an account that is not in the list
+#   sources     the components.tsv columns the entitlement is split between (evenly, the remainder to the first);
+#               all = the seven of them
+#   row51       the row of #51's table it stands for, if any
+# Never use these accounts on mainnet: their mnemonics are public (accounts.py).
+id	derivation	index	zil	sources	wallet	path	row51	use
+# #39: the claim process (prerequisites, and the rows #40's governance cases use)
+39-1a	evm	0	5000	balance	MetaMask	relayer		smoke test: the page finds the row, a relayed EIP-712 claim pays it
+39-1b	evm	1	5000	balance	MetaMask	direct		smoke test: a direct claim pays it
+39-1c	bip44	0	7000	stake,rewards	Bearby	relayer		smoke test: a relayed ZK claim pays 39-1e
+39-1d	ledger	0	800	balance	Zillet + Ledger	direct		smoke test: a direct ZK claim pays 39-1e
+39-1e	evm	2	-		MetaMask	-		destination of 39-1c and 39-1d's proofs (the linked wallet)
+39-2a	evm	3	0.000000000000000001	balance	any	direct	T1	the tiny entitlement of 1 wei, claimed directly
+39-3a	evm	4	10000	balance	any	-	G1	#59: lowered while unclaimed (freeze, then correction)
+39-3b	evm	5	10000	balance	any	-	G2	#59: raised, and claims during the delay (BalanceChanged)
+39-3c	evm	6	10000	balance	any	-	G3	#59: frozen alone until the freeze runs out
+39-3d	bip44	1	10000	balance	Bearby	-	G4	#59: frozen, then lowered
+39-3e	bip44	2	10000	balance	Bearby	-	G5	#59: spare
+# #52: the claim page's entitlement checker
+52-1a	evm	0	5000	balance	any	-		by 0x…: the amount, no breakdown
+52-1b	evm	1	1000000	all	any	-		by 0x…: the amount and a breakdown of all seven sources
+52-1c	evm	2	20000	lst_value	any	-		by 0x…: the amount and a breakdown (liquid staking tokens)
+52-1d	bip44	0	7000	balance	Bearby	-		by zil1… and 0x…: the amount, no breakdown
+52-1e	bip44	1	50000	escrow,balance	Bearby	-		by zil1… and 0x…: the amount and a breakdown
+52-1f	ledger	0	3000	stake,rewards	Zillet + Ledger	-		by zil1… and 0x…: the amount and a breakdown
+52-2a	evm	3	-		any	-		not in the list
+52-2b	bip44	2	-		Bearby	-		not in the list, by zil1…
+52-2c	badsum	2	-		-	-		52-2b with a bad checksum: Check disabled
+52-3a	evm	4	2000	balance	MetaMask	relayer		claims, then "Nothing left to claim"
+52-3b	evm	5	10000	stake,unbonding	any	-		#40 corrects it (e.g. to 12,000): "corrected by governance", no breakdown
+52-3c	evm	6	10000	balance	any	-		#40 corrects it to 0: "Nothing left to claim"
+52-3d	bip44	3	2000	balance	Bearby	relayer		claims with the ZKP app, then by zil1…: "Nothing left to claim"
+52-4a	evm	7	1500	balance	any	-		checked while #40 has paused the claims
+52-4b	bip44	4	1500	balance	Bearby	-		checked by zil1… while paused
+# #53: EVM wallets, through the relayer and directly
+53-0a	evm	0	5000	balance	MetaMask (Chrome)	relayer	E1
+53-0b	evm	1	5000	balance	MetaMask (Chrome)	direct
+53-0c	evm	2	1000	stake,rewards	Ledger via MetaMask (Chrome)	relayer	E3
+53-0d	evm	3	1000000	all	Ledger via MetaMask (Chrome)	direct	E4
+53-0e	evm	4	20000	lst_value	Trust extension (Chrome)	relayer	E5
+53-0f	evm	5	3000	commission	Trust extension (Chrome)	direct	E6
+53-0g	evm	6	1500	balance	Coinbase (Chrome)	relayer	E10	ends the connection in the wallet
+53-0h	evm	7	1500	balance	OKX (Chrome)	relayer	E10	ends the connection in the wallet
+53-0i	evm	8	1500	balance	Phantom (Chrome)	direct	E10	ends the connection in the wallet
+53-0j	evm	9	1500	balance	Binance (Chrome)	direct	E10
+53-0k	evm	10	10000	stake,unbonding	Fireblocks via WalletConnect	relayer	E7	Fireblocks makes its own keys: change to address <the vault's 0x…>
+53-0l	evm	11	10000	balance	Fireblocks via WalletConnect	direct	E8	Fireblocks makes its own keys: change to address <the vault's 0x…>
+53-0m	evm	12	2000	escrow	MetaMask Mobile via WalletConnect (QR)	relayer	E9
+53-0n	evm	13	2000	balance	MetaMask Mobile via WalletConnect (QR)	direct
+53-0o	evm	14	5000	balance	MetaMask (Firefox)	relayer
+53-0p	evm	15	5000	balance	MetaMask (Firefox)	direct
+53-0q	evm	16	5000	balance	MetaMask (Brave)	relayer
+53-0r	evm	17	5000	balance	MetaMask (Brave)	direct
+53-1a	evm	18	1000	balance	Ledger Nano S Plus via MetaMask	relayer		the device shows the EIP-712 domain, account and deadline, and signs
+53-1b	evm	19	1000	balance	Ledger Nano X via MetaMask	relayer		as 53-1a
+53-1c	evm	20	1000	balance	Ledger Stax via MetaMask	relayer		as 53-1a
+53-1d	evm	21	1000	balance	Ledger Flex via MetaMask	relayer		as 53-1a
+53-2a	evm	22	1500	balance	any	relayer		linked while the wallet is on another chain: the page asks to switch
+53-2b	evm	23	1500	balance	any	direct		as 53-2a, claimed directly
+53-3a	evm	24	1500	balance	any	any		mid-flow, switch from 53-3a to 53-3b in the wallet
+53-3b	evm	25	2500	balance	any	any		the page shows its 2,500 ZIL; 53-3a's signature or transaction is discarded
+53-3c	evm	26	-		any	-		switched to mid-flow: not in the list
+# #54: legacy accounts with the ZKP app on Linux, WSL and macOS
+54-0a	ledger	0	50000	escrow,balance	Zillet + Ledger, ZKP app on Linux	relayer	L1
+54-0b	ledger	1	800	balance	Zillet + Ledger, ZKP app on Linux	direct	L2
+54-0c	ledger	2	50000	escrow,balance	Zillet + Ledger, ZKP app on WSL	relayer
+54-0d	ledger	3	800	balance	Zillet + Ledger, ZKP app on WSL	direct
+54-0e	bip44	0	7000	stake,rewards	Bearby, ZKP app on macOS	relayer	L3
+54-0f	bip44	1	7000	balance	Bearby, ZKP app on macOS	direct	L4
+54-0g	bip44	2	7000	stake,rewards	Bearby, ZKP app on Linux	relayer
+54-0h	bip44	3	7000	balance	Bearby, ZKP app on Linux	direct
+54-0i	evm	0	-		MetaMask	-		the linked wallet: destination of every proof but 54-4a's
+54-1a	bip44	4	1500	balance	Bearby	relayer		the ZKP app names Ethereum; its proof carries domain 11155111
+54-2a	bip44	5	1500	balance	Bearby	relayer		its calldata pasted into the page: source, destination, amount
+54-2b	ledger	4	1500	balance	Zillet + Ledger	direct		as 54-2a, submitted directly
+54-3a	bip44	6	1500	balance	Bearby	direct		zil-snapshot proof --zkp-calldata, zkClaimCalldata sent by 54-3c
+54-3b	ledger	5	1500	balance	Zillet + Ledger	direct		as 54-3a
+54-3c	evm	1	-		any	-		sends 54-3a and 54-3b's zkClaimCalldata (needs Sepolia ETH)
+54-4a	bip44	7	1500	balance	Bearby	-		its proof commits to 54-4b while 54-0i is linked: refused
+54-4b	evm	2	-		any	-		54-4a's proof's destination
+54-5a	bip44	8	1500	balance	Bearby	-		a proof from a release build (domain 1): refused, InvalidDomain
+54-5b	ledger	6	1500	balance	Zillet + Ledger	-		as 54-5a
+54-6a	bip44	9	1500	balance	Bearby	relayer		claims, then its paid proof again: refused
+54-6b	ledger	7	1500	balance	Zillet + Ledger	direct		as 54-6a; then the paid proof to the relayer with curl: "nothing to claim"
+# #55: the claim page's and the relayer's refusals
+55-1a	evm	0	999.99	balance	any	direct	E2	Gasless Submission refused (below the minimum), then claimed directly
+55-1b	evm	1	999.99	balance	any	direct		as 55-1a
+55-1c	bip44	0	999.99	balance	Bearby	direct		as 55-1a, a ZK claim
+55-2a	evm	2	1000	balance	any	relayer	E3	exactly the minimum: accepted
+55-2b	evm	3	1000	balance	any	relayer		as 55-2a
+55-3a	evm	4	1500	balance	any	any		claims, then a second claim: 0 wei; NothingToClaim; "nothing to claim" or "Retry after"
+55-3b	evm	5	1500	balance	any	any		as 55-3a
+55-4a	evm	6	1500	balance	any	relayer		a second relayer request within 24 h: "Retry after N seconds"
+55-4b	evm	7	1500	balance	any	relayer		as 55-4a
+55-5a	evm	8	1500	balance	any	direct		the relayer stopped: Gasless Submission disabled; the direct claim works
+55-5b	evm	9	1500	balance	any	direct		as 55-5a
+# #56: the relayer's batches during pauses and freezes
+56-1a	evm	0	1500	balance	any	relayer	Q1	sent first: goes out alone, straight to the escrow
+56-1b	evm	1	1500	balance	any	relayer	Q2	sent within seconds: batched in one Multicall3 aggregate3
+56-1c	evm	2	1500	balance	any	relayer	Q3	as 56-1b
+56-1d	evm	3	1500	balance	any	relayer	Q4	as 56-1b
+56-1e	bip44	0	1500	balance	Bearby	relayer		a ZK claim in the same batch as 56-1b to 56-1d
+56-1f	evm	4	1500	balance	any	relayer		spare, for a rerun
+56-1g	evm	5	1500	balance	any	relayer		spare, for a rerun
+56-2a	evm	6	1500	balance	any	relayer		sent while paused: waits, then goes out with 56-2b to 56-2d
+56-2b	evm	7	1500	balance	any	relayer		as 56-2a
+56-2c	evm	8	1500	balance	any	relayer		as 56-2a
+56-2d	evm	9	1500	balance	any	relayer		as 56-2a
+56-3a	evm	10	10000	balance	any	relayer		frozen by #40: "claim simulation failed; dropping claim", then rate limited
+56-3b	evm	11	1500	balance	any	relayer	Q5	sent with 56-3a: paid
+56-3c	evm	12	1500	balance	any	relayer	Q6	sent with 56-3a: paid
+56-3d	evm	13	10000	balance	any	relayer		spare frozen key (a key is frozen once only), for a rerun
