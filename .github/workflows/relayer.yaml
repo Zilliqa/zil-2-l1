@@ -1,0 +1,131 @@
+# ABOUTME: Builds the relayer's image (relayer/Dockerfile, release profile) and deploys it to https://relayer.zilliqa.com
+# ABOUTME: Every push to main deploys app zil-2-l1-relayer (devops z_ase1.yaml, z track staging); pull requests only build
+
+name: Relayer
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - relayer/**
+      - .github/workflows/relayer.yaml
+  # No path filter: z deploys main's HEAD, tagged with its 8-char SHA, so every main commit needs its image. When
+  # relayer/ has not changed, the build is a full cache hit.
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: asia-docker.pkg.dev
+  # The registry z's staging track pulls from (devops z_ase1.yaml, registries.staging).
+  REPOSITORY: asia-docker.pkg.dev/prj-p-devops-services-tvwmrf63/zilliqa-private
+  IMAGE_NAME: zil-2-l1-relayer
+
+jobs:
+  build-image:
+    name: Build image
+    # A newer commit cancels the build of an older one (whose deploy is then skipped).
+    concurrency:
+      group: relayer-build-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Docker build and push
+        uses: Zilliqa/gh-actions-workflows/actions/ci-dockerized-app-build-push@v4
+        with:
+          context: relayer
+          build-args: BUILD_PROFILE=release
+          push: ${{ github.event_name == 'push' }}
+          # The action appends the commit's 8-char SHA, the tag z deploys.
+          tag: ${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}
+          tag-length: 8
+          tag-latest: false
+          registry: ${{ env.REGISTRY }}
+          workload-identity-provider: ${{ secrets.GCP_PRD_GITHUB_WIF }}
+          service-account: ${{ secrets.GCP_PRD_GITHUB_SA_DOCKER_REGISTRY }}
+          # Pull requests do not push, and the action authenticates to GCP only when it pushes, so they cannot reach
+          # the registry cache: they use GitHub's.
+          cache-backend: ${{ github.event_name == 'push' && 'registry' || 'gha' }}
+          cache-key: ${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}-cache
+
+  deploy:
+    name: Deploy to relayer.zilliqa.com
+    needs: [build-image]
+    if: github.event_name == 'push' && github.ref_name == 'main'
+    # One deploy at a time, never cancelled halfway through an apply; a newer pending deploy replaces an older one.
+    concurrency:
+      group: relayer-deploy
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      APP_NAME: zil-2-l1-relayer
+      Z_ENV: infra/live/gcp/production/prj-p-prod-apps/z_ase1.yaml
+      Z_SERVICE_ACCOUNT: ${{ secrets.GCP_PRD_GITHUB_SA_K8S_DEPLOY }}
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN_PRD }}
+      GITHUB_PAT: ${{ secrets.GH_PAT }}
+      Z_IMAGE: asia-docker.pkg.dev/prj-p-devops-services-tvwmrf63/zilliqa-private/z:latest
+    steps:
+      # z deploys main's HEAD, not this run's commit: when main has moved on, the newer commit's own run deploys it
+      # (once its image exists), so this one stops rather than deploy an image that may not be pushed yet.
+      - name: Check this commit is still main's HEAD
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
+          if [[ "${head}" == "${GITHUB_SHA}" ]]; then
+            echo "current=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::main has moved on to ${head}; its own run deploys it"
+            echo "current=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout the devops repository
+        if: steps.head.outputs.current == 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: Zilliqa/devops
+          token: ${{ env.GITHUB_PAT }}
+          ref: main
+          sparse-checkout: |
+            ${{ env.Z_ENV }}
+
+      - name: Authenticate to Google Cloud
+        if: steps.head.outputs.current == 'true'
+        id: google-auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          token_format: access_token
+          workload_identity_provider: ${{ secrets.GCP_PRD_GITHUB_WIF }}
+          service_account: ${{ env.Z_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+
+      # z clones this repository at main's HEAD, renders relayer/cd/overlays/staging, fills the Secret from 1Password
+      # and applies it to gke-p-prod-apps-03-ase1.
+      - name: Deploy with z app sync
+        if: steps.head.outputs.current == 'true'
+        env:
+          CREDENTIALS_FILE: ${{ steps.google-auth.outputs.credentials_file_path }}
+        run: |
+          gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "https://${REGISTRY}"
+          docker run --rm \
+            -e ZQ_USER="${Z_SERVICE_ACCOUNT}" \
+            -e Z_ENV="/devops/${Z_ENV}" \
+            -e OP_SERVICE_ACCOUNT_TOKEN \
+            -e GITHUB_PAT \
+            -e CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=/google/application_default_credentials.json \
+            -v "$(pwd)":/devops \
+            -v "${CREDENTIALS_FILE}":/google/application_default_credentials.json \
+            --name z_container "${Z_IMAGE}" \
+            bash -c "gcloud config set account ${Z_SERVICE_ACCOUNT} && z /app /devops app sync --cache-dir .cache ${APP_NAME}"

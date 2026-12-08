@@ -1,0 +1,17 @@
+# ABOUTME: The Sepolia relayer's chain settings: the escrow it calls and the gas ceiling it waits under
+# ABOUTME: Passed as --flag=value args: an env value 0x… loses its quotes in kustomize's output and reads as an integer
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zil-2-l1-relayer
+spec:
+  template:
+    spec:
+      containers:
+        - name: zil-2-l1-relayer
+          args:
+            # The Sepolia escrow, as the repository variable ESCROW_ADDRESS (the app's pages.yaml build).
+            - --escrow-address=0xF4ac5F29a435D53dCad5F9bC5B132723e8d9df5B
+            # 50 gwei: claims wait while Sepolia's base fee is above it.
+            - --max-fee-per-gas=50000000000

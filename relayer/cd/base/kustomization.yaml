@@ -1,0 +1,13 @@
+# ABOUTME: Base Kustomize manifests of the claim relayer (Deployment, Service, gateway health check)
+# ABOUTME: Deployed by `z app sync` from the devops repo; overlays add the chain's settings, the key and the route
+
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: zil-2-l1-relayer
+
+resources:
+  - namespace.yaml
+  - deployment.yaml
+  - service.yaml
+  - healthcheckpolicy.yaml
