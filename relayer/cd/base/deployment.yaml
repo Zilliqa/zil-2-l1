@@ -47,9 +47,11 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          # /ready fails while the relayer's balance cannot pay for a batch: the pod leaves the Service until it is topped
+          # up. /health only says that it serves, so the kubelet does not restart it and drop its queue.
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: http
             periodSeconds: 10
           livenessProbe:

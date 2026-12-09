@@ -1,4 +1,5 @@
-//! The claim worker: claims wait in the queue while the escrow is paused or the base fee is above the gas ceiling,
+//! The claim worker: claims wait in the queue while the escrow is paused, the base fee is above the gas ceiling or the
+//! relayer's balance does not cover a full batch at the ceiling ([Funds]),
 //! then each is simulated and those that pass go out in one batch through Multicall3 (`aggregate3` with
 //! `allowFailure`, so a claim that reverts does not sink the others) as a type-2 transaction whose `maxFeePerGas` is
 //! the ceiling. The claims' outcomes are not checked: a claimant whose claim failed retries the next day.
@@ -20,14 +21,14 @@ use anyhow::Context as _;
 use tokio::{sync::mpsc::Receiver, task::JoinHandle, time::sleep};
 use tracing::{error, info, warn};
 
-use crate::ValidatedClaim;
+use crate::{ValidatedClaim, funds::Funds};
 
 /// Multicall3's address on Ethereum mainnet, Sepolia and most other chains.
 pub const MULTICALL3: Address =
     alloy::primitives::address!("0xcA11bde05977b3631167028862bE2a173976CA11");
 
 /// 20% safety buffer applied on top of the claims' summed gas estimates.
-const GAS_BUFFER_PERCENT: u64 = 120;
+pub const GAS_BUFFER_PERCENT: u64 = 120;
 /// How long to wait for a batch's receipt; a transaction whose fee cap the base fee overtook may wait longer, and the
 /// pending nonce keeps counting it.
 const RECEIPT_TIMEOUT: Duration = Duration::from_mins(30);
@@ -92,6 +93,7 @@ pub fn spawn_worker(
     escrow: Address,
     signer: Arc<PrivateKeySigner>,
     config: BatchConfig,
+    funds: Funds,
 ) -> JoinHandle<()> {
     let batch_size = if config.multicall.is_some() {
         config.batch_size.max(1)
@@ -100,8 +102,8 @@ pub fn spawn_worker(
     };
     tokio::spawn(async move {
         while let Some(first) = receiver.recv().await {
-            if let Err(err) = wait_until_open(&upstream, escrow, &config).await {
-                error!(error = ?err, "could not read the pause or the base fee; dropping the claim");
+            if let Err(err) = wait_until_open(&upstream, escrow, &config, &funds).await {
+                error!(error = ?err, "could not read the pause, the base fee or the balance; dropping the claim");
                 continue;
             }
             let batch = collect_batch(first, &mut receiver, batch_size);
@@ -144,12 +146,13 @@ fn collect_batch(
     batch.into_values().collect()
 }
 
-/// Returns once the escrow is not paused and the latest block's base fee is at or below the ceiling, both read in the
-/// same round, so a pause that starts while gas is high is waited out too.
+/// Returns once the escrow is not paused, the latest block's base fee is at or below the ceiling and the relayer's
+/// balance covers a full batch, all read in the same round, so a pause that starts while gas is high is waited out too.
 async fn wait_until_open(
     upstream: &DynProvider,
     escrow: Address,
     config: &BatchConfig,
+    funds: &Funds,
 ) -> anyhow::Result<()> {
     let (mut was_paused, mut was_high) = (false, false);
     loop {
@@ -187,7 +190,9 @@ async fn wait_until_open(
                 "base fee back under the gas ceiling"
             );
         }
-        if !paused && !high {
+        // logs its own changes, shared with the requests' poller
+        let funded = funds.check().await?;
+        if !paused && !high && funded {
             return Ok(());
         }
         (was_paused, was_high) = (paused, high);

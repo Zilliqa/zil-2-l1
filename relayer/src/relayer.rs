@@ -2,6 +2,7 @@ use std::{fmt::Display, sync::Arc, time::Duration};
 
 mod claim_format;
 mod eip712;
+mod funds;
 mod groth16;
 mod worker;
 
@@ -34,6 +35,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     claim_format::{ClaimFormat, Leaf, Rules},
+    funds::Funds,
 };
 
 /// Maximum queued claims (one request per account a day, `RATE_LIMIT_WINDOW`). Claims wait in the queue while the escrow is
@@ -95,7 +97,7 @@ struct Args {
     #[arg(long, env = "MULTICALL", default_value_t = worker::MULTICALL3)]
     multicall: Address,
 
-    /// Seconds between checks of the pause and the base fee while claims wait (at least 1).
+    /// Seconds between checks of the pause, the base fee and the relayer's balance (at least 1).
     #[arg(long, env = "GAS_POLL_SECS", default_value_t = 12, value_parser = clap::value_parser!(u64).range(1..))]
     gas_poll_secs: u64,
 
@@ -150,6 +152,7 @@ struct Relayer {
     upstream: DynProvider,
     rules: Rules,
     queue: Sender<ValidatedClaim>,
+    funds: Funds,
 }
 
 impl Relayer {
@@ -293,7 +296,11 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
     let claim = validate_send_transaction(tx, &relayer.rules)
         .map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
 
-    // before the rate limit, so a full queue does not use the account's 24 h allowance
+    // before the rate limit, so neither a relayer without funds nor a full queue uses the account's 24 h allowance
+    relayer
+        .funds
+        .ensure_funded()
+        .map_err(|e| rpc_error(RPC_QUEUE_CLOSED, e))?;
     let permit = relayer
         .reserve_queue_slot()
         .map_err(|e| rpc_error(RPC_QUEUE_CLOSED, e))?;
@@ -319,13 +326,22 @@ fn rpc_error(code: i32, err: impl Display) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(code, err.to_string(), None::<()>)
 }
 
-/// Serves JSON-RPC over HTTP (`zil_sendTransaction`, on any path) and `GET /health`, proxied to [`HEALTH_METHOD`].
+/// Serves JSON-RPC over HTTP (`zil_sendTransaction`, on any path), `GET /health` (200 while it serves: the liveness
+/// probe, which must not restart a relayer that only waits for funds) and `GET /ready` (200 while the relayer can take
+/// claims, i.e. pay for a batch, else 500: the readiness probe, the gateway's health check and the app's check).
 async fn start_server(relayer: Relayer, listen: &str) -> anyhow::Result<ServerHandle> {
     let mut module = RpcModule::new(relayer);
     module.register_async_method("zil_sendTransaction", |params, relayer, _| async move {
         send_transaction(&relayer, params).await
     })?;
     module.register_method("system_health", |_, _, _| "ok")?;
+    module.register_method("system_ready", |_, relayer, _| {
+        relayer
+            .funds
+            .ensure_funded()
+            .map(|()| "ok")
+            .map_err(|e| rpc_error(RPC_QUEUE_CLOSED, e))
+    })?;
 
     let config = ServerConfig::builder()
         .http_only()
@@ -337,7 +353,10 @@ async fn start_server(relayer: Relayer, listen: &str) -> anyhow::Result<ServerHa
         .build();
     let http_middleware = tower::ServiceBuilder::new()
         .layer(CorsLayer::permissive())
-        .layer(ProxyGetRequestLayer::new([("/health", "system_health")])?);
+        .layer(ProxyGetRequestLayer::new([
+            ("/health", "system_health"),
+            ("/ready", "system_ready"),
+        ])?);
 
     let server = Server::builder()
         .set_config(config)
@@ -426,6 +445,15 @@ async fn run(args: Args) -> anyhow::Result<()> {
         poll: Duration::from_secs(args.gas_poll_secs),
     };
     info!(?config, "batching");
+    let claims_per_batch = if has_multicall { args.batch_size } else { 1 };
+    let funds = Funds::new(
+        upstream.clone(),
+        signer.address(),
+        args.max_fee_per_gas,
+        claims_per_batch,
+    )
+    .await?;
+    let _poller = funds.spawn_poller(config.poll);
     let mut worker = worker::spawn_worker(
         receiver,
         upstream.clone(),
@@ -433,6 +461,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         args.escrow_address,
         signer.clone(),
         config,
+        funds.clone(),
     );
 
     info!(
@@ -443,6 +472,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
         zk_domain = %rules.zk_domain,
         min_entitlement = %args.min_entitlement,
         root = %rules.root,
+        required_balance = %funds.required(),
+        funded = funds.is_funded(),
         "relayer initialized"
     );
 
@@ -451,6 +482,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         upstream,
         rules,
         queue,
+        funds,
     };
 
     let handle = start_server(relayer.clone(), &args.listen).await?;

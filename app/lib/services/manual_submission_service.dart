@@ -69,13 +69,14 @@ class ManualSubmissionService {
     return hash;
   }
 
-  /// Whether the relayer answers `GET /health` with a success: its health URL is `health` resolved against
-  /// [endpoint] (`/rpc` → `/health`, `https://relayer.example/rpc` → `https://relayer.example/health`).
+  /// Whether the relayer can take claims: it answers `GET /ready` with a success (it fails while the relayer cannot pay
+  /// for a batch). The URL is `ready` resolved against [endpoint] (`/rpc` → `/ready`, `https://relayer.example/rpc` →
+  /// `https://relayer.example/ready`).
   Future<bool> isAvailable({required String endpoint}) async {
     try {
       final client = _client ??= http.Client();
       final response = await client
-          .get(healthUrl(endpoint))
+          .get(readyUrl(endpoint))
           .timeout(const Duration(seconds: 10));
       return response.statusCode >= 200 && response.statusCode < 300;
     } on Object {
@@ -83,7 +84,7 @@ class ManualSubmissionService {
     }
   }
 
-  static Uri healthUrl(String endpoint) => Uri.parse(endpoint).resolve('health');
+  static Uri readyUrl(String endpoint) => Uri.parse(endpoint).resolve('ready');
 
   void dispose() {
     if (_ownsClient) _client?.close();

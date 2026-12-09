@@ -77,13 +77,13 @@ void main() {
     );
   });
 
-  test('the health URL sits beside the relayer\'s endpoint', () {
-    expect(ManualSubmissionService.healthUrl('/rpc').toString(), '/health');
-    expect(ManualSubmissionService.healthUrl('https://relayer.example/rpc').toString(), 'https://relayer.example/health');
-    expect(ManualSubmissionService.healthUrl('https://relayer.example').toString(), 'https://relayer.example/health');
+  test('the readiness URL sits beside the relayer\'s endpoint', () {
+    expect(ManualSubmissionService.readyUrl('/rpc').toString(), '/ready');
+    expect(ManualSubmissionService.readyUrl('https://relayer.example/rpc').toString(), 'https://relayer.example/ready');
+    expect(ManualSubmissionService.readyUrl('https://relayer.example').toString(), 'https://relayer.example/ready');
   });
 
-  test('the relayer is available only when GET /health succeeds', () async {
+  test('the relayer is available only when GET /ready succeeds', () async {
     Uri? checked;
     final up = ManualSubmissionService(
       client: MockClient((request) async {
@@ -93,7 +93,7 @@ void main() {
       }),
     );
     expect(await up.isAvailable(endpoint: 'https://relayer.example/rpc'), isTrue);
-    expect(checked.toString(), 'https://relayer.example/health');
+    expect(checked.toString(), 'https://relayer.example/ready');
 
     final down = ManualSubmissionService(client: MockClient((_) async => http.Response('', 502)));
     expect(await down.isAvailable(endpoint: 'https://relayer.example/rpc'), isFalse);

@@ -94,7 +94,7 @@ class ClaimFlowService extends ChangeNotifier {
   String? get submissionTxHash => _submissionTxHash;
   /// Whether the relayer accepted the claim; [submissionTxHash] is then its ID for the claim, not a transaction hash.
   bool get submittedToRelayer => _submittedToRelayer;
-  /// Whether the relayer answered its health check: `null` while it is checked, and Gasless Submission is only
+  /// Whether the relayer answered its readiness check: `null` while it is checked, and Gasless Submission is only
   /// offered when it is `true`.
   bool? get relayerAvailable => _relayerAvailable;
   /// Whether the linked account holds ETH, which a submission with the wallet needs for gas.
@@ -383,7 +383,7 @@ class ClaimFlowService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Checks the relayer's `GET /health` for the submission step.
+  /// Checks the relayer's `GET /ready` for the submission step.
   Future<void> checkRelayer() async {
     final request = ++_relayerCheck;
     _relayerAvailable = null;

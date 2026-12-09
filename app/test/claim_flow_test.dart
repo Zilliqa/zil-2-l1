@@ -205,7 +205,7 @@ void main() {
     Map<String, dynamic>? sent;
     final relayer = ManualSubmissionService(
       client: MockClient((request) async {
-        if (request.method == 'GET') return http.Response('ok', 200); // the health check
+        if (request.method == 'GET') return http.Response('ok', 200); // the readiness check
         sent = ((jsonDecode(request.body) as Map<String, dynamic>)['params'] as List)[0] as Map<String, dynamic>;
         return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
       }),
@@ -367,7 +367,7 @@ void main() {
     await tester.runAsync(() async {
       final relayer = ManualSubmissionService(
         client: MockClient((request) async {
-          if (request.method == 'GET') return http.Response('ok', 200); // the health check
+          if (request.method == 'GET') return http.Response('ok', 200); // the readiness check
           relayed++;
           return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
         }),
@@ -435,7 +435,7 @@ void main() {
     Map<String, dynamic>? sent;
     final relayer = ManualSubmissionService(
       client: MockClient((request) async {
-        if (request.method == 'GET') return http.Response('ok', 200); // the health check
+        if (request.method == 'GET') return http.Response('ok', 200); // the readiness check
         sent = ((jsonDecode(request.body) as Map<String, dynamic>)['params'] as List)[0] as Map<String, dynamic>;
         return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
       }),
@@ -460,7 +460,7 @@ void main() {
     });
   });
 
-  testWidgets('while the relayer\'s health check fails, Gasless Submission is disabled', (tester) async {
+  testWidgets('while the relayer\'s readiness check fails, Gasless Submission is disabled', (tester) async {
     late ClaimFlowService flow;
     var relayed = 0;
     await tester.runAsync(() async {

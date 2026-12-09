@@ -16,8 +16,10 @@
 #      gives the Safe a lowering as one transaction of the freeze and the schedule; a frozen key cannot claim until its
 #      correction down has waited for the delay, and a key whose freeze ran out refuses a lowering; the Safe pauses the
 #      claims at once, and unpausing waits for the timelock's delay
-#   6. the relayer (its default 1000 ZIL minimum) against the same chain: claims wait while the base fee is above
-#      the gas ceiling, then while the escrow is paused, and go out together once it is unpaused (one Multicall3
+#   6. the relayer (its default 1000 ZIL minimum) against the same chain: without funds for a batch, /ready fails and
+#      a request is refused before it uses the account's allowance; claims wait while the base fee is above the gas
+#      ceiling, then while the escrow is paused, then while the relayer cannot pay for a batch, and go out together once
+#      it is topped up (one Multicall3
 #      batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
 #      request of an account within 24 h; a proof that has been paid is refused without using up the allowance of the
 #      legacy account's new proof, which is paid to its destination
@@ -414,7 +416,7 @@ gov schedule unpause
 gov execute unpause 2>/dev/null && fail "unpaused before the delay"
 warp 3600   # executable now; executed in 6, while the relayer's claims wait
 
-step "6. relayer: pause and gas ceiling, local Merkle check, one request a day per account"
+step "6. relayer: pause, gas ceiling and funds, local Merkle check, one request a day per account"
 (cd "$ROOT/relayer" && cargo build --locked -q)
 # rust-rapidsnark links librapidsnark.so dynamically; the build leaves it under target/
 RAPIDSNARK=$(find "$ROOT/relayer/target/debug/build" -name librapidsnark.so | head -1)
@@ -436,6 +438,24 @@ submit() {   # <account> <calldata> [<destination of a ZK claim>] -> the relayer
 # clock, the escrow against the chain's: an hour after the chain's time satisfies both
 SOON=$(( $(cast block --rpc-url "$RPC" latest -f timestamp) + 3600 ))
 RELAYED_CLAIM=$(claim712 $RELAYED_KEY $A_RELAYED $SOON)
+# a relayer whose balance cannot pay for a batch: /ready fails (/health does not), and a request is refused before it
+# uses the account's allowance; topped up, the relayer resumes by itself
+RELAYER=$(cast wallet address --private-key $RELAYER_KEY)
+FUNDED=$(cast balance --rpc-url "$RPC" "$RELAYER")
+answers() { curl -sf "http://127.0.0.1:$RELAYER_PORT/$1" >/dev/null 2>&1; }
+funds() { cast rpc --rpc-url "$RPC" anvil_setBalance "$RELAYER" "$(cast to-hex "$1")" >/dev/null; }
+answers ready || fail "/ready fails although the relayer can pay for a batch"
+funds 1
+for _ in $(seq 10); do answers ready || break; sleep 1; done
+answers ready && fail "/ready answers while the relayer cannot pay for a batch"
+answers health || fail "/health fails while the relayer waits for funds"
+submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32000 and (.error.message | test("cannot pay for claims"))' >/dev/null \
+  || fail "a request was not refused while the relayer cannot pay for a batch"
+funds "$FUNDED"
+for _ in $(seq 10); do answers ready && break; sleep 1; done
+answers ready || fail "/ready did not recover once the relayer was topped up"
+relayer_log | grep -q "balance below one batch" && relayer_log | grep -q "covers a batch again" || fail "the relayer did not report its funds"
+echo "without funds for a batch, /ready fails and requests are refused; topped up, the relayer resumes"
 R=$(submit "$RELAYED" "$RELAYED_CLAIM"); echo "$R" | jq -e .result >/dev/null || fail "the relayer refused a valid claim: $R"
 submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"
 R=$(submit "$RELAYED2" "$(claim712 $RELAYED2_KEY $A_RELAYED2 $SOON)"); echo "$R" | jq -e .result >/dev/null || fail "second claim refused: $R"
@@ -458,8 +478,13 @@ sleep 4
 [ "$(balance "$RELAYED")$(balance "$RELAYED2")" = 00 ] || fail "a claim went out while the escrow was paused"
 relayer_log | grep -q "escrow paused" || fail "the relayer did not report the pause"
 echo "both still wait under the ceiling while the escrow is paused"
+funds 1
 gov execute unpause
 [ "$(call "$ESCROW" 'paused()(bool)')" = false ] || fail "still paused"
+sleep 4
+[ "$(balance "$RELAYED")$(balance "$RELAYED2")" = 00 ] || fail "a claim went out while the relayer could not pay for a batch"
+echo "both still wait, unpaused, while the relayer cannot pay for a batch"
+funds "$FUNDED"
 for _ in $(seq 30); do [ "$(balance "$RELAYED2")" = $A_RELAYED2 ] && break; sleep 1; done
 [ "$(balance "$RELAYED")" = $A_RELAYED ] && [ "$(balance "$RELAYED2")" = $A_RELAYED2 ] || fail "the relayed claims were not paid"
 BATCHES=$(relayer_log | grep -c "claim batch mined")

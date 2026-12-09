@@ -535,7 +535,7 @@ String _legacyCalldata({required int chainId, required String destination}) {
       words.join();
 }
 
-/// A relayer whose `GET /health` answers.
+/// A relayer whose `GET /ready` answers.
 ManualSubmissionService _healthyRelayer() =>
     ManualSubmissionService(client: MockClient((_) async => http.Response('{"jsonrpc":"2.0","id":0,"result":"ok"}', 200)));
 
