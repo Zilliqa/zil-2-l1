@@ -25,7 +25,8 @@ use tracing::{info, warn};
 use crate::worker::GAS_BUFFER_PERCENT;
 
 /// The gas limit the worker gives the largest claim: a ZK claim, whose estimate `scripts/rehearse.sh` checks is at most
-/// 400,000 gas (about 350,000 with a full-size Merkle proof), plus the worker's 20% buffer.
+/// 400,000 gas with the migration list's proofs (348,234 gas used with the 1.36 million-entry list), plus the worker's
+/// 20% buffer.
 pub const LARGEST_CLAIM_GAS: u64 = 400_000 * GAS_BUFFER_PERCENT / 100;
 
 /// How long a balance read may take: a hung read must not keep a stale balance for good.
@@ -112,18 +113,40 @@ impl Funds {
         }
     }
 
-    /// The worker is done with `claims` reserved claims (mined, failed or dropped): their shares are given back.
+    /// The worker is done with `claims` reserved claims: their shares are given back.
     pub fn release(&self, claims: usize) {
-        self.held.fetch_sub(claims, Ordering::SeqCst);
+        let _ = self.held.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| Some(held.saturating_sub(claims)));
+    }
+
+    /// After a batch (mined, failed, dropped, or unconfirmed after the receipt timeout): reads the balance, which shows
+    /// what a mined batch cost, then gives the claims' shares back and logs a change in readiness. A failed read gives
+    /// them back against the last balance, which the poller's next read corrects.
+    pub async fn settle(&self, claims: usize) {
+        if let Err(err) = self.read().await {
+            warn!(error = %err, "could not read the relayer's balance after the batch");
+        }
+        self.release(claims);
+        self.log_readiness();
     }
 
     /// Reads the balance (within [READ_TIMEOUT]) and logs a change in whether it pays for one more claim.
     pub async fn check(&self) -> anyhow::Result<U256> {
+        let balance = self.read().await?;
+        self.log_readiness();
+        Ok(balance)
+    }
+
+    async fn read(&self) -> anyhow::Result<U256> {
         let balance = timeout(READ_TIMEOUT, self.upstream.get_balance(self.address))
             .await
             .context("reading the relayer's balance timed out")?
             .context("failed to read the relayer's balance")?;
         *self.balance.lock().unwrap() = balance;
+        Ok(balance)
+    }
+
+    fn log_readiness(&self) {
+        let balance = self.balance();
         let held = self.held.load(Ordering::SeqCst);
         let ready = covers(balance, self.per_claim, held + 1);
         let was = self.was_ready.swap(ready, Ordering::SeqCst);
@@ -133,12 +156,11 @@ impl Funds {
         } else if !was && ready {
             info!(relayer = %self.address, %balance, held, per_claim = %self.per_claim, "the balance pays for more claims again");
         }
-        Ok(balance)
     }
 
     /// Returns once the balance pays for `cost` (a batch's gas limit at the ceiling: what the node checks), reading it
-    /// every `poll`; a failed read waits on the last balance read.
-    pub async fn wait_for(&self, cost: U256, poll: Duration) {
+    /// every `poll`; a failed read waits on the last balance read. Returns whether it had to wait.
+    pub async fn wait_for(&self, cost: U256, poll: Duration) -> bool {
         let mut waited = false;
         loop {
             let balance = self.check().await.unwrap_or_else(|err| {
@@ -147,9 +169,9 @@ impl Funds {
             });
             if balance >= cost {
                 if waited {
-                    info!(%balance, %cost, "the balance pays for the batch; sending it");
+                    info!(%balance, %cost, "the balance pays for the batch again");
                 }
-                return;
+                return waited;
             }
             if !waited {
                 warn!(%balance, %cost, "the balance does not pay for the batch at the gas ceiling; it waits");
@@ -219,5 +241,11 @@ mod tests {
         assert!(!funds.is_ready());
         funds.release(2);
         assert!(funds.is_ready());
+        // giving back more than is held cannot wrap
+        funds.release(1);
+        assert!(funds.is_ready());
+        funds.reserve().unwrap().keep();
+        funds.reserve().unwrap().keep();
+        assert!(!funds.is_ready());
     }
 }

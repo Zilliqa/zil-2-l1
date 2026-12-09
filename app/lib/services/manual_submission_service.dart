@@ -48,7 +48,7 @@ class ManualSubmissionService {
     try {
       payload = jsonDecode(response.body);
     } on FormatException {
-      // e.g. the gateway's 503 while the relayer is out of service
+      // a gateway's non-JSON error, e.g. its 503 while the relayer is out of service
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw StateError('The relayer is unavailable (HTTP ${response.statusCode}); submit with your wallet, or try again later.');
       }

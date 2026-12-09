@@ -38,10 +38,10 @@ use crate::{
     funds::Funds,
 };
 
-/// Maximum queued claims (one request per account a day, `RATE_LIMIT_WINDOW`). Claims wait in the queue while the escrow is
-/// paused or gas is above the ceiling (and a batch for the balance it needs, if the account was drained); the bound keeps a flood of requests from growing the relayer's memory without
-/// limit. Once the queue is full, requests are refused (-32000) until it drains, before they use the account's 24 h
-/// allowance.
+/// Maximum queued claims (one request per account a day, `RATE_LIMIT_WINDOW`). Claims wait in the queue while the escrow
+/// is paused, gas is above the ceiling, or the worker waits for the balance a batch needs; the bound keeps a flood of
+/// requests from growing the relayer's memory without limit. Once the queue is full, requests are refused (-32000) until
+/// it drains, before they use the account's 24 h allowance.
 const QUEUE_CAPACITY: usize = 86_400;
 /// One request per window, whatever becomes of it: the allowance is never given back, and a claim that fails is
 /// resubmitted the next day. It is counted by account, and for a ZK claim by the proof's public inputs

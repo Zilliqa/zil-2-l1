@@ -107,13 +107,24 @@ pub fn spawn_worker(
                 funds.release(1);
                 continue;
             }
-            let (batch, taken) = collect_batch(first, &mut receiver, batch_size);
-            // simulate after the wait: a claim may have been paid meanwhile, or its signature expired
-            let (ready, gas) = simulate(&upstream, escrow, signer.address(), batch).await;
-            if !ready.is_empty() {
+            let (mut batch, taken) = collect_batch(first, &mut receiver, batch_size);
+            loop {
+                // simulate after the waits: a claim may have been paid meanwhile, or its signature expired
+                let (ready, gas) = simulate(&upstream, escrow, signer.address(), batch).await;
+                if ready.is_empty() {
+                    break;
+                }
                 let gas_limit = gas * GAS_BUFFER_PERCENT / 100;
-                // the claims' reservations pay for it, unless the account was drained from outside
-                funds.wait_for(U256::from(gas_limit) * U256::from(config.max_fee_per_gas), config.poll).await;
+                // the claims' reservations pay for it, unless the account was drained from outside; after such a wait
+                // the pause, the base fee and the claims are checked again
+                if funds.wait_for(U256::from(gas_limit) * U256::from(config.max_fee_per_gas), config.poll).await {
+                    if let Err(err) = wait_until_open(&upstream, escrow, &config).await {
+                        error!(error = ?err, claims = ready.len(), "could not read the pause or the base fee; dropping the batch");
+                        break;
+                    }
+                    batch = ready;
+                    continue;
+                }
                 if let Err(err) = send_batch(
                     &upstream, chain_id, escrow, &signer, &config, gas_limit, &ready,
                 )
@@ -121,13 +132,9 @@ pub fn spawn_worker(
                 {
                     error!(error = ?err, claims = ready.len(), "batch failed or unconfirmed; releasing its claims");
                 }
+                break;
             }
-            // mined, failed or dropped: the claims' shares of the balance are given back once the balance read shows what
-            // the batch cost (a failed read leaves that to the poller's next one)
-            if let Err(err) = funds.check().await {
-                warn!(error = %err, "could not read the relayer's balance after the batch");
-            }
-            funds.release(taken);
+            funds.settle(taken).await;
         }
     })
 }
