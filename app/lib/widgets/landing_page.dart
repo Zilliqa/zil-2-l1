@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../config.dart';
 import '../models/claim_step.dart';
 import 'claim_shared_widgets.dart';
 import 'claim_theme.dart';
@@ -52,13 +53,25 @@ class LandingPage extends StatelessWidget {
               const SizedBox(height: 64),
               const Divider(color: ClaimColors.rule),
               const SizedBox(height: 24),
-              const Text(
-                'A guided process, from start to finish.',
-                style: TextStyle(
-                  color: ClaimColors.mutedInk,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
-                ),
+              const Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'A guided process, from start to finish.',
+                      style: TextStyle(
+                        color: ClaimColors.mutedInk,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  SizedBox(width: 16),
+                  Text(
+                    'ver: ${EscrowConfig.appVersion}',
+                    key: Key('app-version'),
+                    style: TextStyle(color: ClaimColors.mutedInk, fontSize: 12),
+                  ),
+                ],
               ),
               const SizedBox(height: 40),
               ConstrainedBox(

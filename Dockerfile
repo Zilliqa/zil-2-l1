@@ -36,6 +36,8 @@ FROM forthecommunity/flutter:3.50.0 AS flutter-build
 ARG BUILD_PROFILE
 ARG ESCROW_ADDRESS
 ARG WALLETCONNECT_PROJECT_ID=
+# the app's version, e.g. --build-arg APP_VERSION="$(git describe --tags --always --dirty)"
+ARG APP_VERSION=dev
 WORKDIR /src/app
 COPY app/pubspec.* ./
 COPY app/web ./web
@@ -48,7 +50,8 @@ RUN test -n "$ESCROW_ADDRESS" && \
     flutter pub get && \
     if [ "$BUILD_PROFILE" = "release" ]; then mode=--release; else mode=--profile; fi && \
     flutter build web "$mode" --dart-define=ESCROW_ADDRESS="$ESCROW_ADDRESS" \
-        --dart-define=WALLETCONNECT_PROJECT_ID="$WALLETCONNECT_PROJECT_ID"
+        --dart-define=WALLETCONNECT_PROJECT_ID="$WALLETCONNECT_PROJECT_ID" \
+        --dart-define=APP_VERSION="$APP_VERSION"
 
 FROM debian:trixie-slim
 ARG BUILD_PROFILE
