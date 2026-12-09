@@ -80,7 +80,7 @@ DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600; an e
   starts anvil with `--chain-id 1`.
 - A ZKP-app proof is paid once: the escrow records the public inputs of every proof it pays (`proofPaid`), so a legacy
   account that has claimed needs a new proof, for another destination, to claim a correction. The relayer and the
-  claim app read `proofPaid` and do not send a paid proof. The contract tests and `rehearse.sh` use two fixture proofs
+  claim app read `proofPaid` and do not send a paid proof; `zil-snapshot proof --zkp-calldata --escrow` refuses one. The contract tests and `rehearse.sh` use two fixture proofs
   of the same account (`_zkFixture`, `_zkFixture2`).
 - The relayer reads the escrow's root, `DOMAIN` and `CLAIM_WINDOW` only at startup: restart it after an executed
   upgrade. Its queue and 24 h allowances are in memory.
