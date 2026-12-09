@@ -166,8 +166,8 @@ enum Cmd {
         /// claim calldata, with the account's leaf, instead of a direct claim's
         #[arg(long)]
         zkp_calldata: Option<String>,
-        /// L1Escrow's address: compare its root (and with --zkp-calldata, its DOMAIN) with the list's and report the
-        /// key's override (needs --eth-rpc)
+        /// L1Escrow's address: compare its root with the list's and report the key's override; with --zkp-calldata,
+        /// also compare its DOMAIN with the proof's and refuse a proof it has paid already (needs --eth-rpc)
         #[arg(long, requires = "eth_rpc")]
         escrow: Option<String>,
         /// Ethereum JSON-RPC endpoint for --escrow

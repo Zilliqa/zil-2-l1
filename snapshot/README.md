@@ -198,7 +198,9 @@ Holders check the published list with the same binary, which needs neither a che
   calldata (`claim(uint256[2],uint256[2][2],uint256[2],uint256[4])`, which must be that account's) and prints
   `zkClaimCalldata`, the escrow's ZK claim with the account's leaf, together with the destination and the proof's
   domain. Anyone can send it; it pays the destination. With `--escrow`, it also checks the domain against the
-  escrow's `DOMAIN`.
+  escrow's `DOMAIN` and reports `proofPaid`: the escrow pays a proof once, so a proof it has paid fails with an error
+  (its claim would revert with `ProofAlreadyPaid`), and a correction of an account that has claimed needs a new proof
+  from the ZKP app, for another destination.
 
 Anyone can also check a state file itself, a zq2 checkpoint or a `zil-state-export` file, with
 `state-root <file> [--eth-rpc <url>]`. It recomputes the file's state root, checking every account's storage root on
