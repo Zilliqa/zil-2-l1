@@ -46,8 +46,8 @@ All flags can also be supplied via environment variables.
 | `--escrow-address` | `ESCROW_ADDRESS` | The only escrow contract the relayer will call |
 | `--listen` | `LISTEN` | Local bind address (default `127.0.0.1:8546`) |
 | `--min-entitlement` | `MIN_ENTITLEMENT` | The smallest entitlement in wei the relayer sponsors (default `1000000000000000000000`, 1000 ZIL) |
-| `--max-fee-per-gas` | `MAX_FEE_PER_GAS` | the gas ceiling in wei; required |
-| `--max-priority-fee-per-gas` | `MAX_PRIORITY_FEE_PER_GAS` | the tip in wei, capped at the ceiling (default 1 gwei) |
+| `--max-fee-per-gas` | `MAX_FEE_PER_GAS` | the gas ceiling in wei (default 2 gwei, from issue #18's mainnet measurement) |
+| `--max-priority-fee-per-gas` | `MAX_PRIORITY_FEE_PER_GAS` | the tip in wei, capped at the ceiling (default 0.1 gwei) |
 | `--batch-size` | `BATCH_SIZE` | claims per transaction (default 20) |
 | `--multicall` | `MULTICALL` | Multicall3 (default `0xcA11bde05977b3631167028862bE2a173976CA11`); without code there every claim goes out alone |
 | `--gas-poll-secs` | `GAS_POLL_SECS` | seconds between checks of the pause and the base fee while claims wait (default 12, at least 1) |

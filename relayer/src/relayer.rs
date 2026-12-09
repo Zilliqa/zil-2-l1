@@ -75,15 +75,17 @@ struct Args {
     )]
     min_entitlement: U256,
 
-    /// The gas ceiling in wei, the batches' maxFeePerGas; claims wait while the base fee is above it.
-    #[arg(long, env = "MAX_FEE_PER_GAS")]
+    /// The gas ceiling in wei, the batches' maxFeePerGas; claims wait while the base fee is above it. 2 gwei: over 28
+    /// days of mainnet blocks the base fee was above it in 4.7% of them, for at most 7.4 h in a row (issue #18).
+    #[arg(long, env = "MAX_FEE_PER_GAS", default_value_t = 2_000_000_000)]
     max_fee_per_gas: u128,
 
-    /// The tip in wei, capped at the ceiling.
+    /// The tip in wei, capped at the ceiling. 0.1 gwei: the median block's median tip was 0.02 gwei, and 0.2 gwei in
+    /// the 90th percentile of blocks (issue #18).
     #[arg(
         long,
         env = "MAX_PRIORITY_FEE_PER_GAS",
-        default_value_t = 1_000_000_000
+        default_value_t = 100_000_000
     )]
     max_priority_fee_per_gas: u128,
 
