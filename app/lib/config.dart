@@ -27,6 +27,10 @@ class EscrowConfig {
   /// WalletConnect also needs `web/walletconnect.js`, which `npm ci && npm run build` in `walletconnect/` writes.
   static const walletConnectProjectId = String.fromEnvironment('WALLETCONNECT_PROJECT_ID');
 
+  /// The build's version (`--dart-define=APP_VERSION=...`), e.g. `git describe --tags --always --dirty`; `dev`
+  /// without it.
+  static const appVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'dev');
+
   static bool get walletConnectEnabled => walletConnectProjectId.isNotEmpty;
 
   // These public RPC URLs are free and rate-limited. Replace them with

@@ -67,6 +67,9 @@ jobs:
             || echo "::warning::no WALLETCONNECT_PROJECT_ID variable: the app offers browser wallets only"
           echo "escrow $ESCROW_ADDRESS, relayer $RELAYER_URL, WalletConnect $([ -n "$WALLETCONNECT_PROJECT_ID" ] && echo on || echo off)"
       - uses: actions/checkout@v7
+        with:
+          # the tags, for the app's version (git describe)
+          fetch-depth: 0
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
@@ -120,6 +123,7 @@ jobs:
           flutter pub get --enforce-lockfile
           flutter build web --debug \
             --base-href / \
+            --dart-define=APP_VERSION="$(git describe --tags --always --dirty)" \
             --dart-define=ESCROW_ADDRESS="$ESCROW_ADDRESS" \
             --dart-define=RELAYER_URL="$RELAYER_URL" \
             --dart-define=WALLETCONNECT_PROJECT_ID="$WALLETCONNECT_PROJECT_ID"
