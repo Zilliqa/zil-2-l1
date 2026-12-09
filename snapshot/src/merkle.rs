@@ -868,7 +868,7 @@ mod tests {
         let err = proof_cmd(account, &list, None, Some(ZKP_APP_CALLDATA), Some((&url, ESCROW))).await.unwrap_err().to_string();
         assert!(err.contains("paid this proof already"), "{err}");
         // a proof for another domain is refused for that, whether or not it has been paid
-        let (url, _) = zk_escrow_rpc(root, U256::ZERO, 0, 100, None, U256::from(1), false).await;
+        let (url, _) = zk_escrow_rpc(root, U256::ZERO, 0, 100, None, U256::from(1), true).await;
         let err = proof_cmd(account, &list, None, Some(ZKP_APP_CALLDATA), Some((&url, ESCROW))).await.unwrap_err().to_string();
         assert!(err.contains("DOMAIN"), "{err}");
     }
