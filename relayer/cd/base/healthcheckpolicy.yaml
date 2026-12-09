@@ -1,4 +1,4 @@
-# ABOUTME: Gateway load balancer health check of the claim relayer, on GET /ready (200 "ok" while it can pay for a batch)
+# ABOUTME: Gateway load balancer health check of the claim relayer, on GET /ready (200 "ok" while it can pay for one more claim)
 # ABOUTME: Without it the GKE gateway probes GET /, which the JSON-RPC server does not answer with a 200
 
 apiVersion: networking.gke.io/v1

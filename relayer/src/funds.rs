@@ -1,11 +1,12 @@
-//! The relayer's balance: it relays only while it can pay for a full batch at the gas ceiling. Below that, `/ready`
-//! fails (so the app hides Gasless Submission and the gateway takes the relayer out of service), requests are refused
-//! before they use an account's allowance, and queued claims wait in the queue instead of failing at the node.
+//! The relayer's balance: it takes a claim only while its balance pays for every claim it holds and this one, each at
+//! the gas ceiling. Below that, `/ready` fails (so the app hides Gasless Submission and the gateway takes the relayer
+//! out of service) and requests are refused before they use an account's allowance; a batch waits for the balance it
+//! needs instead of failing at the node.
 
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -27,109 +28,186 @@ pub const LARGEST_CLAIM_GAS: u64 = 350_000 * GAS_BUFFER_PERCENT / 100;
 pub struct Funds {
     upstream: DynProvider,
     address: Address,
-    /// The balance a full batch of the largest claims needs at the gas ceiling: the node refuses a transaction whose
-    /// gas limit times its maxFeePerGas is more than the sender's balance, whatever the base fee.
-    required: U256,
-    funded: Arc<AtomicBool>,
+    /// What one claim can cost at most: the node refuses a transaction whose gas limit times its maxFeePerGas (the
+    /// ceiling) is more than the sender's balance, whatever the base fee.
+    per_claim: U256,
+    /// The last balance read.
+    balance: Arc<Mutex<U256>>,
+    /// The claims the relayer holds: accepted and not yet mined or dropped.
+    held: Arc<AtomicUsize>,
+    /// Whether the last balance read paid for one more claim, for logging changes.
+    was_ready: Arc<AtomicBool>,
+}
+
+/// A claim's share of the balance, held from the request's check until the worker is done with the claim; dropped
+/// before [Reservation::keep], it is given back.
+#[derive(Debug)]
+pub struct Reservation(Option<Arc<AtomicUsize>>);
+
+impl Reservation {
+    /// The claim is queued: the worker gives its share back ([Funds::release]).
+    pub fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take() {
+            held.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Funds {
     /// Reads the balance once: the state the relayer starts with.
-    pub async fn new(
-        upstream: DynProvider,
-        address: Address,
-        max_fee_per_gas: u128,
-        claims_per_batch: usize,
-    ) -> anyhow::Result<Self> {
+    pub async fn new(upstream: DynProvider, address: Address, max_fee_per_gas: u128) -> anyhow::Result<Self> {
         let funds = Self {
             upstream,
             address,
-            required: required(max_fee_per_gas, claims_per_batch),
-            // so that a relayer that starts without enough is reported, as a change from funded
-            funded: Arc::new(AtomicBool::new(true)),
+            per_claim: U256::from(max_fee_per_gas) * U256::from(LARGEST_CLAIM_GAS),
+            balance: Arc::new(Mutex::new(U256::ZERO)),
+            held: Arc::new(AtomicUsize::new(0)),
+            // so that a relayer that starts without enough is reported, as a change
+            was_ready: Arc::new(AtomicBool::new(true)),
         };
         funds.check().await?;
         Ok(funds)
     }
 
-    pub fn required(&self) -> U256 {
-        self.required
+    pub fn per_claim(&self) -> U256 {
+        self.per_claim
     }
 
-    /// Whether the last balance read covered a full batch.
-    pub fn is_funded(&self) -> bool {
-        self.funded.load(Ordering::SeqCst)
+    fn balance(&self) -> U256 {
+        *self.balance.lock().unwrap()
     }
 
-    /// Refuses while the last balance read did not cover a full batch.
-    pub fn ensure_funded(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.is_funded(),
-            "the relayer cannot pay for claims now: its balance is below one batch at the gas ceiling; retry later or claim directly"
-        );
-        Ok(())
+    /// Whether the last balance read pays for the claims held and one more.
+    pub fn is_ready(&self) -> bool {
+        covers(self.balance(), self.per_claim, self.held.load(Ordering::SeqCst) + 1)
     }
 
-    /// Reads the balance, records whether it covers a full batch and logs a change.
-    pub async fn check(&self) -> anyhow::Result<bool> {
+    /// Reserves a claim's share of the balance, or refuses when the last balance read does not pay for the claims held
+    /// and this one.
+    pub fn reserve(&self) -> anyhow::Result<Reservation> {
+        let balance = self.balance();
+        let mut held = self.held.load(Ordering::SeqCst);
+        loop {
+            anyhow::ensure!(
+                covers(balance, self.per_claim, held + 1),
+                "the relayer cannot pay for more claims now: its balance does not cover the claims it holds and this one at the gas ceiling; retry later or claim directly"
+            );
+            match self.held.compare_exchange(held, held + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Ok(Reservation(Some(self.held.clone()))),
+                Err(now) => held = now,
+            }
+        }
+    }
+
+    /// The worker is done with `claims` reserved claims (mined, failed or dropped): their shares are given back.
+    pub fn release(&self, claims: usize) {
+        self.held.fetch_sub(claims, Ordering::SeqCst);
+    }
+
+    /// Reads the balance and logs a change in whether it pays for one more claim.
+    pub async fn check(&self) -> anyhow::Result<U256> {
         let balance = self
             .upstream
             .get_balance(self.address)
             .await
             .context("failed to read the relayer's balance")?;
-        let funded = covers(balance, self.required);
-        let was = self.funded.swap(funded, Ordering::SeqCst);
-        if was && !funded {
-            warn!(relayer = %self.address, %balance, required = %self.required,
-                "balance below one batch at the gas ceiling: requests are refused, /ready fails, claims wait in the queue");
-        } else if !was && funded {
-            info!(relayer = %self.address, %balance, required = %self.required, "balance covers a batch again");
+        *self.balance.lock().unwrap() = balance;
+        let held = self.held.load(Ordering::SeqCst);
+        let ready = covers(balance, self.per_claim, held + 1);
+        let was = self.was_ready.swap(ready, Ordering::SeqCst);
+        if was && !ready {
+            warn!(relayer = %self.address, %balance, held, per_claim = %self.per_claim,
+                "the balance pays for no more claims at the gas ceiling: requests are refused and /ready fails");
+        } else if !was && ready {
+            info!(relayer = %self.address, %balance, held, per_claim = %self.per_claim, "the balance pays for more claims again");
         }
-        Ok(funded)
+        Ok(balance)
     }
 
-    /// Reads the balance every `poll`, for the requests and `/ready`; a failed read keeps the last state.
+    /// Returns once the balance pays for a batch of `claims` at the gas ceiling, reading it every `poll`.
+    pub async fn wait_for(&self, claims: usize, poll: Duration) -> anyhow::Result<()> {
+        let mut waited = false;
+        loop {
+            let balance = self.check().await?;
+            if covers(balance, self.per_claim, claims) {
+                if waited {
+                    info!(%balance, claims, "the balance pays for the batch; sending it");
+                }
+                return Ok(());
+            }
+            if !waited {
+                warn!(%balance, claims, per_claim = %self.per_claim, "the balance does not pay for the batch at the gas ceiling; it waits");
+                waited = true;
+            }
+            sleep(poll).await;
+        }
+    }
+
+    /// Reads the balance every `poll`, for the requests and `/ready`; a failed read keeps the last one.
     pub fn spawn_poller(&self, poll: Duration) -> JoinHandle<()> {
         let funds = self.clone();
         tokio::spawn(async move {
             loop {
                 sleep(poll).await;
                 if let Err(err) = funds.check().await {
-                    warn!(error = %err, "could not read the relayer's balance; keeping the last state");
+                    warn!(error = %err, "could not read the relayer's balance; keeping the last one");
                 }
             }
         })
     }
 }
 
-/// A full batch of the largest claims at the gas ceiling.
-fn required(max_fee_per_gas: u128, claims_per_batch: usize) -> U256 {
-    U256::from(max_fee_per_gas)
-        * U256::from(claims_per_batch.max(1))
-        * U256::from(LARGEST_CLAIM_GAS)
-}
-
-fn covers(balance: U256, required: U256) -> bool {
-    balance >= required
+/// Whether `balance` pays for `claims` claims of `per_claim` each.
+fn covers(balance: U256, per_claim: U256, claims: usize) -> bool {
+    balance >= per_claim * U256::from(claims)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn funds(balance: u64) -> Funds {
+        let upstream = alloy::providers::ProviderBuilder::new().connect_http("http://127.0.0.1:1".parse().unwrap()).erased();
+        Funds {
+            upstream,
+            address: Address::ZERO,
+            per_claim: U256::from(10),
+            balance: Arc::new(Mutex::new(U256::from(balance))),
+            held: Arc::new(AtomicUsize::new(0)),
+            was_ready: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
     #[test]
-    fn a_full_batch_of_zk_claims_at_the_ceiling() {
-        // 20 claims of 420,000 gas at 2 gwei: 0.0168 ETH
+    fn a_claim_costs_its_largest_gas_at_the_ceiling() {
         assert_eq!(LARGEST_CLAIM_GAS, 420_000);
-        let need = required(2_000_000_000, 20);
-        assert_eq!(need, U256::from(16_800_000_000_000_000u64));
-        assert!(covers(need, need));
-        assert!(!covers(need - U256::from(1), need));
-        // without Multicall3 every claim goes out alone: one claim's worth
-        assert_eq!(
-            required(2_000_000_000, 1),
-            U256::from(840_000_000_000_000u64)
-        );
-        assert_eq!(required(2_000_000_000, 0), required(2_000_000_000, 1));
+        // 20 claims at 2 gwei: 0.0168 ETH
+        assert!(covers(U256::from(16_800_000_000_000_000u64), U256::from(2_000_000_000u64 * 420_000), 20));
+        assert!(!covers(U256::from(16_799_999_999_999_999u64), U256::from(2_000_000_000u64 * 420_000), 20));
+    }
+
+    #[test]
+    fn takes_claims_while_the_balance_pays_for_all_it_holds() {
+        let funds = funds(25);
+        let first = funds.reserve().unwrap();
+        let second = funds.reserve().unwrap();
+        // 25 pays for two claims of 10, not three
+        assert!(!funds.is_ready());
+        assert!(funds.reserve().unwrap_err().to_string().contains("cannot pay for more claims"));
+        // a request refused after its reservation (e.g. rate limited) gives its share back
+        drop(second);
+        assert!(funds.is_ready());
+        // a queued claim keeps its share until the worker is done with it
+        first.keep();
+        funds.reserve().unwrap().keep();
+        assert!(!funds.is_ready());
+        funds.release(2);
+        assert!(funds.is_ready());
     }
 }

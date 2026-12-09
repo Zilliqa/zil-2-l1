@@ -69,8 +69,8 @@ class ManualSubmissionService {
     return hash;
   }
 
-  /// Whether the relayer can take claims: it answers `GET /ready` with a success (it fails while the relayer cannot pay
-  /// for a batch). The URL is `ready` resolved against [endpoint] (`/rpc` → `/ready`, `https://relayer.example/rpc` →
+  /// Whether the relayer can take a claim: it answers `GET /ready` with a success (it fails while the relayer's balance
+  /// cannot pay for one more claim). The URL is `ready` resolved against [endpoint] (`/rpc` → `/ready`, `https://relayer.example/rpc` →
   /// `https://relayer.example/ready`).
   Future<bool> isAvailable({required String endpoint}) async {
     try {

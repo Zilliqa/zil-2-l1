@@ -1,5 +1,5 @@
-//! The claim worker: claims wait in the queue while the escrow is paused, the base fee is above the gas ceiling or the
-//! relayer's balance does not cover a full batch at the ceiling ([Funds]),
+//! The claim worker: claims wait in the queue while the escrow is paused or the base fee is above the gas ceiling, and a
+//! batch waits until the relayer's balance pays for it at the ceiling ([Funds]),
 //! then each is simulated and those that pass go out in one batch through Multicall3 (`aggregate3` with
 //! `allowFailure`, so a claim that reverts does not sink the others) as a type-2 transaction whose `maxFeePerGas` is
 //! the ceiling. The claims' outcomes are not checked: a claimant whose claim failed retries the next day.
@@ -102,39 +102,53 @@ pub fn spawn_worker(
     };
     tokio::spawn(async move {
         while let Some(first) = receiver.recv().await {
-            if let Err(err) = wait_until_open(&upstream, escrow, &config, &funds).await {
-                error!(error = ?err, "could not read the pause, the base fee or the balance; dropping the claim");
+            if let Err(err) = wait_until_open(&upstream, escrow, &config).await {
+                error!(error = ?err, "could not read the pause or the base fee; dropping the claim");
+                funds.release(1);
                 continue;
             }
-            let batch = collect_batch(first, &mut receiver, batch_size);
-            // simulate after the wait: a claim may have been paid meanwhile, or its signature expired
+            let (batch, taken) = collect_batch(first, &mut receiver, batch_size);
+            if let Err(err) = funds.wait_for(batch.len(), config.poll).await {
+                error!(error = ?err, claims = batch.len(), "could not read the balance; dropping the batch");
+                funds.release(taken);
+                continue;
+            }
+            // simulate after the waits: a claim may have been paid meanwhile, or its signature expired
             let (ready, gas) = simulate(&upstream, escrow, signer.address(), batch).await;
-            if ready.is_empty() {
-                continue;
+            if !ready.is_empty() {
+                let gas_limit = gas * GAS_BUFFER_PERCENT / 100;
+                if let Err(err) = send_batch(
+                    &upstream, chain_id, escrow, &signer, &config, gas_limit, &ready,
+                )
+                .await
+                {
+                    error!(error = ?err, claims = ready.len(), "batch failed or unconfirmed; releasing its claims");
+                }
             }
-            let gas_limit = gas * GAS_BUFFER_PERCENT / 100;
-            if let Err(err) = send_batch(
-                &upstream, chain_id, escrow, &signer, &config, gas_limit, &ready,
-            )
-            .await
-            {
-                error!(error = ?err, claims = ready.len(), "batch failed or unconfirmed; releasing its claims");
+            // mined, failed or dropped: the claims' shares of the balance are given back once the balance read shows what
+            // the batch cost (a failed read leaves that to the poller's next one)
+            if let Err(err) = funds.check().await {
+                warn!(error = %err, "could not read the relayer's balance after the batch");
             }
+            funds.release(taken);
         }
     })
 }
 
 /// The batch: `first` and the claims that queued up meanwhile, e.g. while the base fee was above the ceiling, up to
-/// `batch_size` accounts. One claim per account: a later claim of an account replaces its earlier one, which would
-/// pass its own simulation but revert inside the batch once the other is paid.
+/// `batch_size` accounts, with the number of claims taken from the queue. One claim per account: a later claim of an
+/// account replaces its earlier one, which would pass its own simulation but revert inside the batch once the other is
+/// paid.
 fn collect_batch(
     first: ValidatedClaim,
     receiver: &mut Receiver<ValidatedClaim>,
     batch_size: usize,
-) -> Vec<ValidatedClaim> {
+) -> (Vec<ValidatedClaim>, usize) {
     let mut batch = HashMap::<B256, ValidatedClaim>::from([(first.claimant, first)]);
+    let mut taken = 1;
     while batch.len() < batch_size {
         let Ok(claim) = receiver.try_recv() else { break };
+        taken += 1;
         if let Some(earlier) = batch.insert(claim.claimant, claim) {
             info!(
                 sender = %earlier.sender,
@@ -143,16 +157,15 @@ fn collect_batch(
             );
         }
     }
-    batch.into_values().collect()
+    (batch.into_values().collect(), taken)
 }
 
-/// Returns once the escrow is not paused, the latest block's base fee is at or below the ceiling and the relayer's
-/// balance covers a full batch, all read in the same round, so a pause that starts while gas is high is waited out too.
+/// Returns once the escrow is not paused and the latest block's base fee is at or below the ceiling, both read in the
+/// same round, so a pause that starts while gas is high is waited out too.
 async fn wait_until_open(
     upstream: &DynProvider,
     escrow: Address,
     config: &BatchConfig,
-    funds: &Funds,
 ) -> anyhow::Result<()> {
     let (mut was_paused, mut was_high) = (false, false);
     loop {
@@ -190,9 +203,7 @@ async fn wait_until_open(
                 "base fee back under the gas ceiling"
             );
         }
-        // logs its own changes, shared with the requests' poller
-        let funded = funds.check().await?;
-        if !paused && !high && funded {
+        if !paused && !high {
             return Ok(());
         }
         (was_paused, was_high) = (paused, high);
@@ -347,14 +358,16 @@ mod tests {
         for queued in [claim(2, 20), claim(1, 11), claim(3, 30), claim(4, 40)] {
             sender.try_send(queued).unwrap();
         }
-        let mut batch = collect_batch(claim(1, 10), &mut receiver, 3);
+        let (mut batch, taken) = collect_batch(claim(1, 10), &mut receiver, 3);
+        // the replaced claim was taken from the queue too
+        assert_eq!(taken, 4);
         batch.sort_by_key(|c| c.claimant);
         let calldata: Vec<_> = batch.iter().map(|c| c.calldata[0]).collect();
         assert_eq!(calldata, [11, 20, 30]);
         // the claim beyond the batch's size waits for the next batch
         assert_eq!(receiver.try_recv().unwrap().calldata[0], 40);
         // without Multicall3 (size 0), a batch is the first claim alone
-        assert_eq!(collect_batch(claim(5, 50), &mut receiver, 0).len(), 1);
+        assert_eq!(collect_batch(claim(5, 50), &mut receiver, 0).0.len(), 1);
     }
 
 }

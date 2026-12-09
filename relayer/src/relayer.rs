@@ -296,10 +296,11 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
     let claim = validate_send_transaction(tx, &relayer.rules)
         .map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
 
-    // before the rate limit, so neither a relayer without funds nor a full queue uses the account's 24 h allowance
-    relayer
+    // before the rate limit, so neither a relayer that cannot pay for the claim nor a full queue uses the account's 24 h
+    // allowance; a request refused later gives the claim's share of the balance back
+    let reservation = relayer
         .funds
-        .ensure_funded()
+        .reserve()
         .map_err(|e| rpc_error(RPC_QUEUE_CLOSED, e))?;
     let permit = relayer
         .reserve_queue_slot()
@@ -317,6 +318,7 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
     check_entitlement(amount, proof_paid, relayer.rules.min_entitlement)
         .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
 
+    reservation.keep();
     Ok(Relayer::enqueue_claim(permit, claim))
 }
 
@@ -328,7 +330,8 @@ fn rpc_error(code: i32, err: impl Display) -> ErrorObjectOwned {
 
 /// Serves JSON-RPC over HTTP (`zil_sendTransaction`, on any path), `GET /health` (200 while it serves: the liveness
 /// probe, which must not restart a relayer that only waits for funds) and `GET /ready` (200 while the relayer can take
-/// claims, i.e. pay for a batch, else 500: the readiness probe, the gateway's health check and the app's check).
+/// a claim, i.e. its balance pays for the claims it holds and one more, else 500: the readiness probe, the gateway's
+/// health check and the app's check).
 async fn start_server(relayer: Relayer, listen: &str) -> anyhow::Result<ServerHandle> {
     let mut module = RpcModule::new(relayer);
     module.register_async_method("zil_sendTransaction", |params, relayer, _| async move {
@@ -336,11 +339,14 @@ async fn start_server(relayer: Relayer, listen: &str) -> anyhow::Result<ServerHa
     })?;
     module.register_method("system_health", |_, _, _| "ok")?;
     module.register_method("system_ready", |_, relayer, _| {
-        relayer
-            .funds
-            .ensure_funded()
-            .map(|()| "ok")
-            .map_err(|e| rpc_error(RPC_QUEUE_CLOSED, e))
+        if relayer.funds.is_ready() {
+            Ok("ok")
+        } else {
+            Err(rpc_error(
+                RPC_QUEUE_CLOSED,
+                "the relayer cannot pay for more claims now: its balance does not cover the claims it holds and one more at the gas ceiling",
+            ))
+        }
     })?;
 
     let config = ServerConfig::builder()
@@ -445,14 +451,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         poll: Duration::from_secs(args.gas_poll_secs),
     };
     info!(?config, "batching");
-    let claims_per_batch = if has_multicall { args.batch_size } else { 1 };
-    let funds = Funds::new(
-        upstream.clone(),
-        signer.address(),
-        args.max_fee_per_gas,
-        claims_per_batch,
-    )
-    .await?;
+    let funds = Funds::new(upstream.clone(), signer.address(), args.max_fee_per_gas).await?;
     let _poller = funds.spawn_poller(config.poll);
     let mut worker = worker::spawn_worker(
         receiver,
@@ -472,8 +471,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
         zk_domain = %rules.zk_domain,
         min_entitlement = %args.min_entitlement,
         root = %rules.root,
-        required_balance = %funds.required(),
-        funded = funds.is_funded(),
+        balance_per_claim = %funds.per_claim(),
+        ready = funds.is_ready(),
         "relayer initialized"
     );
 
