@@ -46,7 +46,7 @@ All flags can also be supplied via environment variables.
 | `--escrow-address` | `ESCROW_ADDRESS` | The only escrow contract the relayer will call |
 | `--listen` | `LISTEN` | Local bind address (default `127.0.0.1:8546`) |
 | `--min-entitlement` | `MIN_ENTITLEMENT` | The smallest entitlement in wei the relayer sponsors (default `1000000000000000000000`, 1000 ZIL) |
-| `--max-fee-per-gas` | `MAX_FEE_PER_GAS` | the gas ceiling in wei; required |
+| `--max-fee-per-gas` | `MAX_FEE_PER_GAS` | the gas ceiling in wei; required. Each claim held reserves 480,000 gas at it from the balance ([Funding](#funding)) |
 | `--max-priority-fee-per-gas` | `MAX_PRIORITY_FEE_PER_GAS` | the tip in wei, capped at the ceiling (default 1 gwei) |
 | `--batch-size` | `BATCH_SIZE` | claims per transaction (default 20) |
 | `--multicall` | `MULTICALL` | Multicall3 (default `0xcA11bde05977b3631167028862bE2a173976CA11`); without code there every claim goes out alone |
@@ -54,7 +54,7 @@ All flags can also be supplied via environment variables.
 
 ## Funding
 
-The node refuses a transaction whose gas limit times its `maxFeePerGas` is more than the sender's balance, whatever the base fee, so the relayer counts each claim at its most: `--max-fee-per-gas` × 420,000 wei, a ZK claim of about 350,000 gas plus the worker's 20% buffer (0.00084 ETH at a 2 gwei ceiling; the startup log prints it as `balance_per_claim`). It takes a claim only while its balance pays for every claim it holds (accepted, not yet mined or dropped) and that one: 0.0168 ETH takes 20 claims at 2 gwei, and more as the batches are mined, since they cost the actual gas at the actual price, which is less. Otherwise requests are refused and `/ready` fails, until a batch is mined or the account is topped up; the relayer logs the change both ways and resumes by itself.
+The node refuses a transaction whose gas limit times its `maxFeePerGas` is more than the sender's balance, whatever the base fee, so the relayer counts each claim at its most: `--max-fee-per-gas` × 480,000 wei, a ZK claim of at most 400,000 gas (`../scripts/rehearse.sh` checks its estimate) plus the worker's 20% buffer (0.00096 ETH at a 2 gwei ceiling; the startup log prints it as `balance_per_claim`). It takes a claim only while its balance pays for every claim it holds (accepted, not yet mined or dropped) and that one: 0.0192 ETH takes 20 claims at 2 gwei, and more as the batches are mined, since they cost the actual gas at the actual price, which is less. Otherwise requests are refused and `/ready` fails, until a batch is mined or the account is topped up; the relayer logs the change both ways and resumes by itself.
 
 ## Lifecycle
 
@@ -70,4 +70,4 @@ Core domain logic (Merkle proofs against the shared fixture, cryptographic extra
 cargo test
 ```
 
-`../scripts/rehearse.sh` runs the relayer against a deployed `L1Escrow` on anvil (optionally a mainnet fork): claims that wait above the gas ceiling and while the escrow is paused, then go out in one batch, a second request of an account refused, and an entitlement below the minimum refused.
+`../scripts/rehearse.sh` runs the relayer against a deployed `L1Escrow` on anvil (optionally a mainnet fork): without funds `/ready` fails (`/health` does not) and a request is refused without using its allowance; with one claim's worth the first request is taken and the next refused; claims wait above the gas ceiling, while the escrow is paused and, after the account is drained, for the balance their batch needs, then go out in one batch; a second request of an account is refused, and so is an entitlement below the minimum.

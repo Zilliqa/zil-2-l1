@@ -39,7 +39,7 @@ use crate::{
 };
 
 /// Maximum queued claims (one request per account a day, `RATE_LIMIT_WINDOW`). Claims wait in the queue while the escrow is
-/// paused or gas is above the ceiling; the bound keeps a flood of requests from growing the relayer's memory without
+/// paused or gas is above the ceiling (and a batch for the balance it needs, if the account was drained); the bound keeps a flood of requests from growing the relayer's memory without
 /// limit. Once the queue is full, requests are refused (-32000) until it drains, before they use the account's 24 h
 /// allowance.
 const QUEUE_CAPACITY: usize = 86_400;
@@ -61,7 +61,9 @@ const MAX_RPC_CONNECTIONS: u32 = 1_024;
 // JSON-RPC error codes.
 const RPC_INVALID_PARAMS: i32 = -32602;
 const RPC_INTERNAL_ERROR: i32 = -32603;
-const RPC_QUEUE_CLOSED: i32 = -32000;
+/// The relayer cannot take the claim now: its balance does not pay for it (also `/ready`'s error), or the queue is full
+/// or closed.
+const RPC_UNAVAILABLE: i32 = -32000;
 /// Rate limited: one request per account per 24 hours.
 const RPC_RATE_LIMITED: i32 = -32002;
 
@@ -77,7 +79,8 @@ struct Args {
     )]
     min_entitlement: U256,
 
-    /// The gas ceiling in wei, the batches' maxFeePerGas; claims wait while the base fee is above it.
+    /// The gas ceiling in wei, the batches' maxFeePerGas; claims wait while the base fee is above it. Each claim the
+    /// relayer holds reserves 480,000 gas at it from the balance (see the README's Funding).
     #[arg(long, env = "MAX_FEE_PER_GAS")]
     max_fee_per_gas: u128,
 
@@ -301,10 +304,10 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
     let reservation = relayer
         .funds
         .reserve()
-        .map_err(|e| rpc_error(RPC_QUEUE_CLOSED, e))?;
+        .map_err(|e| rpc_error(RPC_UNAVAILABLE, e))?;
     let permit = relayer
         .reserve_queue_slot()
-        .map_err(|e| rpc_error(RPC_QUEUE_CLOSED, e))?;
+        .map_err(|e| rpc_error(RPC_UNAVAILABLE, e))?;
 
     relayer
         .acquire_rate_limit(&claim.allowance)
@@ -343,7 +346,7 @@ async fn start_server(relayer: Relayer, listen: &str) -> anyhow::Result<ServerHa
             Ok("ok")
         } else {
             Err(rpc_error(
-                RPC_QUEUE_CLOSED,
+                RPC_UNAVAILABLE,
                 "the relayer cannot pay for more claims now: its balance does not cover the claims it holds and one more at the gas ceiling",
             ))
         }

@@ -1,5 +1,5 @@
 //! The claim worker: claims wait in the queue while the escrow is paused or the base fee is above the gas ceiling, and a
-//! batch waits until the relayer's balance pays for it at the ceiling ([Funds]),
+//! batch waits until the relayer's balance pays for its gas limit at the ceiling ([Funds]),
 //! then each is simulated and those that pass go out in one batch through Multicall3 (`aggregate3` with
 //! `allowFailure`, so a claim that reverts does not sink the others) as a type-2 transaction whose `maxFeePerGas` is
 //! the ceiling. The claims' outcomes are not checked: a claimant whose claim failed retries the next day.
@@ -108,15 +108,12 @@ pub fn spawn_worker(
                 continue;
             }
             let (batch, taken) = collect_batch(first, &mut receiver, batch_size);
-            if let Err(err) = funds.wait_for(batch.len(), config.poll).await {
-                error!(error = ?err, claims = batch.len(), "could not read the balance; dropping the batch");
-                funds.release(taken);
-                continue;
-            }
-            // simulate after the waits: a claim may have been paid meanwhile, or its signature expired
+            // simulate after the wait: a claim may have been paid meanwhile, or its signature expired
             let (ready, gas) = simulate(&upstream, escrow, signer.address(), batch).await;
             if !ready.is_empty() {
                 let gas_limit = gas * GAS_BUFFER_PERCENT / 100;
+                // the claims' reservations pay for it, unless the account was drained from outside
+                funds.wait_for(U256::from(gas_limit) * U256::from(config.max_fee_per_gas), config.poll).await;
                 if let Err(err) = send_batch(
                     &upstream, chain_id, escrow, &signer, &config, gas_limit, &ready,
                 )

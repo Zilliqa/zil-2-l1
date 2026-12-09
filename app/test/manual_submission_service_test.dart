@@ -77,6 +77,21 @@ void main() {
     );
   });
 
+  test('a relayer out of service is reported as unavailable, not as bad JSON', () async {
+    // the gateway's answer while no relayer pod is ready
+    final service = ManualSubmissionService(client: MockClient((_) async => http.Response('no healthy upstream', 503)));
+
+    await expectLater(
+      service.submit(
+        endpoint: 'https://rpc.example/manual',
+        from: '0x${List.filled(40, '1').join()}',
+        to: '0x${List.filled(40, '2').join()}',
+        data: '0x12345678',
+      ),
+      throwsA(isA<StateError>().having((error) => error.message, 'message', contains('relayer is unavailable (HTTP 503)'))),
+    );
+  });
+
   test('the readiness URL sits beside the relayer\'s endpoint', () {
     expect(ManualSubmissionService.readyUrl('/rpc').toString(), '/ready');
     expect(ManualSubmissionService.readyUrl('https://relayer.example/rpc').toString(), 'https://relayer.example/ready');

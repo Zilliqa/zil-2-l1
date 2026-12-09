@@ -44,7 +44,16 @@ class ManualSubmissionService {
         )
         .timeout(const Duration(seconds: 150));
 
-    final payload = jsonDecode(response.body);
+    final Object? payload;
+    try {
+      payload = jsonDecode(response.body);
+    } on FormatException {
+      // e.g. the gateway's 503 while the relayer is out of service
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw StateError('The relayer is unavailable (HTTP ${response.statusCode}); submit with your wallet, or try again later.');
+      }
+      rethrow;
+    }
     if (payload is! Map<String, dynamic>) {
       throw const FormatException('The submission RPC returned invalid JSON.');
     }

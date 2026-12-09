@@ -274,6 +274,9 @@ TOOL_ZK=$("$ZS" proof "$SOURCE" "$WORK/fetched" --zkp-calldata "$ZK_CALLDATA" --
   | jq -er 'select(.rootMatches and .zkDomainMatches and .proofPaid == false) | .zkClaimCalldata') || fail "zil-snapshot proof --zkp-calldata"
 [ "$TOOL_ZK" = "$CAST_ZK" ] || fail "zil-snapshot's ZK claim differs from cast's"
 "$ZS" proof "$DIRECT" "$WORK/fetched" --zkp-calldata "$ZK_CALLDATA" >/dev/null 2>&1 && fail "another account's ZKP calldata was accepted"
+# the relayer reserves 400,000 gas (plus its 20% buffer) per claim: a ZK claim, the largest, must fit
+ZK_GAS=$(cast estimate --rpc-url "$RPC" --from "$(cast wallet address --private-key $RELAYER_KEY)" "$ESCROW" "$TOOL_ZK")
+[ "$ZK_GAS" -le 400000 ] || fail "a ZK claim's estimate, $ZK_GAS gas, is above the 400,000 the relayer reserves (relayer/src/funds.rs)"
 send "claim: ZK proof" $RELAYER_KEY "$ESCROW" "$TOOL_ZK"
 [ "$(balance "$DESTINATION")" = $A_SOURCE ] || fail "ZK destination paid $(balance "$DESTINATION")"
 
@@ -449,16 +452,16 @@ funds 1
 for _ in $(seq 10); do answers ready || break; sleep 1; done
 answers ready && fail "/ready answers while the relayer cannot pay for a claim"
 answers health || fail "/health fails while the relayer waits for funds"
-submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32000 and (.error.message | test("cannot pay for more claims"))' >/dev/null \
+submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32000 and (.error.message | test("cannot accept claims"))' >/dev/null \
   || fail "a request was not refused while the relayer cannot pay for a claim"
-# enough for one claim at the ceiling (420,000 gas): the first request takes it, the next is refused
-funds $((CEILING * 420000))
+# enough for one claim at the ceiling (480,000 gas): the first request takes it, the next is refused
+funds $((CEILING * 480000))
 for _ in $(seq 10); do answers ready && break; sleep 1; done
 answers ready || fail "/ready did not recover once the relayer could pay for a claim"
 R=$(submit "$RELAYED" "$RELAYED_CLAIM"); echo "$R" | jq -e .result >/dev/null || fail "the relayer refused a valid claim: $R"
 answers ready && fail "/ready answers while the relayer's balance is held by the queued claim"
 RELAYED2_CLAIM=$(claim712 $RELAYED2_KEY $A_RELAYED2 $SOON)
-submit "$RELAYED2" "$RELAYED2_CLAIM" | jq -e '.error.code == -32000 and (.error.message | test("cannot pay for more claims"))' >/dev/null \
+submit "$RELAYED2" "$RELAYED2_CLAIM" | jq -e '.error.code == -32000 and (.error.message | test("cannot accept claims"))' >/dev/null \
   || fail "a second claim was accepted although the balance pays for one"
 funds "$FUNDED"
 for _ in $(seq 10); do answers ready && break; sleep 1; done
@@ -492,6 +495,7 @@ gov execute unpause
 sleep 4
 [ "$(balance "$RELAYED")$(balance "$RELAYED2")" = 00 ] || fail "a claim went out while the relayer could not pay for it"
 relayer_log | grep -q "does not pay for the batch" || fail "the relayer did not report that the batch waits for funds"
+relayer_log | grep -q "batch failed" && fail "the relayer sent a batch it could not pay for"
 echo "both still wait, unpaused, while the relayer's balance cannot pay for the batch"
 funds "$FUNDED"
 for _ in $(seq 30); do [ "$(balance "$RELAYED2")" = $A_RELAYED2 ] && break; sleep 1; done

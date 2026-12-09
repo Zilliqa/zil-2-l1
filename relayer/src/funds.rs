@@ -16,13 +16,20 @@ use alloy::{
     providers::{DynProvider, Provider},
 };
 use anyhow::Context as _;
-use tokio::{task::JoinHandle, time::sleep};
+use tokio::{
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 use tracing::{info, warn};
 
 use crate::worker::GAS_BUFFER_PERCENT;
 
-/// The gas limit the worker gives the largest claim: a ZK claim, about 350,000 gas, plus the worker's 20% buffer.
-pub const LARGEST_CLAIM_GAS: u64 = 350_000 * GAS_BUFFER_PERCENT / 100;
+/// The gas limit the worker gives the largest claim: a ZK claim, whose estimate `scripts/rehearse.sh` checks is at most
+/// 400,000 gas (about 350,000 with a full-size Merkle proof), plus the worker's 20% buffer.
+pub const LARGEST_CLAIM_GAS: u64 = 400_000 * GAS_BUFFER_PERCENT / 100;
+
+/// How long a balance read may take: a hung read must not keep a stale balance for good.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct Funds {
@@ -96,7 +103,7 @@ impl Funds {
         loop {
             anyhow::ensure!(
                 covers(balance, self.per_claim, held + 1),
-                "the relayer cannot pay for more claims now: its balance does not cover the claims it holds and this one at the gas ceiling; retry later or claim directly"
+                "the relayer cannot accept claims right now; retry later or claim directly"
             );
             match self.held.compare_exchange(held, held + 1, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => return Ok(Reservation(Some(self.held.clone()))),
@@ -110,12 +117,11 @@ impl Funds {
         self.held.fetch_sub(claims, Ordering::SeqCst);
     }
 
-    /// Reads the balance and logs a change in whether it pays for one more claim.
+    /// Reads the balance (within [READ_TIMEOUT]) and logs a change in whether it pays for one more claim.
     pub async fn check(&self) -> anyhow::Result<U256> {
-        let balance = self
-            .upstream
-            .get_balance(self.address)
+        let balance = timeout(READ_TIMEOUT, self.upstream.get_balance(self.address))
             .await
+            .context("reading the relayer's balance timed out")?
             .context("failed to read the relayer's balance")?;
         *self.balance.lock().unwrap() = balance;
         let held = self.held.load(Ordering::SeqCst);
@@ -130,19 +136,23 @@ impl Funds {
         Ok(balance)
     }
 
-    /// Returns once the balance pays for a batch of `claims` at the gas ceiling, reading it every `poll`.
-    pub async fn wait_for(&self, claims: usize, poll: Duration) -> anyhow::Result<()> {
+    /// Returns once the balance pays for `cost` (a batch's gas limit at the ceiling: what the node checks), reading it
+    /// every `poll`; a failed read waits on the last balance read.
+    pub async fn wait_for(&self, cost: U256, poll: Duration) {
         let mut waited = false;
         loop {
-            let balance = self.check().await?;
-            if covers(balance, self.per_claim, claims) {
+            let balance = self.check().await.unwrap_or_else(|err| {
+                warn!(error = %err, "could not read the relayer's balance; using the last one");
+                self.balance()
+            });
+            if balance >= cost {
                 if waited {
-                    info!(%balance, claims, "the balance pays for the batch; sending it");
+                    info!(%balance, %cost, "the balance pays for the batch; sending it");
                 }
-                return Ok(());
+                return;
             }
             if !waited {
-                warn!(%balance, claims, per_claim = %self.per_claim, "the balance does not pay for the batch at the gas ceiling; it waits");
+                warn!(%balance, %cost, "the balance does not pay for the batch at the gas ceiling; it waits");
                 waited = true;
             }
             sleep(poll).await;
@@ -186,10 +196,10 @@ mod tests {
 
     #[test]
     fn a_claim_costs_its_largest_gas_at_the_ceiling() {
-        assert_eq!(LARGEST_CLAIM_GAS, 420_000);
-        // 20 claims at 2 gwei: 0.0168 ETH
-        assert!(covers(U256::from(16_800_000_000_000_000u64), U256::from(2_000_000_000u64 * 420_000), 20));
-        assert!(!covers(U256::from(16_799_999_999_999_999u64), U256::from(2_000_000_000u64 * 420_000), 20));
+        assert_eq!(LARGEST_CLAIM_GAS, 480_000);
+        // 20 claims at 2 gwei: 0.0192 ETH
+        assert!(covers(U256::from(19_200_000_000_000_000u64), U256::from(2_000_000_000u64 * 480_000), 20));
+        assert!(!covers(U256::from(19_199_999_999_999_999u64), U256::from(2_000_000_000u64 * 480_000), 20));
     }
 
     #[test]
@@ -199,7 +209,7 @@ mod tests {
         let second = funds.reserve().unwrap();
         // 25 pays for two claims of 10, not three
         assert!(!funds.is_ready());
-        assert!(funds.reserve().unwrap_err().to_string().contains("cannot pay for more claims"));
+        assert!(funds.reserve().unwrap_err().to_string().contains("cannot accept claims"));
         // a request refused after its reservation (e.g. rate limited) gives its share back
         drop(second);
         assert!(funds.is_ready());
