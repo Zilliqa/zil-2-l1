@@ -25,7 +25,7 @@ void main() {
       final looked = <String>[];
       await _pump(tester, (address) async {
         looked.add(address);
-        return 'Claimable: 5 ZIL.';
+        return const EntitlementCheck('Claimable: 5 ZIL.');
       });
 
       expect(_enabled(tester), isFalse);
@@ -46,7 +46,7 @@ void main() {
       final looked = <String>[];
       await _pump(tester, (address) async {
         looked.add(address);
-        return 'Claimable: 5 ZIL.';
+        return const EntitlementCheck('Claimable: 5 ZIL.');
       });
 
       // partly typed: no error yet
@@ -87,10 +87,32 @@ void main() {
       expect(find.textContaining('Could not check the entitlement'), findsOneWidget);
     });
 
+    testWidgets('a result read without the escrow is shown with a warning', (tester) async {
+      await _pump(
+        tester,
+        (_) async => const EntitlementCheck('In the migration list: 5 ZIL.', warning: staleBalancesWarning),
+      );
+      await tester.enterText(_field, _address);
+      await tester.pump();
+      await tester.tap(_button);
+      await tester.pumpAndSettle();
+      expect(find.text('In the migration list: 5 ZIL.'), findsOneWidget);
+      expect(find.byKey(const Key('entitlement-check-warning')), findsOneWidget);
+      expect(find.textContaining('The latest balances could not be retrieved'), findsOneWidget);
+
+      // a result from the escrow has no warning
+      await _pump(tester, (_) async => const EntitlementCheck('Claimable: 5 ZIL.'));
+      await tester.enterText(_field, _address);
+      await tester.pump();
+      await tester.tap(_button);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('entitlement-check-warning')), findsNothing);
+    });
+
     testWidgets('no second check starts while one is running', (tester) async {
-      final pending = <Completer<String>>[];
+      final pending = <Completer<EntitlementCheck>>[];
       await _pump(tester, (_) {
-        final completer = Completer<String>();
+        final completer = Completer<EntitlementCheck>();
         pending.add(completer);
         return completer.future;
       });
@@ -104,7 +126,7 @@ void main() {
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pump();
       expect(pending, hasLength(1));
-      pending.single.complete('done');
+      pending.single.complete(const EntitlementCheck('done'));
       await tester.pumpAndSettle();
       expect(find.text('done'), findsOneWidget);
       expect(find.byKey(const Key('entitlement-check-spinner')), findsNothing);
@@ -119,6 +141,12 @@ void main() {
       final text = describeEntitlement(Entitlement(claimable: _fiveZil, leaf: leaf, overridden: false));
       expect(text, startsWith('Claimable: '));
       expect(text, contains('Merkle proof of 2 hashes'));
+    });
+
+    test('a listed account read from the list files alone', () {
+      final text = describeEntitlement(Entitlement(claimable: _fiveZil, leaf: leaf, overridden: false), latest: false);
+      expect(text, startsWith('In the migration list: '));
+      expect(text, isNot(contains('escrow')));
     });
 
     test('an account that has claimed, and one corrected by governance', () {

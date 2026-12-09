@@ -5,22 +5,38 @@ import '../models/zilliqa_address.dart';
 import '../services/entitlement_service.dart';
 import 'claim_theme.dart';
 
+/// What the read-only check shows for an address: the entitlement, and a warning when it may be out of date.
+class EntitlementCheck {
+  const EntitlementCheck(this.text, {this.warning});
+
+  final String text;
+  final String? warning;
+}
+
 /// What the read-only check shows for an address.
-typedef EntitlementLookup = Future<String> Function(String address);
+typedef EntitlementLookup = Future<EntitlementCheck> Function(String address);
+
+/// The warning shown when the escrow cannot be read and the check falls back to the list files.
+const staleBalancesWarning = 'The latest balances could not be retrieved: this is the amount in the migration list, '
+    'without the claims and corrections made since.';
 
 /// The default lookup: the published list files checked against the escrow's root, plus the key's override. Needs no
-/// wallet and no relayer.
-Future<String> lookUpEntitlement(String address) async {
+/// wallet and no relayer. When the escrow cannot be read, the list files alone, with [staleBalancesWarning].
+Future<EntitlementCheck> lookUpEntitlement(String address) async {
   final service = EntitlementService.ofEscrow();
   try {
-    return describeEntitlement(await service.fetch(account: address));
+    return EntitlementCheck(describeEntitlement(await service.fetch(account: address)));
+  } on EscrowUnreachable {
+    final entry = await service.listEntry(account: address);
+    return EntitlementCheck(describeEntitlement(entry, latest: false), warning: staleBalancesWarning);
   } finally {
     service.dispose();
   }
 }
 
-/// What the check shows for an entitlement.
-String describeEntitlement(Entitlement result) {
+/// What the check shows for an entitlement; with [latest] false, for an entry read from the list files alone
+/// ([EntitlementService.listEntry]), not checked against the escrow.
+String describeEntitlement(Entitlement result, {bool latest = true}) {
   final amount = NetworkBalance.success(result.claimable).formattedAmount('ZIL');
   final leaf = result.leaf;
   final String text;
@@ -30,6 +46,9 @@ String describeEntitlement(Entitlement result) {
         : 'Claimable: $amount (corrected by governance).';
   } else if (leaf == null) {
     text = 'This address is not in the migration list.';
+  } else if (!latest) {
+    text = 'In the migration list: $amount (Merkle proof of ${leaf.proof.length} hashes verified against the app\'s '
+        'list files).';
   } else {
     text = 'Claimable: $amount (in the migration list; Merkle proof of ${leaf.proof.length} hashes verified '
         'against the escrow\'s root).';
@@ -56,7 +75,7 @@ class EntitlementChecker extends StatefulWidget {
 
 class _EntitlementCheckerState extends State<EntitlementChecker> {
   final _controller = TextEditingController();
-  String? _result;
+  EntitlementCheck? _result;
   bool _checking = false;
   int _request = 0;
 
@@ -85,11 +104,11 @@ class _EntitlementCheckerState extends State<EntitlementChecker> {
       _checking = true;
       _result = null;
     });
-    String result;
+    EntitlementCheck result;
     try {
       result = await widget.lookup(_address!);
     } on Object catch (error) {
-      result = 'Could not check the entitlement: $error';
+      result = EntitlementCheck('Could not check the entitlement: $error');
     }
     if (!mounted || request != _request) return;
     setState(() {
@@ -157,8 +176,28 @@ class _EntitlementCheckerState extends State<EntitlementChecker> {
           const Text('Checking...', style: TextStyle(color: ClaimColors.mutedInk)),
         ],
         if (_result case final result?) ...[
+          if (result.warning case final warning?) ...[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('entitlement-check-warning'),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: ClaimColors.accentTint,
+                border: Border.all(color: ClaimColors.focusBorder),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(Icons.warning_amber_rounded, color: ClaimColors.brand, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text(warning, style: const TextStyle(height: 1.5))),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
-          Text(result, key: const Key('entitlement-check-result'), style: const TextStyle(height: 1.5)),
+          Text(result.text, key: const Key('entitlement-check-result'), style: const TextStyle(height: 1.5)),
         ],
       ],
     );

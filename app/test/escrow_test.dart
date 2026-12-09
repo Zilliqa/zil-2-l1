@@ -321,6 +321,27 @@ void main() {
       expect(result.claimable, BigInt.zero);
     });
 
+    test('an escrow that cannot be read is EscrowUnreachable; the list files alone still give the entry', () async {
+      final down = MockClient((_) async => http.Response('bad gateway', 502));
+      await expectLater(service(down).fetch(account: account), throwsA(isA<EscrowUnreachable>()));
+      final rpcError = MockClient((request) async {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        final error = {'code': -32000, 'message': 'execution reverted'};
+        return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': body['id'], 'error': error}), 200);
+      });
+      await expectLater(service(rpcError).fetch(account: account), throwsA(isA<EscrowUnreachable>()));
+
+      final listed = await service(down).listEntry(account: account);
+      expect(listed.overridden, isFalse);
+      expect(listed.claimable, amount);
+      expect(listed.leaf!.proofHex, (entry['proof'] as List).cast<String>());
+      expect(listed.breakdown!.nonZero, [('Wallet balance', amount - staked), ('Staked in a delegation pool', staked)]);
+
+      final outside = await service(down).listEntry(account: '0x${'99' * 20}');
+      expect(outside.leaf, isNull);
+      expect(outside.claimable, BigInt.zero);
+    });
+
     test('refuses files that do not lead to the escrow root, and an escrow without a root', () async {
       final otherRoot = '0x${'ab' * 32}';
       expect(service(client(root: otherRoot)).fetch(account: account), throwsStateError);

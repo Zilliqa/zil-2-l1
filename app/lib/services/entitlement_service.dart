@@ -41,6 +41,18 @@ class Entitlement {
   final EntitlementBreakdown? breakdown;
 }
 
+/// The escrow could not be read (the RPC endpoint failed, timed out or answered something that is not a call's result):
+/// the list files alone still say what the list holds for an account ([EntitlementService.listEntry]).
+class EscrowUnreachable implements Exception {
+  const EscrowUnreachable(this.cause);
+
+  final Object cause;
+
+  /// The cause's message: the claim flow shows it as before.
+  @override
+  String toString() => cause.toString();
+}
+
 abstract interface class EntitlementReader {
   /// The account's entitlement: its leaf, checked against the escrow's root, and the escrow's state. With [proof],
   /// the ZKP app's calldata of a legacy account's claim, it also says whether the escrow has paid that proof.
@@ -92,12 +104,17 @@ class EntitlementService implements EntitlementReader {
   Future<Entitlement> fetch({required String account, LegacyClaimCalldata? proof}) async {
     final key = MerkleProof.accountKey(account);
     final shard = MerkleProof.shardName(MerkleProof.shardOf(key));
-    final results = await Future.wait([
-      _call('0x$_rootSelector'),
-      _call('0x$_overrideSelector${MerkleProof.toHex(key).substring(2)}'),
-      _call('0x$_pausedSelector'),
-      if (proof != null) _call('0x$_proofPaidSelector${proof.publicInputs}'),
-    ]);
+    final List<String> results;
+    try {
+      results = await Future.wait([
+        _call('0x$_rootSelector'),
+        _call('0x$_overrideSelector${MerkleProof.toHex(key).substring(2)}'),
+        _call('0x$_pausedSelector'),
+        if (proof != null) _call('0x$_proofPaidSelector${proof.publicInputs}'),
+      ]);
+    } on Object catch (error) {
+      throw EscrowUnreachable(error);
+    }
     final paused = BigInt.parse(results[2].substring(2), radix: 16) != BigInt.zero;
     final proofPaid = proof != null && BigInt.parse(results[3].substring(2), radix: 16) != BigInt.zero;
     final root = MerkleProof.fromHex(results[0]);
@@ -133,6 +150,21 @@ class EntitlementService implements EntitlementReader {
       paused: paused,
       proofPaid: proofPaid,
       breakdown: breakdown,
+    );
+  }
+
+  /// The account's entry from the list files alone, without the escrow: its leaf amount and breakdown, with neither a
+  /// claim nor a correction taken into account, and the files checked against their own top file only, not against the
+  /// escrow's root. For when the escrow cannot be read ([EscrowUnreachable]).
+  Future<Entitlement> listEntry({required String account}) async {
+    final key = MerkleProof.accountKey(account);
+    final shard = MerkleProof.shardName(MerkleProof.shardOf(key));
+    final leaf = await _leafOf(key);
+    return Entitlement(
+      claimable: leaf?.amount ?? BigInt.zero,
+      leaf: leaf,
+      overridden: false,
+      breakdown: leaf == null ? null : await _breakdown(shard, MerkleProof.toHex(key), leaf.amount),
     );
   }
 
