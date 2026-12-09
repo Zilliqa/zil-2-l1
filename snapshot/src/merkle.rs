@@ -397,8 +397,9 @@ pub fn zk_claim_calldata(words: &[U256; 12], amount: U256, proof: &[B256]) -> St
 /// `fetch` writes it) and prints an account's entitlement, its proof and the calldata of a direct claim. With the
 /// ZKP app's calldata of a legacy account (`zkp_calldata`), whose account it must be, it prints the calldata of the
 /// escrow's ZK claim instead, which pays the destination in the proof and anyone can submit. With an Ethereum RPC and
-/// the escrow's address it also compares the root (and the proof's domain) with the escrow's and reports the key's
-/// override, which replaces the leaf once the account has claimed or was corrected.
+/// the escrow's address it also compares the root (and the proof's domain) with the escrow's, reports the key's
+/// override, which replaces the leaf once the account has claimed or was corrected, and whether the escrow has paid the
+/// proof already (it pays a proof's public inputs once).
 pub async fn proof_cmd(
     account: &str,
     list_path: &Path,
@@ -460,6 +461,10 @@ pub async fn proof_cmd(
             let domain = abi::unhex(&eth_call(rpc, escrow, &abi::calldata("DOMAIN()", &[])).await?)?;
             ensure!(domain.len() == 32, "DOMAIN() returned {} bytes", domain.len());
             out["zkDomainMatches"] = (U256::from_be_slice(&domain) == words[10]).into();
+            let signals = DynSolValue::FixedArray(words[8..12].iter().map(|w| DynSolValue::Uint(*w, 256)).collect());
+            let paid = abi::unhex(&eth_call(rpc, escrow, &abi::calldata("proofPaid(uint256[4])", &[signals])).await?)?;
+            ensure!(paid.len() == 32, "proofPaid returned {} bytes", paid.len());
+            out["proofPaid"] = (paid[31] != 0).into();
         }
     }
     println!("{}", serde_json::to_string_pretty(&out)?);
@@ -468,6 +473,9 @@ pub async fn proof_cmd(
     }
     if out.get("zkDomainMatches") == Some(&false.into()) {
         bail!("the ZK proof's domain is not the escrow's DOMAIN: the claim would revert");
+    }
+    if out.get("proofPaid") == Some(&true.into()) {
+        bail!("the escrow has paid this proof already: its claim would revert (ProofAlreadyPaid); a correction of an account that has claimed is claimed with a new proof from the ZKP app, for another destination");
     }
     Ok(())
 }
@@ -726,6 +734,12 @@ mod tests {
     /// ranges of more than `max_range` blocks as some providers do. Returns its URL and the count of its
     /// `eth_getLogs` requests.
     async fn escrow_rpc(root: B256, total: U256, set_at: u64, latest: u64, max_range: Option<u64>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        zk_escrow_rpc(root, total, set_at, latest, max_range, U256::from(1), false).await
+    }
+
+    /// [escrow_rpc], also answering a ZK claim's checks: no override for any key, `DOMAIN()` and whether the proof has
+    /// been paid (`proofPaid`).
+    async fn zk_escrow_rpc(root: B256, total: U256, set_at: u64, latest: u64, max_range: Option<u64>, domain: U256, paid: bool) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::Ordering::Relaxed;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -764,8 +778,22 @@ mod tests {
                     let answer = match request["method"].as_str().unwrap() {
                         "eth_blockNumber" => serde_json::json!({"result": format!("{latest:#x}")}),
                         "eth_call" => {
-                            assert_eq!(request["params"][0]["data"], abi::calldata("root()", &[]));
-                            serde_json::json!({"result": root.to_string()})
+                            let data = request["params"][0]["data"].as_str().unwrap().to_string();
+                            let calls = |sig: &str| data.starts_with(&abi::calldata(sig, &[])[..10]);
+                            let word = |w: U256| format!("0x{}", abi::hex(&w.to_be_bytes::<32>()));
+                            if data == abi::calldata("root()", &[]) {
+                                serde_json::json!({"result": root.to_string()})
+                            } else if calls("overrideOf(bytes32)") {
+                                serde_json::json!({"result": format!("0x{}", "0".repeat(128))})
+                            } else if data == abi::calldata("DOMAIN()", &[]) {
+                                serde_json::json!({"result": word(domain)})
+                            } else if calls("proofPaid(uint256[4])") {
+                                // the proof's public inputs, its last four words
+                                assert_eq!(data[10..], ZKP_APP_CALLDATA[ZKP_APP_CALLDATA.len() - 4 * 64..]);
+                                serde_json::json!({"result": word(U256::from(paid as u8))})
+                            } else {
+                                panic!("unexpected eth_call {data}")
+                            }
                         }
                         "eth_getLogs" => {
                             counter.fetch_add(1, Relaxed);
@@ -825,6 +853,24 @@ mod tests {
         let err = verify_cmd(&dir, Some((&url, ESCROW))).await.unwrap_err().to_string();
         assert!(err.contains("the escrow's root"), "{err}");
         assert_eq!(log_requests.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn the_zk_claim_is_refused_once_the_escrow_has_paid_its_proof() {
+        let (dir, _) = published("zkp-paid");
+        let list = dir.parent().unwrap().join("list.csv");
+        std::fs::write(&list, "0x4D69CbF7cdA2e4e47513Afe79A19F4dD3949Fa13,5\n0x00000000000000000000000000000000000000aa,6\n").unwrap();
+        let root = Tree::build(&list::read(&list).unwrap()).unwrap().root;
+        let account = "0x4D69CbF7cdA2e4e47513Afe79A19F4dD3949Fa13";
+        let (url, _) = zk_escrow_rpc(root, U256::ZERO, 0, 100, None, U256::from(32769), false).await;
+        proof_cmd(account, &list, None, Some(ZKP_APP_CALLDATA), Some((&url, ESCROW))).await.unwrap();
+        let (url, _) = zk_escrow_rpc(root, U256::ZERO, 0, 100, None, U256::from(32769), true).await;
+        let err = proof_cmd(account, &list, None, Some(ZKP_APP_CALLDATA), Some((&url, ESCROW))).await.unwrap_err().to_string();
+        assert!(err.contains("paid this proof already"), "{err}");
+        // a proof for another domain is refused for that, whether or not it has been paid
+        let (url, _) = zk_escrow_rpc(root, U256::ZERO, 0, 100, None, U256::from(1), true).await;
+        let err = proof_cmd(account, &list, None, Some(ZKP_APP_CALLDATA), Some((&url, ESCROW))).await.unwrap_err().to_string();
+        assert!(err.contains("DOMAIN"), "{err}");
     }
 
     /// The fixture contracts/test/L1Escrow.t.sol verifies on-chain: the same list must give the same root and proofs.

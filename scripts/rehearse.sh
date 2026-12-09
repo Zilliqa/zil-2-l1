@@ -269,7 +269,7 @@ CAST_ZK=$(cast calldata 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4],ui
   "$(echo "$SOURCE_PROOF" | tr -d '"')")
 # what a legacy holder runs: the ZK claim from the ZKP app's calldata and the fetched files, checked against the escrow
 TOOL_ZK=$("$ZS" proof "$SOURCE" "$WORK/fetched" --zkp-calldata "$ZK_CALLDATA" --escrow "$ESCROW" --eth-rpc "$RPC" \
-  | jq -er 'select(.rootMatches and .zkDomainMatches) | .zkClaimCalldata') || fail "zil-snapshot proof --zkp-calldata"
+  | jq -er 'select(.rootMatches and .zkDomainMatches and .proofPaid == false) | .zkClaimCalldata') || fail "zil-snapshot proof --zkp-calldata"
 [ "$TOOL_ZK" = "$CAST_ZK" ] || fail "zil-snapshot's ZK claim differs from cast's"
 "$ZS" proof "$DIRECT" "$WORK/fetched" --zkp-calldata "$ZK_CALLDATA" >/dev/null 2>&1 && fail "another account's ZKP calldata was accepted"
 send "claim: ZK proof" $RELAYER_KEY "$ESCROW" "$TOOL_ZK"
@@ -289,6 +289,10 @@ SALT=0x$(printf '%064x' 4) gov schedule set-entitlement "$SOURCE" 0 $A_SOURCE_RA
 warp 3600
 SALT=0x$(printf '%064x' 4) gov execute set-entitlement "$SOURCE" 0 $A_SOURCE_RAISE
 [ "$(call "$ESCROW" 'proofPaid(uint256[4])(bool)' "${ZK[3]}")" = true ] || fail "the paid proof is not recorded"
+# the holder's tool says so instead of printing a claim that would revert
+PAID=$("$ZS" proof "$SOURCE" "$WORK/fetched" --zkp-calldata "$ZK_CALLDATA" --escrow "$ESCROW" --eth-rpc "$RPC" 2>&1) \
+  && fail "zil-snapshot proof --zkp-calldata accepted the paid proof"
+echo "$PAID" | grep -q 'paid this proof already' || fail "zil-snapshot proof refused the paid proof for another reason: $PAID"
 # anyone can send the paid proof again, with the leaf or, now that the key has an override, without it
 for RESENT in "$TOOL_ZK" "$(cast calldata 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4],uint256,bytes32[])' "${ZK[@]}" 0 '[]')"; do
   OUTCOME=$(cast call --rpc-url "$RPC" --from "$SAFE" "$ESCROW" "$RESENT" 2>&1) && fail "the paid proof would be paid again"
@@ -296,7 +300,7 @@ for RESENT in "$TOOL_ZK" "$(cast calldata 'claim(uint256[2],uint256[2][2],uint25
 done
 # the holder's new proof, for another destination: its claim from the ZKP app's calldata, paid by the relayer in 6
 TOOL_ZK2=$("$ZS" proof "$SOURCE" "$WORK/fetched" --zkp-calldata "$ZK_CALLDATA2" --escrow "$ESCROW" --eth-rpc "$RPC" \
-  | jq -er 'select(.rootMatches and .zkDomainMatches) | .zkClaimCalldata') || fail "zil-snapshot proof --zkp-calldata, second proof"
+  | jq -er 'select(.rootMatches and .zkDomainMatches and .proofPaid == false) | .zkClaimCalldata') || fail "zil-snapshot proof --zkp-calldata, second proof"
 cast call --rpc-url "$RPC" --from "$SAFE" "$ESCROW" "$TOOL_ZK2" >/dev/null || fail "the new proof would not be paid"
 echo "the correction is owed; the paid proof reverts with ProofAlreadyPaid, the new proof would be paid"
 
