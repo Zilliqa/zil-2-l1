@@ -93,7 +93,7 @@ id	derivation	index	zil	sources	wallet	path	row51	use
 55-1a	evm	0	999.99	balance	any	direct	E2	Gasless Submission refused (below the minimum), then claimed directly
 55-1b	evm	1	999.99	balance	any	direct		as 55-1a
 55-1c	bip44	0	999.99	balance	Bearby	direct		as 55-1a, a ZK claim
-55-2a	evm	2	1000	balance	any	relayer	E3	exactly the minimum: accepted
+55-2a	evm	2	1000	balance	any	relayer		exactly the minimum: accepted
 55-2b	evm	3	1000	balance	any	relayer		as 55-2a
 55-3a	evm	4	1500	balance	any	any		claims, then a second claim: 0 wei; NothingToClaim; "nothing to claim" or "Retry after"
 55-3b	evm	5	1500	balance	any	any		as 55-3a
