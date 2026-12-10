@@ -20,17 +20,32 @@ typedef EntitlementLookup = Future<EntitlementCheck> Function(String address);
 const staleBalancesWarning = 'The latest balances could not be retrieved: this is the amount in the migration list, '
     'without the claims and corrections made since.';
 
-/// The default lookup: the published list files checked against the escrow's root, plus the key's override. Needs no
-/// wallet and no relayer. When the escrow cannot be read, the list files alone, with [staleBalancesWarning].
+/// The warning shown before claims open, when the check falls back to the list files.
+const claimsNotOpenWarning = 'Claims are not open yet: the escrow has no root. This is the amount in the app\'s '
+    'migration list, which the escrow\'s root has yet to confirm.';
+
+/// The default lookup ([checkEntitlement]) with the escrow the app is built for. Needs no wallet and no relayer.
 Future<EntitlementCheck> lookUpEntitlement(String address) async {
   final service = EntitlementService.ofEscrow();
+  try {
+    return await checkEntitlement(service, address);
+  } finally {
+    service.dispose();
+  }
+}
+
+/// The published list files checked against the escrow's root, plus the key's override. When the escrow cannot be
+/// read, the list files alone, with [staleBalancesWarning]; before the escrow has a root, the same with
+/// [claimsNotOpenWarning].
+Future<EntitlementCheck> checkEntitlement(EntitlementService service, String address) async {
   try {
     return EntitlementCheck(describeEntitlement(await service.fetch(account: address)));
   } on EscrowUnreachable {
     final entry = await service.listEntry(account: address);
     return EntitlementCheck(describeEntitlement(entry, latest: false), warning: staleBalancesWarning);
-  } finally {
-    service.dispose();
+  } on RootNotSet {
+    final entry = await service.listEntry(account: address);
+    return EntitlementCheck(describeEntitlement(entry, latest: false), warning: claimsNotOpenWarning);
   }
 }
 
