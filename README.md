@@ -8,7 +8,7 @@ A relayer pays the gas of relayed claims; direct claims pay their own.
 
 | Path | Contents |
 |---|---|
-| [`contracts/`](contracts/) | `L1Escrow_v1.sol`, the escrow (UUPS proxy, with AccessControl roles: a timelock whose proposer, executor and canceller is a Safe holds `DEFAULT_ADMIN_ROLE`; the Safe holds `GUARDIAN_ROLE`, who can pause the claims, or freeze one key's for a time, at once), `ZilToken.sol` and the Groth16 verifier, with their Foundry tests |
+| [`contracts/`](contracts/) | `L1Escrow_v1.sol`, the escrow as deployed, and `L1Escrow_v2.sol`, its upgrade, which adds the guardian's `claimFor` for EVM accounts such as exchanges' (UUPS proxy, with AccessControl roles: a timelock whose proposer, executor and canceller is a Safe holds `DEFAULT_ADMIN_ROLE`; the Safe holds `GUARDIAN_ROLE`, who can pause the claims, or freeze one key's for a time, at once), `ZilToken.sol` and the Groth16 verifier, with their Foundry tests |
 | [`scripts/`](scripts/) | every script prints its usage and settings with `-h`; `deploy.sh` (timelock, escrow and token), `verify.sh` (their source on Etherscan and Sourcify), `upgrade.sh` (a new escrow implementation: dry run on a fork, deployment, verification), `governance.sh` (the Safe's timelock calls: the root, corrections, unpausing, upgrades, new holders of the timelock's roles or a new timelock as admin; and its calls as guardian: pausing, freezing one key), `rehearse.sh` (everything end to end on anvil or a mainnet fork) |
 | [`relayer/`](relayer/README.md) | the relayer: validates claims, queues them while gas is above its ceiling, and sends them in batches through Multicall3; it also serves the claim app |
 | [`app/`](app/README.md) | the Flutter claim app |

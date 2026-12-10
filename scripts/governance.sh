@@ -5,6 +5,8 @@
 #   governance.sh schedule|execute|cancel <action> [args]   a timelock operation (actions below)
 #   governance.sh pause                                     the guardian's call: stops all claims at once
 #   governance.sh freeze <account>                          the guardian's call: stops one key's claims at once
+#   governance.sh claim-for <address|file>...               the guardian's call: claims for EVM accounts, each paid
+#                                                           to its own address (escrow VERSION 2)
 #   governance.sh accept-admin                              the call of a pending admin that is not a timelock
 #   governance.sh -h                                        this help
 #
@@ -28,6 +30,19 @@
 # again whenever a freeze ran out, it could block any holder's claims for good on its own. With one freeze per
 # correction, the guardian alone can block a key for FREEZE_WINDOW at most; anything longer is a correction, scheduled
 # in public through the timelock.
+#
+# claim-for is the guardian's call too (VERSION 2 of the escrow): it claims for EVM accounts whose holders asked for
+# it, e.g. exchanges that do not claim themselves, and pays each its entitlement at its own address, as if it had
+# claimed directly. The guardian chooses when, never to whom. Its arguments are 0x… addresses, or files that list one
+# address a line (# starts a comment). Each address's leaf (its amount and Merkle proof) is looked up in LIST, whose
+# root must be the escrow's. Addresses that cannot be paid now are left out, with the reason: claimed (or corrected
+# to 0), frozen, or not in the list and without a correction. The rest go out in Safe transactions of BATCH addresses
+# each [100], one claimFor call each; each is estimated, and refused if it needs more than MAX_GAS [14000000], which
+# leaves room for the Safe's own gas under Ethereum's limit of 16,777,216 gas per transaction (EIP-7825): lower
+# BATCH then. An address that has claimed or been frozen by the time a transaction is mined is skipped there
+# (ClaimSkipped), the others are still paid. ONLY FOR EVM ACCOUNTS whose holder uses the same key on Ethereum: the
+# 0x… form of a legacy (zil1…) account has no Ethereum key, the ZIL paid to it would be lost, and neither the escrow
+# nor this script can tell the two apart. A zil1… address is refused: a legacy account claims with the ZKP app.
 #
 # Who governs, and how it changes. The operations go to the escrow's admin as the chain says now (defaultAdmin), which
 # must be a timelock; the deployment's timelock only until the admin moves. They are sent by SAFE (below): the
@@ -121,6 +136,8 @@
 # files (a directory, as zil-snapshot merkle or fetch writes it) or as the list itself (snapshot.csv); ZIL_SNAPSHOT,
 # the binary that reads it and turns addresses into keys [../snapshot/target/release/zil-snapshot, built with cargo
 # build --release in snapshot/].
+# For claim-for: LIST and ZIL_SNAPSHOT as for set-entitlement; BATCH, the addresses per Safe transaction [100];
+# MAX_GAS, the most gas one claimFor call may need [14000000].
 # Output: without SEND_KEY or UNLOCKED it prints, as JSON, the transaction for the Safe: chainId and safe (the
 # sender, to check that it is the right Safe on the right chain), and to, value and data, which are what to enter in the Safe app; call
 # (what the timelock will call) and operationId are for information. A frozen lowering is one Safe transaction of two
@@ -134,9 +151,9 @@ usage() { echo "governance.sh: $*. governance.sh -h for help" >&2; exit 2; }
 case "${1:-}" in
   -h | --help | help) help; exit 0 ;;
   '') help >&2; exit 2 ;;
-  pause | freeze | accept-admin) ;;
+  pause | freeze | accept-admin | claim-for) ;;
   schedule | execute | cancel) [ $# -ge 2 ] || usage "$1 needs an action: $1 <action> [args] (the actions are listed in governance.sh -h)" ;;
-  *) usage "unknown command $1: schedule, execute or cancel <action>, or pause, freeze or accept-admin" ;;
+  *) usage "unknown command $1: schedule, execute or cancel <action>, or pause, freeze, claim-for or accept-admin" ;;
 esac
 [ -n "${RPC:-}" ] || { echo "governance.sh: RPC is required (governance.sh -h lists the settings)" >&2; exit 2; }
 DEPLOYMENT=${DEPLOYMENT:-deployment.json}
@@ -198,6 +215,15 @@ holds() {   # <role> <account>: whether the account holds the role (ROLE and ROL
   [ "$(cast call --rpc-url "$RPC" "$ROLE_AT" 'hasRole(bytes32,address)(bool)' "$ROLE" "$2")" = true ]
 }
 escrow_call() { cast call --rpc-url "$RPC" "$ESCROW" "$@" | cut -d' ' -f1; }
+lc() { echo "$1" | tr 'A-F' 'a-f'; }
+add() {   # <a> <b>: a + b, for decimal amounts beyond bash's 64-bit arithmetic, digit by digit
+  local a=$1 b=$2 sum= carry=0 d
+  while [ -n "$a$b" ] || [ $carry != 0 ]; do
+    d=$(( ${a: -1:1}0 / 10 + ${b: -1:1}0 / 10 + carry ))
+    sum=$((d % 10))$sum carry=$((d / 10)) a=${a%?} b=${b%?}
+  done
+  echo "${sum:-0}"
+}
 word() { cast abi-encode 'f(uint256)' "$1"; }   # an amount as cast reads it (decimal, hex, 1e21), as one 32-byte word
 dec() { cast to-dec "$(word "$1")"; }           # the same amount in decimal
 below() {   # <a> <b>: a < b, for amounts beyond bash's 64-bit arithmetic (decimal strings, compared by length first)
@@ -317,6 +343,95 @@ case $1 in
     direct "$SAFE" "$(cast calldata 'freeze(bytes32)' "$KEY")"
     echo "freeze: $KEY frozen until $(date -u -d "@$(escrow_call 'frozenUntil(bytes32)(uint64)' "$KEY")" '+%Y-%m-%d %H:%M UTC')"
     exit 0 ;;
+  claim-for)   # the Safe as guardian, for EVM accounts
+    [ $# -ge 2 ] || usage "claim-for takes one or more addresses or files of addresses: claim-for <address|file>..."
+    shift
+    [ "$(escrow_call 'VERSION()(uint64)' 2>/dev/null || echo 1)" -ge 2 ] \
+      || die "the escrow's implementation has no claimFor (VERSION $(escrow_call 'VERSION()(uint64)' 2>/dev/null || echo ?)): upgrade it to L1Escrow_v2 first (upgrade.sh -h)"
+    need_guardian
+    [ "$(escrow_call 'root()(bytes32)')" != 0x0000000000000000000000000000000000000000000000000000000000000000 ] \
+      || die "the escrow has no root yet: nothing can be claimed"
+    [ "$(escrow_call 'paused()(bool)')" = false ] || die "the escrow is paused: claimFor would revert (EnforcedPause)"
+    [ -n "${LIST:-}" ] || die "LIST is needed for claim-for: each address's leaf is looked up in the migration list"
+    BATCH=${BATCH:-100} MAX_GAS=${MAX_GAS:-14000000}
+    [[ $BATCH =~ ^[1-9][0-9]*$ ]] || die "BATCH is a number of addresses per Safe transaction, not $BATCH"
+    [[ $MAX_GAS =~ ^[1-9][0-9]*$ ]] || die "MAX_GAS is an amount of gas, not $MAX_GAS"
+    ADDRS=()
+    for arg in "$@"; do
+      if [ -f "$arg" ]; then
+        while read -r line; do
+          line=${line%%#*} line=${line//[[:space:]]/}
+          [ -z "$line" ] || ADDRS+=("$line")
+        done <"$arg"
+      else
+        ADDRS+=("$arg")
+      fi
+    done
+    [ ${#ADDRS[@]} -gt 0 ] || die "claim-for: no addresses in $*"
+    echo "WARNING: claim-for pays each address its entitlement at the same address on Ethereum. Only for EVM accounts whose holder asked for it and uses the same key on Ethereum: the 0x… form of a legacy (zil1…) account has no Ethereum key, and the ZIL paid to it would be lost" >&2
+    NOW=$(cast block --rpc-url "$RPC" -f timestamp latest)
+    SEEN=" " PAY_ACCOUNTS=() PAY_LEAVES=() PAY_PROOFS=() PAY_AMOUNTS=() LEFT_OUT=0
+    for a in "${ADDRS[@]}"; do
+      [[ ! $a =~ ^zil1 ]] || die "$a is a legacy (zil1…) account: it has no Ethereum key to be paid at; its holder claims with the ZKP app"
+      [[ ! $a =~ ^0x[0-9a-fA-F]{64}$ ]] || die "$a is a key: claim-for needs the account's address, which it pays"
+      is_address "$a" "<address>"
+      lowered=$(lc "$a")
+      if [[ $SEEN == *" $lowered "* ]]; then echo "left out: $a is listed twice" >&2; continue; fi
+      SEEN+="$lowered "
+      key=$(cast keccak "$a")
+      until=$(escrow_call 'frozenUntil(bytes32)(uint64)' "$key")
+      if [ "$until" -gt "$NOW" ]; then
+        echo "left out: $a is frozen until $(when "$until")" >&2; LEFT_OUT=$((LEFT_OUT + 1)); continue
+      fi
+      override=$(cast call --rpc-url "$RPC" "$ESCROW" 'overrideOf(bytes32)(uint256,bool)' "$key")
+      if [ "$(echo "$override" | sed -n 2p)" = true ]; then
+        amount=$(echo "$override" | sed -n 1p | cut -d' ' -f1) LEAF=0 PROOF='[]'
+        [ "$amount" != 0 ] || { echo "left out: $a has claimed (or is corrected to 0)" >&2; LEFT_OUT=$((LEFT_OUT + 1)); continue; }
+      else
+        list_leaf "$key"
+        [ "$LEAF" != 0 ] || { echo "left out: $a is not in the list and has no correction: nothing to claim" >&2; LEFT_OUT=$((LEFT_OUT + 1)); continue; }
+        amount=$(cast call --rpc-url "$RPC" "$ESCROW" 'claimable(bytes32,uint256,bytes32[])(uint256)' "$key" "$LEAF" "$PROOF" | cut -d' ' -f1)
+        [ "$(word "$amount")" = "$(word "$LEAF")" ] || die "the leaf of $a in $LIST is not in the escrow's list: is LIST the list whose root the escrow holds?"
+      fi
+      echo "claim-for: $a, $(zil "$amount")" >&2
+      PAY_ACCOUNTS+=("$a") PAY_LEAVES+=("$LEAF") PAY_PROOFS+=("$PROOF") PAY_AMOUNTS+=("$amount")
+    done
+    N=${#PAY_ACCOUNTS[@]}
+    [ "$N" -gt 0 ] || die "claim-for: none of the $((${#ADDRS[@]})) addresses has anything to claim now"
+    TXS=()
+    for ((start = 0; start < N; start += BATCH)); do
+      end=$((start + BATCH < N ? start + BATCH : N))
+      accounts=$(IFS=,; echo "[${PAY_ACCOUNTS[*]:start:end-start}]")
+      leaves=$(IFS=,; echo "[${PAY_LEAVES[*]:start:end-start}]")
+      proofs=$(IFS=,; echo "[${PAY_PROOFS[*]:start:end-start}]")
+      total=0
+      for ((i = start; i < end; i++)); do total=$(add "$total" "${PAY_AMOUNTS[i]}"); done
+      data=$(cast calldata 'claimFor(address[],uint256[],bytes32[][])' "$accounts" "$leaves" "$proofs")
+      gas=$(cast estimate --rpc-url "$RPC" --from "$SAFE" "$ESCROW" "$data" 2>&1) \
+        || die "claimFor of addresses $((start + 1)) to $end would revert: $(echo "$gas" | tail -1)"
+      [ "$gas" -le "$MAX_GAS" ] \
+        || die "claimFor of addresses $((start + 1)) to $end needs $gas gas, more than MAX_GAS $MAX_GAS: lower BATCH (now $BATCH)"
+      echo "transaction $((start / BATCH + 1)): addresses $((start + 1)) to $end, $(zil "$total"), about $gas gas" >&2
+      TXS+=("$(jq -n --arg to "$ESCROW" --arg data "$data" --argjson n $((end - start)) --arg total "$total" \
+        '{to: $to, value: "0", data: $data, accounts: $n, total: $total}')")
+    done
+    echo "claim-for: $N addresses in ${#TXS[@]} Safe transaction(s); $LEFT_OUT left out" >&2
+    if [ -n "${SEND_KEY:-}" ] || [ "${UNLOCKED:-0}" = 1 ]; then
+      [ -z "${SEND_KEY:-}" ] || sender_is "$SAFE"
+      for tx in "${TXS[@]}"; do
+        if [ -n "${SEND_KEY:-}" ]; then
+          cast send -q --rpc-url "$RPC" --private-key "$SEND_KEY" "$ESCROW" "$(echo "$tx" | jq -r .data)"
+        else
+          cast send -q --rpc-url "$RPC" --unlocked --from "$SAFE" "$ESCROW" "$(echo "$tx" | jq -r .data)"
+        fi
+      done
+      echo "claim-for: outstanding $(zil "$(escrow_call 'outstanding()(uint256)')")"
+    else
+      printf '%s\n' "${TXS[@]}" | jq -s --arg safe "$SAFE" --argjson chainId "$CHAIN" \
+        '{note: "one Safe transaction per entry of transactions, from safe (the guardian) on this chain, each on its own: enter its to, value and data in the Safe app; accounts and total (in wei) are for information",
+          chainId: $chainId, safe: $safe, transactions: .}'
+    fi
+    exit 0 ;;
   accept-admin)   # a pending admin that is not a timelock
     [ $# = 1 ] || usage "accept-admin takes no arguments"
     PENDING=$(cast call --rpc-url "$RPC" "$ESCROW" 'pendingDefaultAdmin()(address,uint48)' | sed -n 1p)
@@ -335,7 +450,6 @@ case $ACTION in
 esac
 # the timelock the operation goes to: the escrow's admin; for accept-admin, the pending admin, a new timelock; or the
 # TIMELOCK setting, for an operation still pending on another timelock
-lc() { echo "$1" | tr 'A-F' 'a-f'; }
 DEPLOYED=$(jq -r .timelock "$DEPLOYMENT")
 MOVED= OFF_ADMIN=
 if [ "$ACTION" = accept-admin ]; then

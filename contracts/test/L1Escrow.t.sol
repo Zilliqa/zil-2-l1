@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import {L1Escrow} from "../src/L1Escrow_v1.sol";
+import {L1Escrow} from "../src/L1Escrow_v2.sol";
+import {L1Escrow as L1EscrowV1} from "../src/L1Escrow_v1.sol";
 import {ZilToken} from "../src/ZilToken.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
@@ -16,6 +17,7 @@ interface Vm {
     function chainId(uint256 newChainId) external;
     function expectRevert(bytes4 revertData) external;
     function expectRevert(bytes calldata revertData) external;
+    function expectEmit() external;
     function getNonce(address account) external view returns (uint64);
     function prank(address sender) external;
     function sign(
@@ -74,6 +76,9 @@ library TestTree {
 
 contract L1EscrowTest {
     Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    event ClaimEvent(address indexed sender, address indexed from, uint256 amount);
+    event ClaimSkipped(address indexed account, uint64 frozenUntil);
 
     uint256 private constant ACCOUNT_PRIVATE_KEY = 0xA11CE;
     address private constant ADMIN = address(0x0B0B);
@@ -912,6 +917,188 @@ contract L1EscrowTest {
     }
 
     // --- unallocated ---
+
+    // --- the guardian's claims for EVM accounts (claimFor, VERSION 2) ---
+
+    function test_versionIsTwo() public view {
+        require(escrow.VERSION() == 2, "VERSION");
+    }
+
+    /// The guardian claims for several accounts in one call: each is paid to its own address, as if it had claimed
+    /// directly, and cannot claim again.
+    function test_claimForPaysEachAccountToItsOwnAddress() public {
+        _setRoot();
+        (address[] memory accounts, uint256[] memory amounts, bytes32[][] memory proofs) = _batch2(2, 3);
+
+        vm.expectEmit();
+        emit ClaimEvent(GUARDIAN, direct, A_DIRECT);
+        vm.expectEmit();
+        emit ClaimEvent(GUARDIAN, other, A_OTHER);
+        vm.prank(GUARDIAN);
+        uint256 paid = escrow.claimFor(accounts, amounts, proofs);
+
+        require(paid == A_DIRECT + A_OTHER, "paid");
+        require(token.balanceOf(direct) == A_DIRECT && token.balanceOf(other) == A_OTHER, "paid to the accounts");
+        require(token.balanceOf(GUARDIAN) == 0, "nothing to the guardian");
+        require(escrow.outstanding() == TOTAL - A_DIRECT - A_OTHER, "outstanding");
+        (uint256 left, bool set) = escrow.overrideOf(_key(direct));
+        require(left == 0 && set, "recorded as claimed");
+        vm.prank(direct);
+        vm.expectRevert(L1Escrow.NothingToClaim.selector);
+        escrow.claim(A_DIRECT, TestTree.proof(leaves, 2));
+    }
+
+    function test_claimForIsTheGuardiansOnlyAndStopsWhenPaused() public {
+        _setRoot();
+        (address[] memory accounts, uint256[] memory amounts, bytes32[][] memory proofs) = _batch2(2, 3);
+        vm.prank(ADMIN);
+        vm.expectRevert(_notGuardian(ADMIN));
+        escrow.claimFor(accounts, amounts, proofs);
+        vm.prank(direct);
+        vm.expectRevert(_notGuardian(direct));
+        escrow.claimFor(accounts, amounts, proofs);
+
+        vm.prank(GUARDIAN);
+        escrow.pause();
+        vm.prank(GUARDIAN);
+        vm.expectRevert(PausableUpgradeable.EnforcedPause.selector);
+        escrow.claimFor(accounts, amounts, proofs);
+        require(escrow.outstanding() == TOTAL, "nothing paid");
+    }
+
+    /// An account that claimed itself first, or is frozen, is skipped without sinking the batch; the others are paid.
+    function test_claimForSkipsAClaimedAndAFrozenAccount() public {
+        _setRoot();
+        vm.prank(direct);
+        escrow.claim(A_DIRECT, TestTree.proof(leaves, 2));
+        vm.prank(GUARDIAN);
+        escrow.freeze(_key(last));
+        uint64 until = escrow.frozenUntil(_key(last));
+
+        address[] memory accounts = new address[](3);
+        uint256[] memory amounts = new uint256[](3);
+        bytes32[][] memory proofs = new bytes32[][](3);
+        (accounts[0], amounts[0], proofs[0]) = (direct, A_DIRECT, TestTree.proof(leaves, 2));
+        (accounts[1], amounts[1], proofs[1]) = (last, A_LAST, TestTree.proof(leaves, 4));
+        (accounts[2], amounts[2], proofs[2]) = (other, A_OTHER, TestTree.proof(leaves, 3));
+        vm.expectEmit();
+        emit ClaimSkipped(direct, 0);
+        vm.expectEmit();
+        emit ClaimSkipped(last, until);
+        vm.expectEmit();
+        emit ClaimEvent(GUARDIAN, other, A_OTHER);
+        vm.prank(GUARDIAN);
+        uint256 paid = escrow.claimFor(accounts, amounts, proofs);
+
+        require(paid == A_OTHER, "only the third is paid");
+        require(token.balanceOf(direct) == A_DIRECT && token.balanceOf(last) == 0, "skipped ones unchanged");
+        require(escrow.outstanding() == TOTAL - A_DIRECT - A_OTHER, "outstanding");
+        require(escrow.claimable(_key(last), A_LAST, TestTree.proof(leaves, 4)) == A_LAST, "the frozen key keeps its leaf");
+
+        vm.warp(until);
+        vm.prank(GUARDIAN);
+        escrow.claimFor(accounts, amounts, proofs);
+        require(token.balanceOf(last) == A_LAST, "paid once the freeze ends");
+    }
+
+    /// A corrected key is paid its override's amount, without a proof.
+    function test_claimForPaysACorrectionWithoutAProof() public {
+        _setRoot();
+        vm.prank(ADMIN);
+        escrow.setEntitlement(_key(other), A_OTHER, A_OTHER + 1 ether, A_OTHER, TestTree.proof(leaves, 3));
+        address[] memory accounts = new address[](1);
+        accounts[0] = other;
+        vm.prank(GUARDIAN);
+        escrow.claimFor(accounts, new uint256[](1), new bytes32[][](1));
+        require(token.balanceOf(other) == A_OTHER + 1 ether, "the corrected amount");
+    }
+
+    /// The guardian's input errors revert the whole call: a leaf that is not in the list, arrays of different
+    /// lengths, the zero address, and any claim before the root.
+    function test_claimForRevertsOnABadLeafMismatchedArraysOrNoRoot() public {
+        (address[] memory accounts, uint256[] memory amounts, bytes32[][] memory proofs) = _batch2(2, 3);
+        vm.prank(GUARDIAN);
+        vm.expectRevert(L1Escrow.RootNotSet.selector);
+        escrow.claimFor(accounts, amounts, proofs);
+
+        _setRoot();
+        amounts[1] = A_OTHER + 1;
+        vm.prank(GUARDIAN);
+        vm.expectRevert(L1Escrow.InvalidMerkleProof.selector);
+        escrow.claimFor(accounts, amounts, proofs);
+        amounts[1] = A_OTHER;
+        accounts[1] = last; // the proof is other's
+        vm.prank(GUARDIAN);
+        vm.expectRevert(L1Escrow.InvalidMerkleProof.selector);
+        escrow.claimFor(accounts, amounts, proofs);
+
+        vm.prank(GUARDIAN);
+        vm.expectRevert(L1Escrow.LengthMismatch.selector);
+        escrow.claimFor(accounts, new uint256[](1), proofs);
+        vm.prank(GUARDIAN);
+        vm.expectRevert(L1Escrow.LengthMismatch.selector);
+        escrow.claimFor(accounts, amounts, new bytes32[][](1));
+
+        accounts[1] = address(0);
+        vm.prank(GUARDIAN);
+        vm.expectRevert(L1Escrow.ZeroAddress.selector);
+        escrow.claimFor(accounts, amounts, proofs);
+        require(escrow.outstanding() == TOTAL && token.balanceOf(direct) == 0, "nothing paid");
+    }
+
+    /// The upgrade of a running VERSION 1 escrow, as deployed: its state stays, and the guardian can then claim
+    /// for its accounts.
+    function test_upgradeFromVersionOneAddsClaimFor() public {
+        L1EscrowV1 v1 = _deployV1();
+        ZilToken t = ZilToken(address(v1.TOKEN()));
+        vm.prank(ADMIN);
+        v1.setRoot(TestTree.root(leaves), TOTAL);
+        vm.prank(direct);
+        v1.claim(A_DIRECT, TestTree.proof(leaves, 2));
+        require(v1.VERSION() == 1, "VERSION 1");
+
+        L1Escrow next = new L1Escrow(IERC20(address(t)), WINDOW, FREEZE);
+        vm.prank(ADMIN);
+        v1.upgradeToAndCall(address(next), "");
+        L1Escrow v2 = L1Escrow(address(v1));
+        require(v2.VERSION() == 2, "VERSION 2");
+        require(v2.root() == TestTree.root(leaves) && v2.outstanding() == TOTAL - A_DIRECT, "state kept");
+
+        (address[] memory accounts, uint256[] memory amounts, bytes32[][] memory proofs) = _batch2(2, 3);
+        vm.prank(GUARDIAN);
+        uint256 paid = v2.claimFor(accounts, amounts, proofs);
+        require(paid == A_OTHER, "the claimed account is skipped, the other paid");
+        require(t.balanceOf(other) == A_OTHER && t.balanceOf(direct) == A_DIRECT, "balances");
+    }
+
+    /// Two accounts of the test list, by their leaf indexes, with their amounts and proofs.
+    function _batch2(uint256 i, uint256 j)
+        private
+        view
+        returns (address[] memory accounts, uint256[] memory amounts, bytes32[][] memory proofs)
+    {
+        address[5] memory byIndex = [account, SOURCE, direct, other, last];
+        uint256[5] memory amountByIndex = [A_ACCOUNT, A_SOURCE, A_DIRECT, A_OTHER, A_LAST];
+        accounts = new address[](2);
+        amounts = new uint256[](2);
+        proofs = new bytes32[][](2);
+        (accounts[0], amounts[0], proofs[0]) = (byIndex[i], amountByIndex[i], TestTree.proof(leaves, i));
+        (accounts[1], amounts[1], proofs[1]) = (byIndex[j], amountByIndex[j], TestTree.proof(leaves, j));
+    }
+
+    /// Deploys VERSION 1, as on mainnet, like _deploy.
+    function _deployV1() private returns (L1EscrowV1) {
+        uint64 nonce = vm.getNonce(address(this));
+        address predictedToken = _create(address(this), nonce + 2);
+        L1EscrowV1 implementation = new L1EscrowV1(IERC20(predictedToken), WINDOW, FREEZE);
+        ERC1967Proxy proxy = new ERC1967Proxy(
+            address(implementation),
+            abi.encodeCall(L1EscrowV1.initialize, (ADMIN, GUARDIAN))
+        );
+        ZilToken t = new ZilToken(address(proxy));
+        require(address(t) == predictedToken, "token address prediction");
+        return L1EscrowV1(address(proxy));
+    }
 
     function test_sweepUnallocatedNeverTouchesWhatIsOwed() public {
         _setRoot();

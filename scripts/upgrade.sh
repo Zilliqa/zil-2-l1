@@ -29,7 +29,8 @@
 #   SAFE           the guardian whose role the dry run compares [the deployment's Safe]; set it as for governance.sh
 #                  once the guardian role has moved
 #   DEPLOYER_KEY   for deploy: the key that pays for the implementation's deployment (has no role)
-#   CONTRACT       for deploy: the implementation, path:name in contracts/ [src/L1Escrow_v1.sol:L1Escrow]
+#   CONTRACT       for deploy: the implementation, path:name in contracts/ [src/L1Escrow_v2.sol:L1Escrow, which adds
+#                  the guardian's claimFor to the deployed src/L1Escrow_v1.sol]
 #   CLAIM_WINDOW, FREEZE_WINDOW
 #                  for deploy: the new implementation's immutables [the deployment's claimWindow, freezeWindow]
 #   KEYS           account keys (keccak256 of the address, space-separated) whose override and freeze the dry run
@@ -163,7 +164,7 @@ case $1 in
 
   deploy)
     : "${DEPLOYER_KEY:?DEPLOYER_KEY is required}"
-    CONTRACT=${CONTRACT:-src/L1Escrow_v1.sol:L1Escrow}
+    CONTRACT=${CONTRACT:-src/L1Escrow_v2.sol:L1Escrow}
     CLAIM_WINDOW=${CLAIM_WINDOW:-$(get claimWindow)} FREEZE_WINDOW=${FREEZE_WINDOW:-$(get freezeWindow)}
     ARGS=("$TOKEN" "$CLAIM_WINDOW" "$FREEZE_WINDOW")
     ENCODED=$(cast abi-encode 'constructor(address,uint64,uint64)' "${ARGS[@]}")

@@ -21,9 +21,11 @@
 #      and go out together once it is topped up (one Multicall3 batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
 #      request of an account within 24 h; a proof that has been paid is refused without using up the allowance of the
 #      legacy account's new proof, which is paid to its destination
-#   7. an upgrade: upgrade.sh deploys a new implementation after a dry run on a fork; governance.sh refuses to schedule
-#      an upgrade to a contract that is not an implementation for this escrow; the upgrade waits for the timelock's
-#      delay, and the escrow's state reads the same afterwards
+#   7. an upgrade to L1Escrow_v2: governance.sh refuses claim-for before it; upgrade.sh deploys the new
+#      implementation after a dry run on a fork; governance.sh refuses to schedule an upgrade to a contract that is not
+#      an implementation for this escrow; the upgrade waits for the timelock's delay, and the escrow's state reads the
+#      same afterwards; then the Safe claims for two exchange accounts (claim-for, in two Safe transactions of one
+#      account each), leaving out an account that has claimed and refusing a zil1… address
 #   8. new governance: the timelock's proposer, executor and canceller roles and the guardian role move to a second
 #      Safe, the timelock staying the escrow's admin; then a new timelock becomes the escrow's admin, accepting the
 #      transfer through its own operation; governance.sh and upgrade.sh follow the escrow's admin, and refuse a
@@ -95,13 +97,18 @@ A_SOURCE_HALF=1500000000000000000000 RAISE=100000000000000000000 A_DIRECT_RAISED
 A_SOURCE_RAISE=1200000000000000000000   # above the relayer's minimum
 # the relayer's default minimum is 1000 ZIL: two claims above it, one just below
 A_RELAYED=1500000000000000000000 A_RELAYED2=1600000000000000000000 A_SMALL=999000000000000000000
+# two accounts whose holders (exchanges) have the guardian claim for them in 7b: they need no key here
+EXCHANGE1=$(cast to-check-sum-address 0x5e1a2c0b5e0a2e5b1a9c0d1e2f3a4b5c6d7e8f90)
+EXCHANGE2=$(cast to-check-sum-address 0x00000000000000000000000000000000000e8c42)
+A_EXCHANGE1=7000000000000000000000 A_EXCHANGE2=8000000000000000000000
 # the claim app's zil1 test vector, in the list as 0x…: its corrections are scheduled with the zil1 address
 VECTOR=0x680ffaeb3f8d74072d1a202d57ac8df8fada5fdf VECTOR_ZIL1=zil1dq8l46el346qwtg6yqk40tydlrad5h7lu9dq9z A_VECTOR=1234000000000000000000
 
 step "1. rehearsal list and Merkle tree"
 (cd "$SNAPSHOT" && cargo build --release --locked -q)
 ZS=$SNAPSHOT/target/release/zil-snapshot
-{ cat "$LIST"; printf '%s,%s\n' "$VECTOR" $A_VECTOR "$SIGNER" $A_SIGNER "$DIRECT" $A_DIRECT "$SOURCE" $A_SOURCE "$RELAYED" $A_RELAYED "$RELAYED2" $A_RELAYED2 "$SMALL" $A_SMALL; } \
+{ cat "$LIST"; printf '%s,%s\n' "$VECTOR" $A_VECTOR "$SIGNER" $A_SIGNER "$DIRECT" $A_DIRECT "$SOURCE" $A_SOURCE "$RELAYED" $A_RELAYED "$RELAYED2" $A_RELAYED2 "$SMALL" $A_SMALL \
+  "$EXCHANGE1" $A_EXCHANGE1 "$EXCHANGE2" $A_EXCHANGE2; } \
   > "$WORK/list.csv"
 "$ZS" merkle "$WORK/list.csv" "$WORK/merkle"
 proof() { "$ZS" proof "$1" "$WORK/list.csv"; }
@@ -491,7 +498,7 @@ submit "$SOURCE" "$TOOL_ZK2" "$DESTINATION2" | jq -e '.error.code == -32002' >/d
 echo "the relayer refuses the paid proof and pays the correction to the new proof's destination"
 GAS+=("relayer: ZK claim, a correction on a new proof|$(relayer_log | grep -o 'gas_used=[0-9]*' | tail -1 | cut -d= -f2)")
 
-step "7. upgrade: a new implementation, dry-run on a fork, through the timelock's delay"
+step "7. upgrade to L1Escrow_v2: a new implementation, dry-run on a fork, through the timelock's delay"
 TIMELOCK=$(jq -r .timelock "$DEPLOYMENT")
 ADMIN_ROLE=0x0000000000000000000000000000000000000000000000000000000000000000
 is_admin() { call "$ESCROW" 'hasRole(bytes32,address)(bool)' $ADMIN_ROLE "$1"; }
@@ -527,13 +534,14 @@ SHORT_CLAIM_IMPL=$(cd "$ROOT/contracts" && forge create --broadcast --rpc-url "$
   src/L1Escrow_v1.sol:L1Escrow --constructor-args "$TOKEN" 60 10800 | jq -r .deployedTo)
 refused_upgrade "$SHORT_CLAIM_IMPL" "6-day claim lifetime"
 echo "refused before scheduling: an upgrade to the token, and to an escrow implementation for another token"
+expect_refusal "has no claimFor (VERSION 1)" claim-for "$EXCHANGE1"
+echo "claim-for is refused while the escrow runs VERSION 1"
 OLD_IMPL=$(running)
-DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH CONFIRM=1 "$HERE/upgrade.sh" deploy >"$WORK/upgrade.log" 2>&1 \
+CONTRACT=src/L1Escrow_v2.sol:L1Escrow DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH CONFIRM=1 "$HERE/upgrade.sh" deploy >"$WORK/upgrade.log" 2>&1 \
   || { cat "$WORK/upgrade.log" >&2; fail "upgrade.sh deploy"; }
 NEW_IMPL=$(jq -r '.upgrades[-1].implementation' "$DEPLOYMENT")
 grep "dry run" "$WORK/upgrade.log"
-# the rehearsal deploys the same code again: upgrade.sh must say that this upgrade changes nothing
-grep -q "changes nothing" "$WORK/upgrade.log" || fail "upgrade.sh did not flag an implementation with the current one's code"
+grep -q "changes nothing" "$WORK/upgrade.log" && fail "upgrade.sh says that the upgrade to L1Escrow_v2 changes nothing"
 BEFORE=$(escrow_state)
 gov schedule upgrade "$NEW_IMPL" 2>/dev/null
 gov execute upgrade "$NEW_IMPL" 2>/dev/null && fail "the upgrade executed before the delay"
@@ -543,7 +551,27 @@ gov execute upgrade "$NEW_IMPL" 2>/dev/null
 [ "$(escrow_state)" = "$BEFORE" ] || fail "the escrow's state changed in the upgrade"
 "$HERE/upgrade.sh" finish "$NEW_IMPL" >/dev/null
 [ "$(jq -r '.upgrades[-1].executed' "$DEPLOYMENT")" = true ] || fail "the upgrade is not recorded as executed"
-echo "the escrow runs $NEW_IMPL (was $OLD_IMPL); its state reads the same"
+[ "$(call "$ESCROW" 'VERSION()(uint64)')" = 2 ] || fail "the escrow does not report VERSION 2 after the upgrade"
+echo "the escrow runs $NEW_IMPL (was $OLD_IMPL), VERSION 2; its state reads the same"
+
+step "7b. the Safe claims for two exchange accounts (claim-for), each paid to its own address"
+expect_refusal "is a legacy (zil1…) account" claim-for "$VECTOR_ZIL1"
+expect_refusal "is a key" claim-for "$SMALL_KEYHASH"
+printf '# exchange accounts\n%s\n%s  # second\n%s\n\n%s\n' "$EXCHANGE1" "$EXCHANGE2" "$DIRECT" "$EXCHANGE1" > "$WORK/exchanges.txt"
+OUT=$(BATCH=1 safe_tx claim-for "$WORK/exchanges.txt") || fail "claim-for: $OUT"
+echo "$OUT" | grep -q "left out: $DIRECT has claimed" || fail "claim-for did not leave out the account that has claimed: $OUT"
+echo "$OUT" | grep -q "listed twice" || fail "claim-for did not leave out the address listed twice: $OUT"
+[ "$(echo "$OUT" | sed -n '/^{/,$p' | jq '.transactions | length')" = 2 ] || fail "claim-for with BATCH=1 did not give two Safe transactions: $OUT"
+BEFORE_OUTSTANDING=$(call "$ESCROW" 'outstanding()(uint256)')
+LIST=$WORK/merkle SEND_KEY=$SAFE_KEY BATCH=1 "$HERE/governance.sh" claim-for "$WORK/exchanges.txt" >/dev/null 2>&1 || fail "claim-for was not sent"
+[ "$(balance "$EXCHANGE1")" = $A_EXCHANGE1 ] && [ "$(balance "$EXCHANGE2")" = $A_EXCHANGE2 ] || fail "the exchange accounts were not paid"
+[ "$(balance "$SAFE")" = 0 ] || fail "claim-for paid the Safe"
+[ "$(call "$ESCROW" 'outstanding()(uint256)')" = "$(cast to-dec "$(cast abi-encode 'f(uint256)' "$(python3 -c "print($BEFORE_OUTSTANDING - $A_EXCHANGE1 - $A_EXCHANGE2)")")")" ] \
+  || fail "outstanding did not fall by the two payouts"
+expect_refusal "none of the" claim-for "$EXCHANGE1"
+LIST=$WORK/merkle SEND_KEY=$SIGNER_KEY "$HERE/governance.sh" claim-for "$EXCHANGE1" >/dev/null 2>&1 && fail "claim-for was sent from a key that is not the Safe's"
+echo "$OUT" | grep '^transaction '
+echo "both exchange accounts paid to their own addresses ($(cast to-unit $A_EXCHANGE1 ether) and $(cast to-unit $A_EXCHANGE2 ether) ZIL); the claimed account left out; a zil1… address and a key refused"
 
 step "8a. new governance on the same timelock: its roles and the guardian role move to a second Safe"
 NEW_SAFE_KEY=0xdbda1821b80551c9d65939329250298aa3472ba22feea921c0cf5d620ea67b97   # anvil's account 8
