@@ -16,7 +16,7 @@ For each incoming `zil_sendTransaction` request:
 
 The worker (`worker::spawn_worker`):
 
-1. **Waits** — while the escrow is paused (`paused()`) or the latest base fee is above `--max-fee-per-gas` (the ceiling), claims stay in the queue; both are read every `--gas-poll-secs`.
+1. **Waits** — while the escrow is paused (`paused()`) or the latest base fee is above `--max-fee-per-gas` (the ceiling), claims stay in the queue; both are read every `--gas-poll-secs`. After the simulation, a batch also waits until the relayer's balance pays for its gas limit at the ceiling (the node refuses a transaction its sender's balance does not cover at its `maxFeePerGas`, whatever the base fee); it then checks the pause and the base fee and simulates again. The balance is read every `--gas-poll-secs` too, and the relayer logs a warning while it waits.
 2. **Batches** — up to `--batch-size` accounts' queued claims, including those that arrived during the wait; one claim per account, a later claim of an account replacing its earlier one (which would pass its own simulation but revert inside the batch).
 3. **Simulates** each claim with `eth_estimateGas`; a failure drops it.
 4. **Sends** one type-2 transaction: the claim itself if it is alone, else Multicall3's `aggregate3` with `allowFailure`, so a claim that reverts does not sink the others. `maxFeePerGas` is the ceiling, the tip `--max-priority-fee-per-gas`. The gas limit is the sum of the claims' estimates plus 20%, so no claim runs out of gas inside the batch.
@@ -50,7 +50,7 @@ All flags can also be supplied via environment variables.
 | `--max-priority-fee-per-gas` | `MAX_PRIORITY_FEE_PER_GAS` | the tip in wei, capped at the ceiling (default 0.1 gwei) |
 | `--batch-size` | `BATCH_SIZE` | claims per transaction (default 20) |
 | `--multicall` | `MULTICALL` | Multicall3 (default `0xcA11bde05977b3631167028862bE2a173976CA11`); without code there every claim goes out alone |
-| `--gas-poll-secs` | `GAS_POLL_SECS` | seconds between checks of the pause and the base fee while claims wait (default 12, at least 1) |
+| `--gas-poll-secs` | `GAS_POLL_SECS` | seconds between checks of the pause, the base fee and the balance while claims wait (default 12, at least 1) |
 
 ## Lifecycle
 
