@@ -4,7 +4,10 @@
 
     accounts.py --out DIR            writes DIR/testing.csv (the test list) and DIR/components.tsv; with
                                      --base-list <snapshot.csv> [--base-components <components.tsv>] they start with
-                                     that list (e.g. the compilation chosen in #38)
+                                     that list (e.g. the compilation chosen in #38); with --base-merkle DIR they
+                                     start with the list whose Merkle files are in DIR (shards/ and components/, as
+                                     zil-snapshot merkle writes them, e.g. app/merkle): its entries that are test
+                                     accounts are replaced, so injecting the accounts again changes nothing
     accounts.py --doc TESTING.md     rewrites the accounts table between the markers in TESTING.md
     accounts.py --check TESTING.md   fails if that table is not what --doc would write
 
@@ -252,11 +255,51 @@ def load():
     return rows
 
 
-def write_list(rows, out: Path, base_list: Path = None, base_components: Path = None):
+def read_merkle(merkle: Path, skip: set):
+    """The list whose Merkle files are in MERKLE, as snapshot.csv and components.tsv text (keyed, without addresses;
+    only the entries with a breakdown have a components row), leaving out the keys in SKIP."""
+    shards = sorted((merkle / "shards").glob("*.csv"))
+    if len(shards) != 4096:
+        sys.exit(f"{merkle}/shards: {len(shards)} files, expected 4096")
+    entries, dropped, total = [], 0, 0
+    for shard in shards:
+        for line in shard.read_text().splitlines():
+            if not line.strip():
+                continue
+            key, amount = line.split(",")
+            if key.lower() in skip:
+                dropped += 1
+                continue
+            entries.append(f"{key},{amount}\n")
+            total += int(amount)
+    header = "key\taddress\t" + "\t".join(SOURCES) + "\ttotal\n"
+    components = [header]
+    for shard in sorted((merkle / "components").glob("*.csv")):
+        for line in shard.read_text().splitlines():
+            if not line.strip():
+                continue
+            key, *parts = line.split(",")
+            if len(parts) != len(SOURCES):
+                sys.exit(f"{shard}: {line!r}: expected the key and {len(SOURCES)} amounts")
+            if key.lower() in skip:
+                continue
+            components.append(f"{key}\t-\t" + "\t".join(parts) + f"\t{sum(int(v) for v in parts)}\n")
+    print(f"{len(entries)} entries, {Decimal(total) / 10**18} ZIL ({total} wei), {len(components) - 1} with a breakdown,"
+          f" from {merkle}"
+          + (f", {dropped} test accounts replaced" if dropped else ""), file=sys.stderr)
+    return "# the list of " + str(merkle) + "\n" + "".join(entries), "".join(components)
+
+
+def write_list(rows, out: Path, base_list: Path = None, base_components: Path = None, base_merkle: Path = None):
     out.mkdir(parents=True, exist_ok=True)
     listed = [r for r in rows if "wei" in r]
+    if base_merkle:
+        # read it all before writing: OUT may be where it came from
+        base_text, base_comp_text = read_merkle(base_merkle, {"0x" + keccak256(r["addr"]).hex() for r in listed})
     with open(out / "testing.csv", "w") as f:
-        if base_list:
+        if base_merkle:
+            f.write(base_text)
+        elif base_list:
             text = base_list.read_text()
             f.write(text if text.endswith("\n") or not text else text + "\n")
         f.write("# the Sepolia test accounts (app/tool/testing/accounts.tsv): public keys, never for mainnet\n")
@@ -264,7 +307,9 @@ def write_list(rows, out: Path, base_list: Path = None, base_components: Path = 
             f.write(f"{r['shown']},{r['wei']}\n")
     with open(out / "components.tsv", "w") as f:
         header = "key\taddress\t" + "\t".join(SOURCES) + "\ttotal\n"
-        if base_components:
+        if base_merkle:
+            f.write(base_comp_text)
+        elif base_components:
             lines = base_components.read_text().splitlines(keepends=True)
             if not lines or lines[0].rstrip("\n") + "\n" != header:
                 sys.exit(f"{base_components}: unexpected header")
@@ -276,7 +321,7 @@ def write_list(rows, out: Path, base_list: Path = None, base_components: Path = 
             parts = "\t".join(str(r["parts"][s]) for s in SOURCES)
             f.write(f"{key}\t0x{r['addr'].hex()}\t{parts}\t{r['wei']}\n")
     total = sum(r["wei"] for r in listed)
-    print(f"{len(listed)} test accounts, {Decimal(total) / 10**18} ZIL -> {out}/testing.csv, {out}/components.tsv",
+    print(f"{len(listed)} test accounts, {Decimal(total) / 10**18} ZIL ({total} wei) -> {out}/testing.csv, {out}/components.tsv",
           file=sys.stderr)
 
 
@@ -327,6 +372,8 @@ def main():
     ap.add_argument("--out", type=Path, help="write testing.csv and components.tsv into this directory")
     ap.add_argument("--base-list", type=Path, help="a snapshot.csv the test list starts with")
     ap.add_argument("--base-components", type=Path, help="that list's components.tsv")
+    ap.add_argument("--base-merkle", type=Path,
+                    help="instead, a directory of Merkle files (shards/, components/) whose list the test list starts with")
     ap.add_argument("--doc", type=Path, help="rewrite the accounts table in this TESTING.md")
     ap.add_argument("--check", type=Path, help="fail if this TESTING.md's accounts table is out of date")
     a = ap.parse_args()
@@ -334,9 +381,11 @@ def main():
         ap.error("nothing to do: give --out, --doc or --check")
     if a.base_components and not a.base_list:
         ap.error("--base-components needs --base-list")
+    if a.base_merkle and a.base_list:
+        ap.error("--base-merkle and --base-list are exclusive")
     rows = load()
     if a.out:
-        write_list(rows, a.out, a.base_list, a.base_components)
+        write_list(rows, a.out, a.base_list, a.base_components, a.base_merkle)
     if a.doc:
         a.doc.write_text(doc_with_table(a.doc, rows))
     if a.check:

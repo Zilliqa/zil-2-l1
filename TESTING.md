@@ -55,6 +55,9 @@ claim page shows a breakdown for every row with more than a balance.
   ```bash
   python3 app/tool/testing/accounts.py --out /tmp/test-list    # --base-list <snapshot.csv> --base-components <components.tsv>
   LIST=/tmp/test-list/testing.csv COMPONENTS=/tmp/test-list/components.tsv app/tool/mock_merkle.sh
+  # or append the accounts to the list whose Merkle files are already in app/merkle (e.g. generated off-line; test
+  # accounts already there are replaced, not added twice), or to LIST=<snapshot.csv> [COMPONENTS=<components.tsv>]
+  TESTING=1 app/tool/mock_merkle.sh
   scripts/governance.sh schedule set-root app/merkle/root.json  # #57, then execute after the delay; restart the relayer
   git add app/merkle                                            # the files pages.yaml bundles
   ```

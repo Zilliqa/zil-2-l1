@@ -14,7 +14,8 @@ name: Pages
 # (top.txt, root.json, shards/<prefix>.csv and components/<prefix>.csv), e.g. for the Sepolia test list:
 #   python3 app/tool/testing/accounts.py --out /tmp/test-list    # --base-list <snapshot.csv> --base-components <...>
 #   LIST=/tmp/test-list/testing.csv COMPONENTS=/tmp/test-list/components.tsv app/tool/mock_merkle.sh
-# or, for the published list, zil-snapshot merkle <snapshot.csv> app/merkle --components <components.tsv>. The job
+# or, for the published list, zil-snapshot merkle <snapshot.csv> app/merkle --components <components.tsv>; then
+# TESTING=1 app/tool/mock_merkle.sh appends the Sepolia test accounts to the list in app/merkle. The job
 # fails without them, and prints the bundled root.json. An app built with another list's files refuses every lookup.
 #
 # Settings > Pages > Source must be "GitHub Actions", and its custom domain claim.zilliqa.com (a CNAME record to
