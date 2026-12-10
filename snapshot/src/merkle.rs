@@ -878,12 +878,12 @@ mod tests {
     fn matches_the_solidity_fixture() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/test/fixtures/merkle.json");
         let fixture: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let list: Vec<list::Entry> = fixture["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| list::Entry { key: list::key_of(e["account"].as_str().unwrap()).unwrap(), amount: U256::from_str(e["amount"].as_str().unwrap()).unwrap() })
-            .collect();
+        let entry = |e: &serde_json::Value, id: &str| list::Entry {
+            key: list::key_of(e[id].as_str().unwrap()).unwrap(),
+            amount: U256::from_str(e["amount"].as_str().unwrap()).unwrap(),
+        };
+        let mut list: Vec<list::Entry> = fixture["entries"].as_array().unwrap().iter().map(|e| entry(e, "account")).collect();
+        list.extend(fixture["fill"].as_array().unwrap().iter().map(|e| entry(e, "key")));
         let tree = Tree::build(&list).unwrap();
         assert_eq!(tree.root.to_string(), fixture["root"].as_str().unwrap(), "regenerate with: cargo test -- --ignored write_solidity_fixture");
         for (e, f) in list.iter().zip(fixture["entries"].as_array().unwrap()) {
@@ -908,20 +908,48 @@ mod tests {
         let mut rows: Vec<(String, String)> =
             accounts.iter().enumerate().map(|(i, a)| (a.to_string(), format!("{}000000000000000000000", i + 1))).collect();
         rows.extend((0..5u64).map(|i| (format!("0xabc{i:061x}"), format!("{}", 1_000_000 + i))));
-        let list: Vec<list::Entry> =
-            rows.iter().map(|(a, n)| list::Entry { key: list::key_of(a).unwrap(), amount: U256::from_str(n).unwrap() }).collect();
+        // two more shards of raw keys, of 11 and 342 leaves: with the shards above, their leaves' proofs have every
+        // length the escrow can meet, 12 (a leaf alone in its shard) to 21 (9 hashes in a shard of 257 to 512 leaves),
+        // the last leaves of a level moving up without a sibling. One leaf of each length is an entry with its proof,
+        // the others are filler, listed without one.
+        let fill: Vec<(String, String)> = (0..11u64)
+            .map(|i| (format!("0xdef{i:061x}"), format!("{}", 2_000_000 + i)))
+            .chain((0..342u64).map(|i| (format!("0x123{i:061x}"), format!("{}", 3_000_000 + i))))
+            .collect();
+        let entry = |(a, n): &(String, String)| list::Entry { key: list::key_of(a).unwrap(), amount: U256::from_str(n).unwrap() };
+        let list: Vec<list::Entry> = rows.iter().chain(&fill).map(entry).collect();
         let tree = Tree::build(&list).unwrap();
+        let proof_of = |key: &B256| tree.proof(key).unwrap().1;
+        let mut lengths: Vec<usize> = rows.iter().map(|r| proof_of(&entry(r).key).len()).collect();
+        let (mut fill_rows, mut with_proof) = (Vec::new(), Vec::new());
+        for r in &fill {
+            let len = proof_of(&entry(r).key).len();
+            if lengths.contains(&len) {
+                fill_rows.push(r);
+            } else {
+                lengths.push(len);
+                with_proof.push(r);
+            }
+        }
+        lengths.sort();
+        assert_eq!(lengths.iter().copied().collect::<std::collections::BTreeSet<_>>(), (12..=21).collect(), "a proof length is missing");
+        assert!(rows[..5].iter().all(|r| tree.shards[shard_of(&entry(r).key)].len() == 1), "an address shares its shard");
         let entries: Vec<serde_json::Value> = rows
             .iter()
-            .zip(&list)
-            .map(|((a, n), e)| {
+            .chain(with_proof)
+            .map(|r| {
+                let e = entry(r);
                 serde_json::json!({
-                    "account": a, "key": e.key.to_string(), "amount": n,
-                    "proof": tree.proof(&e.key).unwrap().1.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                    "account": r.0, "key": e.key.to_string(), "amount": r.1,
+                    "proof": proof_of(&e.key).iter().map(|p| p.to_string()).collect::<Vec<_>>(),
                 })
             })
             .collect();
-        let fixture = serde_json::json!({"root": tree.root.to_string(), "total": tree.total.to_string(), "entries": entries});
+        let fill_json: Vec<serde_json::Value> =
+            fill_rows.iter().map(|(k, n)| serde_json::json!({"key": entry(&(k.clone(), n.clone())).key.to_string(), "amount": n})).collect();
+        let fixture = serde_json::json!({
+            "root": tree.root.to_string(), "total": tree.total.to_string(), "entries": entries, "fill": fill_json,
+        });
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/test/fixtures/merkle.json");
         std::fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
         std::fs::write(path, serde_json::to_string_pretty(&fixture).unwrap() + "\n").unwrap();

@@ -34,7 +34,7 @@ Map<String, dynamic> _fixture() =>
 /// The published files of the fixture's list, as `zil-snapshot merkle` writes them.
 ({Map<String, String> shards, String top}) _publish(Map<String, dynamic> fixture) {
   final rows = <int, List<(Uint8List, BigInt)>>{};
-  for (final e in fixture['entries'] as List) {
+  for (final e in [...fixture['entries'] as List, ...fixture['fill'] as List]) {
     final key = MerkleProof.fromHex(e['key'] as String);
     rows.putIfAbsent(MerkleProof.shardOf(key), () => []).add((key, BigInt.parse(e['amount'] as String)));
   }

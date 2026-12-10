@@ -27,6 +27,7 @@ interface Vm {
     function readFile(string calldata path) external view returns (string memory);
     function parseJsonBytes32(string calldata json, string calldata key) external pure returns (bytes32);
     function parseJsonBytes32Array(string calldata json, string calldata key) external pure returns (bytes32[] memory);
+    function keyExistsJson(string calldata json, string calldata key) external view returns (bool);
     function parseJsonString(string calldata json, string calldata key) external pure returns (string memory);
     function parseJsonAddress(string calldata json, string calldata key) external pure returns (address);
     function parseUint(string calldata value) external pure returns (uint256);
@@ -942,21 +943,26 @@ contract L1EscrowTest {
     // --- the tree zil-snapshot builds ---
 
     /// snapshot/src/merkle.rs writes test/fixtures/merkle.json and checks it in its own tests: the escrow must accept
-    /// the proofs of the two-level sharded tree, including the 12 hashes above the shard and zero (empty) shard roots.
+    /// the proofs of the two-level sharded tree, including the 12 hashes above the shard and zero (empty) shard roots,
+    /// of every length a proof can have: 12 hashes (a leaf alone in its shard) to 21 (9 within a shard of 257 to 512
+    /// leaves), including leaves that moved up a level without a sibling.
     function test_acceptsTheProofsOfTheSnapshotTool() public {
         string memory json = vm.readFile(string.concat(vm.projectRoot(), "/test/fixtures/merkle.json"));
         L1Escrow e = _deploy();
         vm.prank(ADMIN);
         e.setRoot(vm.parseJsonBytes32(json, ".root"), vm.parseUint(vm.parseJsonString(json, ".total")));
 
-        for (uint256 i; i < 10; ++i) {
+        uint256 lengths; // bit n: a proof of n hashes was accepted
+        for (uint256 i; vm.keyExistsJson(json, string.concat(".entries[", vm.toString(i), "]")); ++i) {
             string memory at = string.concat(".entries[", vm.toString(i), "]");
             bytes32 key = vm.parseJsonBytes32(json, string.concat(at, ".key"));
             uint256 amount = vm.parseUint(vm.parseJsonString(json, string.concat(at, ".amount")));
             bytes32[] memory proof = vm.parseJsonBytes32Array(json, string.concat(at, ".proof"));
             require(e.claimable(key, amount, proof) == amount, "fixture proof rejected");
             require(e.claimable(key, amount + 1, proof) == 0, "fixture proof accepted for a wrong amount");
+            lengths |= 1 << proof.length;
         }
+        require(lengths == ((1 << 22) - 1) ^ ((1 << 12) - 1), "the fixture's proofs do not have every length from 12 to 21");
 
         // a claim with a fixture proof: the third entry is an address the test can act as
         address claimer = vm.parseJsonAddress(json, ".entries[2].account");
