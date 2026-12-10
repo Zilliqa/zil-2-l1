@@ -8,15 +8,14 @@ name: Pages
 #   RELAYER_URL               the relayer's full JSON-RPC URL, e.g. https://relayer.example/rpc (required)
 #   WALLETCONNECT_PROJECT_ID  the WalletConnect (Reown) project ID; without it the app offers browser wallets only.
 #                             Its allowlist on dashboard.reown.com must hold https://claim.zilliqa.com
-#   BASE_LIST_URL             optional: a snapshot.csv the test list starts with (#51: the compilation chosen in #38)
-#   BASE_COMPONENTS_URL       optional, with BASE_LIST_URL: that list's components.tsv
 # They are public: they end up in the built app.
 #
-# For now the app bundles the Merkle files of the Sepolia test list: the test accounts of TESTING.md
-# (app/tool/testing/accounts.tsv, written out by accounts.py), after the base list if one is set. The job prints its
-# root and total, and uploads the list, components.tsv and root.json as the "test-list" artifact, for setting the
-# Sepolia escrow's root (scripts/governance.sh schedule set-root). Replace it with the published list once there is
-# one. An app built with another list's files refuses every lookup.
+# The workflow does not generate the list's Merkle files: they are generated off-line and committed in app/merkle
+# (top.txt, root.json, shards/<prefix>.csv and components/<prefix>.csv), e.g. for the Sepolia test list:
+#   python3 app/tool/testing/accounts.py --out /tmp/test-list    # --base-list <snapshot.csv> --base-components <...>
+#   LIST=/tmp/test-list/testing.csv COMPONENTS=/tmp/test-list/components.tsv app/tool/mock_merkle.sh
+# or, for the published list, zil-snapshot merkle <snapshot.csv> app/merkle --components <components.tsv>. The job
+# fails without them, and prints the bundled root.json. An app built with another list's files refuses every lookup.
 #
 # Settings > Pages > Source must be "GitHub Actions", and its custom domain claim.zilliqa.com (a CNAME record to
 # zilliqa.github.io): the app is built for the root of its origin, so it does not load from <owner>.github.io/<repo>/.
@@ -27,7 +26,6 @@ on:
       - main
     paths:
       - app/**
-      - snapshot/**
       - .github/workflows/pages.yaml
   workflow_dispatch:
 
@@ -41,13 +39,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CARGO_TERM_COLOR: always
   # repository variables (see above)
   ESCROW_ADDRESS: ${{ vars.ESCROW_ADDRESS }}
   RELAYER_URL: ${{ vars.RELAYER_URL }}
   WALLETCONNECT_PROJECT_ID: ${{ vars.WALLETCONNECT_PROJECT_ID }}
-  BASE_LIST_URL: ${{ vars.BASE_LIST_URL }}
-  BASE_COMPONENTS_URL: ${{ vars.BASE_COMPONENTS_URL }}
   PAGES_BRANCH: gh_pages
   # keep in step with ci.yaml
   FLUTTER_VERSION: 3.50.0
@@ -70,38 +65,15 @@ jobs:
         with:
           # the tags, for the app's version (git describe)
           fetch-depth: 0
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: snapshot
-      - name: Test list
-        run: |
-          out="$RUNNER_TEMP/test-list"
-          mkdir -p "$out"
-          base=()
-          if [ -n "$BASE_LIST_URL" ]; then
-            curl -fsSL --retry 3 -o "$out/base.csv" "$BASE_LIST_URL"
-            base+=(--base-list "$out/base.csv")
-            if [ -n "$BASE_COMPONENTS_URL" ]; then
-              curl -fsSL --retry 3 -o "$out/base-components.tsv" "$BASE_COMPONENTS_URL"
-              base+=(--base-components "$out/base-components.tsv")
-            fi
-          elif [ -n "$BASE_COMPONENTS_URL" ]; then
-            echo "::error::BASE_COMPONENTS_URL needs BASE_LIST_URL"; exit 1
-          fi
-          python3 app/tool/testing/accounts.py --out "$out" "${base[@]}"
-          rm -f "$out/base.csv" "$out/base-components.tsv"
       - name: Merkle files
+        # generated off-line and committed (see above)
+        working-directory: app/merkle
         run: |
-          set -o pipefail
-          LIST="$RUNNER_TEMP/test-list/testing.csv" COMPONENTS="$RUNNER_TEMP/test-list/components.tsv" \
-            app/tool/mock_merkle.sh | tee -a "$GITHUB_STEP_SUMMARY"
-          cp app/merkle/root.json "$RUNNER_TEMP/test-list/"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: test-list
-          path: ${{ runner.temp }}/test-list
+          test -s top.txt && test -s root.json \
+            && test "$(ls shards/*.csv 2>/dev/null | wc -l)" = 4096 \
+            && test "$(ls components/*.csv 2>/dev/null | wc -l)" = 4096 \
+            || { echo "::error::app/merkle must hold the list's Merkle files (top.txt, root.json, 4096 shards and components), generated off-line"; exit 1; }
+          { echo '### Merkle files'; echo '```json'; cat root.json; echo; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@v7
         with:
           node-version: 22

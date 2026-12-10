@@ -47,17 +47,16 @@ The test list is every account below with an amount, after the base list if ther
 in #38). Its components lines split each amount evenly between the sources named (the remainder to the first), so the
 claim page shows a breakdown for every row with more than a balance.
 
-- **CI/CD:** `pages.yaml` writes it with `app/tool/testing/accounts.py`, bundles its Merkle files and breakdowns with
-  the claim page, prints its root and total in the job summary, and uploads `testing.csv`, `components.tsv` and
-  `root.json` as the `test-list` artifact. The repository variables `BASE_LIST_URL` (a `snapshot.csv`) and
-  `BASE_COMPONENTS_URL` (its `components.tsv`) add the base list. `ci.yaml` derives every account and checks that the
-  table below is up to date.
+- **CI/CD:** `pages.yaml` does not write it: it bundles the Merkle files and breakdowns committed in `app/merkle`,
+  generated off-line as below, and prints their `root.json` in the job summary. `ci.yaml` derives every account and
+  checks that the table below is up to date.
 - **Locally:**
 
   ```bash
   python3 app/tool/testing/accounts.py --out /tmp/test-list    # --base-list <snapshot.csv> --base-components <components.tsv>
   LIST=/tmp/test-list/testing.csv COMPONENTS=/tmp/test-list/components.tsv app/tool/mock_merkle.sh
   scripts/governance.sh schedule set-root app/merkle/root.json  # #57, then execute after the delay; restart the relayer
+  git add app/merkle                                            # the files pages.yaml bundles
   ```
 
 - **Changing the accounts:** edit `app/tool/testing/accounts.tsv` (its header says what each column holds), then

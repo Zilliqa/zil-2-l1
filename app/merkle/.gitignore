@@ -1,9 +1,2 @@
-# zil-snapshot merkle <list.csv> merkle [--components <components.tsv>]: the list files bundled with the app (generated, not committed)
-/*
-!/.gitignore
-!/shards/
-/shards/*
-!/shards/.gitkeep
-!/components/
-/components/*
-!/components/.gitkeep
+# zil-snapshot merkle <list.csv> merkle [--components <components.tsv>]: the list files bundled with the app. Generated
+# off-line and committed: pages.yaml builds the app with the files committed here and does not generate them.

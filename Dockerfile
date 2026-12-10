@@ -1,7 +1,7 @@
 # The relayer and the claim app it serves, in one image.
 # librapidsnark requires >= trixie (will not link with bookworm)
 #
-# The app bundles the migration list's Merkle files, which are not committed: write them into app/merkle first:
+# The app bundles the migration list's Merkle files, committed in app/merkle (generated off-line), e.g. with:
 #   zil-snapshot merkle <list.csv> app/merkle --components <components.tsv>
 #
 # Usage, from the repository root:

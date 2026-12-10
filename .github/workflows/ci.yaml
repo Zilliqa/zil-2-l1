@@ -90,7 +90,7 @@ jobs:
       - name: Shell syntax
         run: git ls-files '*.sh' | xargs -n1 bash -n
       - name: Sepolia test accounts
-        # derives every account of app/tool/testing/accounts.tsv, writes the test list pages.yaml bundles, and checks
+        # derives every account of app/tool/testing/accounts.tsv, writes the test list, and checks
         # that TESTING.md's table is up to date
         run: |
           python3 app/tool/testing/accounts.py --out "$RUNNER_TEMP/test-list" --check TESTING.md
