@@ -184,7 +184,7 @@ Mnemonic: `fortune lemon viable submit merry quality museum mask path rate jacke
 | 55-1a | `0x40aB7106206681ad10D640b22e3ACEb2eb1b8F6B` | `m/44'/60'/0'/0/0` | 999.99 | balance | any | direct | E2 | Gasless Submission refused (below the minimum), then claimed directly |
 | 55-1b | `0x00f457557b1CD9b1A9463A41e9dB23d0bEdf82b3` | `m/44'/60'/0'/0/1` | 999.99 | balance | any | direct |  | as 55-1a |
 | 55-1c | `zil1fh24e68ckxn0tv82hxj6xuya6zz6nmjdyx3m4a`<br>`0x4Dd55ce8F8B1a6F5B0eAB9a5A3709dD085A9Ee4d` | `m/44'/313'/0'/0/0` | 999.99 | balance | Bearby | direct |  | as 55-1a, a ZK claim |
-| 55-2a | `0x089EDA414AffFb33478d454C04FE8Afee435049f` | `m/44'/60'/0'/0/2` | 1,000 | balance | any | relayer | E3 | exactly the minimum: accepted |
+| 55-2a | `0x089EDA414AffFb33478d454C04FE8Afee435049f` | `m/44'/60'/0'/0/2` | 1,000 | balance | any | relayer |  | exactly the minimum: accepted |
 | 55-2b | `0x6B7ee57959263865bD4f44b79585182020Aa9e3B` | `m/44'/60'/0'/0/3` | 1,000 | balance | any | relayer |  | as 55-2a |
 | 55-3a | `0x16B2685D8d9f940b6be475466e7FBd4E01114eC5` | `m/44'/60'/0'/0/4` | 1,500 | balance | any | any |  | claims, then a second claim: 0 wei; NothingToClaim; "nothing to claim" or "Retry after" |
 | 55-3b | `0xdc4f33Bd140758Db626Ac8e2A46554A597999639` | `m/44'/60'/0'/0/5` | 1,500 | balance | any | any |  | as 55-3a |
