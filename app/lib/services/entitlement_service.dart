@@ -53,6 +53,15 @@ class EscrowUnreachable implements Exception {
   String toString() => cause.toString();
 }
 
+/// The escrow has no root yet: claims are not open. The list files alone still say what the list holds for an account
+/// ([EntitlementService.listEntry]).
+class RootNotSet implements Exception {
+  const RootNotSet();
+
+  @override
+  String toString() => 'Claims are not open yet: the escrow has no root.';
+}
+
 abstract interface class EntitlementReader {
   /// The account's entitlement: its leaf, checked against the escrow's root, and the escrow's state. With [proof],
   /// the ZKP app's calldata of a legacy account's claim, it also says whether the escrow has paid that proof.
@@ -119,7 +128,7 @@ class EntitlementService implements EntitlementReader {
     final proofPaid = proof != null && BigInt.parse(results[3].substring(2), radix: 16) != BigInt.zero;
     final root = MerkleProof.fromHex(results[0]);
     if (root.every((b) => b == 0)) {
-      throw StateError('Claims are not open yet: the escrow has no root.');
+      throw const RootNotSet();
     }
     final top = await _loadTop();
     if (MerkleProof.toHex(top.root) != MerkleProof.toHex(root)) {
@@ -155,7 +164,7 @@ class EntitlementService implements EntitlementReader {
 
   /// The account's entry from the list files alone, without the escrow: its leaf amount and breakdown, with neither a
   /// claim nor a correction taken into account, and the files checked against their own top file only, not against the
-  /// escrow's root. For when the escrow cannot be read ([EscrowUnreachable]).
+  /// escrow's root. For when the escrow cannot be read ([EscrowUnreachable]) or has no root yet ([RootNotSet]).
   Future<Entitlement> listEntry({required String account}) async {
     final key = MerkleProof.accountKey(account);
     final shard = MerkleProof.shardName(MerkleProof.shardOf(key));

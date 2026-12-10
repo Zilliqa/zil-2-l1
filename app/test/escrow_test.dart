@@ -9,6 +9,7 @@ import 'package:claim_app/models/claim_calldata.dart';
 import 'package:claim_app/models/legacy_claim_calldata.dart';
 import 'package:claim_app/models/merkle_proof.dart';
 import 'package:claim_app/services/entitlement_service.dart';
+import 'package:claim_app/widgets/entitlement_checker.dart';
 
 // Expected calldata from cast (Foundry), an independent ABI encoder.
 const _signature = '0x111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111b';
@@ -345,7 +346,28 @@ void main() {
     test('refuses files that do not lead to the escrow root, and an escrow without a root', () async {
       final otherRoot = '0x${'ab' * 32}';
       expect(service(client(root: otherRoot)).fetch(account: account), throwsStateError);
-      expect(service(client(root: '0x${'0' * 64}')).fetch(account: account), throwsStateError);
+      expect(service(client(root: '0x${'0' * 64}')).fetch(account: account), throwsA(isA<RootNotSet>()));
+    });
+
+    test('before the escrow has a root, the check shows the list entry and says claims are not open', () async {
+      final noRoot = service(client(root: '0x${'0' * 64}'));
+      final listed = await checkEntitlement(noRoot, account);
+      expect(listed.text, startsWith('In the migration list: '));
+      expect(listed.warning, claimsNotOpenWarning);
+
+      final outside = await checkEntitlement(noRoot, '0x${'99' * 20}');
+      expect(outside.text, 'This address is not in the migration list.');
+      expect(outside.warning, claimsNotOpenWarning);
+
+      // an escrow that cannot be read: the same entry, with the other warning
+      final down = await checkEntitlement(service(MockClient((_) async => http.Response('bad gateway', 502))), account);
+      expect(down.text, listed.text);
+      expect(down.warning, staleBalancesWarning);
+
+      // once the root is set, the escrow's answer, without a warning
+      final open = await checkEntitlement(service(client(root: fixture['root'] as String)), account);
+      expect(open.text, startsWith('Claimable: '));
+      expect(open.warning, isNull);
     });
   });
 }
