@@ -551,17 +551,28 @@ gov execute upgrade "$NEW_IMPL" 2>/dev/null
 [ "$(escrow_state)" = "$BEFORE" ] || fail "the escrow's state changed in the upgrade"
 "$HERE/upgrade.sh" finish "$NEW_IMPL" >/dev/null
 [ "$(jq -r '.upgrades[-1].executed' "$DEPLOYMENT")" = true ] || fail "the upgrade is not recorded as executed"
+# the same code again: upgrade.sh must say that this upgrade changes nothing (without CONFIRM it then stops, sending nothing)
+UPGRADES=$(jq '.upgrades | length' "$DEPLOYMENT")
+OUT=$(CONTRACT=src/L1Escrow_v2.sol:L1Escrow DEPLOYER_KEY=$DEPLOYER_KEY KEYS=$SMALL_KEYHASH "$HERE/upgrade.sh" deploy </dev/null 2>&1) \
+  && fail "upgrade.sh deployed without confirmation"
+echo "$OUT" | grep -q "changes nothing" || fail "upgrade.sh did not flag an implementation with the current one's code: $OUT"
+echo "$OUT" | grep -q "no confirmation" || fail "upgrade.sh stopped for another reason than the missing confirmation: $OUT"
+[ "$(jq '.upgrades | length' "$DEPLOYMENT")" = "$UPGRADES" ] || fail "upgrade.sh recorded an upgrade it did not deploy"
 [ "$(call "$ESCROW" 'VERSION()(uint64)')" = 2 ] || fail "the escrow does not report VERSION 2 after the upgrade"
 echo "the escrow runs $NEW_IMPL (was $OLD_IMPL), VERSION 2; its state reads the same"
 
 step "7b. the Safe claims for two exchange accounts (claim-for), each paid to its own address"
 expect_refusal "is a legacy (zil1…) account" claim-for "$VECTOR_ZIL1"
 expect_refusal "is a key" claim-for "$SMALL_KEYHASH"
-printf '# exchange accounts\n%s\n%s  # second\n%s\n\n%s\n' "$EXCHANGE1" "$EXCHANGE2" "$DIRECT" "$EXCHANGE1" > "$WORK/exchanges.txt"
+# its last line, EXCHANGE1 again, has no newline: it must still be read, and left out as listed twice
+printf '# exchange accounts\n%s\n%s  # second\n%s\n\n%s' "$EXCHANGE1" "$EXCHANGE2" "$DIRECT" "$EXCHANGE1" > "$WORK/exchanges.txt"
 OUT=$(BATCH=1 safe_tx claim-for "$WORK/exchanges.txt") || fail "claim-for: $OUT"
 echo "$OUT" | grep -q "left out: $DIRECT has claimed" || fail "claim-for did not leave out the account that has claimed: $OUT"
 echo "$OUT" | grep -q "listed twice" || fail "claim-for did not leave out the address listed twice: $OUT"
 [ "$(echo "$OUT" | sed -n '/^{/,$p' | jq '.transactions | length')" = 2 ] || fail "claim-for with BATCH=1 did not give two Safe transactions: $OUT"
+WRONG_KEY=$(LIST=$WORK/merkle SEND_KEY=$SIGNER_KEY "$HERE/governance.sh" claim-for "$EXCHANGE1" 2>&1) \
+  && fail "claim-for was sent from a key that is not the Safe's"
+echo "$WRONG_KEY" | grep -q "must come from" || fail "claim-for from a key that is not the Safe's was refused for another reason: $WRONG_KEY"
 BEFORE_OUTSTANDING=$(call "$ESCROW" 'outstanding()(uint256)')
 LIST=$WORK/merkle SEND_KEY=$SAFE_KEY BATCH=1 "$HERE/governance.sh" claim-for "$WORK/exchanges.txt" >/dev/null 2>&1 || fail "claim-for was not sent"
 [ "$(balance "$EXCHANGE1")" = $A_EXCHANGE1 ] && [ "$(balance "$EXCHANGE2")" = $A_EXCHANGE2 ] || fail "the exchange accounts were not paid"
@@ -569,7 +580,6 @@ LIST=$WORK/merkle SEND_KEY=$SAFE_KEY BATCH=1 "$HERE/governance.sh" claim-for "$W
 [ "$(call "$ESCROW" 'outstanding()(uint256)')" = "$(cast to-dec "$(cast abi-encode 'f(uint256)' "$(python3 -c "print($BEFORE_OUTSTANDING - $A_EXCHANGE1 - $A_EXCHANGE2)")")")" ] \
   || fail "outstanding did not fall by the two payouts"
 expect_refusal "none of the" claim-for "$EXCHANGE1"
-LIST=$WORK/merkle SEND_KEY=$SIGNER_KEY "$HERE/governance.sh" claim-for "$EXCHANGE1" >/dev/null 2>&1 && fail "claim-for was sent from a key that is not the Safe's"
 echo "$OUT" | grep '^transaction '
 echo "both exchange accounts paid to their own addresses ($(cast to-unit $A_EXCHANGE1 ether) and $(cast to-unit $A_EXCHANGE2 ether) ZIL); the claimed account left out; a zil1… address and a key refused"
 

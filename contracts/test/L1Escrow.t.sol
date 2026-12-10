@@ -916,8 +916,6 @@ contract L1EscrowTest {
         require(escrow.frozenUntil(_key(direct)) == block.timestamp + FREEZE, "not frozen again");
     }
 
-    // --- unallocated ---
-
     // --- the guardian's claims for EVM accounts (claimFor, VERSION 2) ---
 
     function test_versionIsTwo() public view {
@@ -999,6 +997,17 @@ contract L1EscrowTest {
         vm.prank(GUARDIAN);
         escrow.claimFor(accounts, amounts, proofs);
         require(token.balanceOf(last) == A_LAST, "paid once the freeze ends");
+
+        // all three have now claimed, one of them after a freeze that is over: none is reported as frozen
+        vm.expectEmit();
+        emit ClaimSkipped(direct, 0);
+        vm.expectEmit();
+        emit ClaimSkipped(last, 0);
+        vm.expectEmit();
+        emit ClaimSkipped(other, 0);
+        vm.prank(GUARDIAN);
+        require(escrow.claimFor(accounts, amounts, proofs) == 0, "nothing paid twice");
+        require(token.balanceOf(last) == A_LAST && token.balanceOf(other) == A_OTHER, "balances unchanged");
     }
 
     /// A corrected key is paid its override's amount, without a proof.
@@ -1006,11 +1015,23 @@ contract L1EscrowTest {
         _setRoot();
         vm.prank(ADMIN);
         escrow.setEntitlement(_key(other), A_OTHER, A_OTHER + 1 ether, A_OTHER, TestTree.proof(leaves, 3));
-        address[] memory accounts = new address[](1);
-        accounts[0] = other;
+        uint256 before = escrow.outstanding();
+        address[] memory accounts = new address[](2);
+        (accounts[0], accounts[1]) = (other, other); // listed twice: paid once
+        vm.expectEmit();
+        emit ClaimEvent(GUARDIAN, other, A_OTHER + 1 ether);
+        vm.expectEmit();
+        emit ClaimSkipped(other, 0);
         vm.prank(GUARDIAN);
-        escrow.claimFor(accounts, new uint256[](1), new bytes32[][](1));
-        require(token.balanceOf(other) == A_OTHER + 1 ether, "the corrected amount");
+        uint256 paid = escrow.claimFor(accounts, new uint256[](2), new bytes32[][](2));
+        require(paid == A_OTHER + 1 ether && token.balanceOf(other) == A_OTHER + 1 ether, "the corrected amount, once");
+        (uint256 left, bool set) = escrow.overrideOf(_key(other));
+        require(left == 0 && set, "the correction is used up");
+        require(escrow.outstanding() == before - A_OTHER - 1 ether, "outstanding");
+
+        vm.prank(GUARDIAN);
+        require(escrow.claimFor(accounts, new uint256[](2), new bytes32[][](2)) == 0, "nothing paid twice");
+        require(token.balanceOf(other) == A_OTHER + 1 ether, "balance unchanged");
     }
 
     /// The guardian's input errors revert the whole call: a leaf that is not in the list, arrays of different
@@ -1099,6 +1120,8 @@ contract L1EscrowTest {
         require(address(t) == predictedToken, "token address prediction");
         return L1EscrowV1(address(proxy));
     }
+
+    // --- unallocated ---
 
     function test_sweepUnallocatedNeverTouchesWhatIsOwed() public {
         _setRoot();

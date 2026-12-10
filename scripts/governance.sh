@@ -36,7 +36,8 @@
 # claimed directly. The guardian chooses when, never to whom. Its arguments are 0x… addresses, or files that list one
 # address a line (# starts a comment). Each address's leaf (its amount and Merkle proof) is looked up in LIST, whose
 # root must be the escrow's. Addresses that cannot be paid now are left out, with the reason: claimed (or corrected
-# to 0), frozen, or not in the list and without a correction. The rest go out in Safe transactions of BATCH addresses
+# to 0), frozen, not in the list and without a correction, or listed a second time. A 32-byte key is refused: the
+# escrow pays an address, which a key does not reveal. The rest go out in Safe transactions of BATCH addresses
 # each [100], one claimFor call each; each is estimated, and refused if it needs more than MAX_GAS [14000000], which
 # leaves room for the Safe's own gas under Ethereum's limit of 16,777,216 gas per transaction (EIP-7825): lower
 # BATCH then. An address that has claimed or been frozen by the time a transaction is mined is skipped there
@@ -46,7 +47,8 @@
 #
 # Who governs, and how it changes. The operations go to the escrow's admin as the chain says now (defaultAdmin), which
 # must be a timelock; the deployment's timelock only until the admin moves. They are sent by SAFE (below): the
-# timelock's proposer schedules, its executor executes, its canceller cancels, and a guardian pauses and freezes; the
+# timelock's proposer schedules, its executor executes, its canceller cancels, and a guardian pauses, freezes and
+# claims for EVM accounts (claim-for); the
 # script refuses a transaction whose sender lacks that role, since it would revert. Governance is replaced in one of
 # two ways:
 #   - new holders of the timelock's roles, the timelock staying the escrow's admin (the usual way, e.g. a voting
@@ -88,7 +90,8 @@
 #   cancel-admin-transfer                       cancelDefaultAdminTransfer(): withdraws the pending admin
 #   accept-admin                                acceptDefaultAdminTransfer(), through the pending admin, a new timelock:
 #                                               it takes over the escrow's admin role
-#   grant-role <role> <address>                 grantRole: guardian, the escrow's role, who can pause and freeze; or
+#   grant-role <role> <address>                 grantRole: guardian, the escrow's role, who can pause, freeze and
+#                                               claim for EVM accounts; or
 #                                               proposer, executor or canceller, the timelock's roles, granted by the
 #                                               timelock itself. Each role can have several holders. A proposer cannot
 #                                               cancel: grant it canceller as well. Executor to
@@ -124,7 +127,7 @@
 #
 # Environment: RPC (of the deployment's chain, which is checked), DEPLOYMENT (deploy.sh's JSON) [deployment.json];
 # SAFE, the account that sends the transactions: the timelock's proposer, executor or canceller for an operation, a
-# guardian for pause and freeze [the deployment's Safe]; set it once those roles have moved to another account;
+# guardian for pause, freeze and claim-for [the deployment's Safe]; set it once those roles have moved to another account;
 # TIMELOCK, the timelock an operation goes to [the escrow's admin; for accept-admin, the pending admin]: set it only
 # to cancel, or execute, an operation still pending on a timelock that is no longer the admin (the script says so);
 # DELAY, in seconds, for schedule: this operation's delay [the timelock's minimum delay], at least that minimum
@@ -142,7 +145,9 @@
 # sender, to check that it is the right Safe on the right chain), and to, value and data, which are what to enter in the Safe app; call
 # (what the timelock will call) and operationId are for information. A frozen lowering is one Safe transaction of two
 # calls ({calls: [...]}), sent as one batch in that order (e.g. the Safe app's Transaction Builder). After a schedule
-# it says from when the operation is executable. SEND_KEY=<key> sends the transaction from that key and UNLOCKED=1 as
+# it says from when the operation is executable. claim-for prints one Safe transaction per batch instead:
+# {note, chainId, safe, transactions: [{to, value, data, accounts, total}, ...]}, each entry sent on its own, with
+# accounts (how many it pays) and total (in wei) for information. SEND_KEY=<key> sends the transaction from that key and UNLOCKED=1 as
 # the Safe on a node that impersonates it (anvil), both for rehearsals only.
 set -euo pipefail
 
@@ -175,7 +180,7 @@ is_timelock() { cast call --rpc-url "$RPC" "$1" 'getMinDelay()(uint256)' >/dev/n
 GUARDIAN_ROLE=$(cast keccak GUARDIAN_ROLE)
 is_guardian() { [ "$(cast call --rpc-url "$RPC" "$ESCROW" 'hasRole(bytes32,address)(bool)' "$GUARDIAN_ROLE" "$1")" = true ]; }
 need_guardian() {   # SAFE sends a guardian's call
-  is_guardian "$SAFE" || die "$SAFE is not a guardian of the escrow: its pause or freeze would revert. SAFE=<a guardian> sends it (governance.sh -h, \"Who governs\")"
+  is_guardian "$SAFE" || die "$SAFE is not a guardian of the escrow: its pause, freeze or claim-for would revert. SAFE=<a guardian> sends it (governance.sh -h, \"Who governs\")"
 }
 need_guardian_for_lowering() {   # <account>: SAFE freezes the key and schedules the lowering in one transaction
   is_guardian "$SAFE" || die "a lowering freezes its key and is scheduled in one transaction from SAFE, but $SAFE is not a guardian of the escrow. If the guardian and the proposer are different accounts: the guardian freezes the key first (SAFE=<a guardian> governance.sh freeze $1), then run this schedule again, which then schedules the lowering alone"
@@ -356,10 +361,12 @@ case $1 in
     BATCH=${BATCH:-100} MAX_GAS=${MAX_GAS:-14000000}
     [[ $BATCH =~ ^[1-9][0-9]*$ ]] || die "BATCH is a number of addresses per Safe transaction, not $BATCH"
     [[ $MAX_GAS =~ ^[1-9][0-9]*$ ]] || die "MAX_GAS is an amount of gas, not $MAX_GAS"
+    [ "${#MAX_GAS}" -le 8 ] && [ "$MAX_GAS" -lt 16777216 ] \
+      || die "MAX_GAS $MAX_GAS is not below 16,777,216, Ethereum's limit per transaction (EIP-7825), which also pays the Safe's own gas"
     ADDRS=()
     for arg in "$@"; do
       if [ -f "$arg" ]; then
-        while read -r line; do
+        while read -r line || [ -n "$line" ]; do   # also a last line without a newline
           line=${line%%#*} line=${line//[[:space:]]/}
           [ -z "$line" ] || ADDRS+=("$line")
         done <"$arg"
@@ -376,7 +383,7 @@ case $1 in
       [[ ! $a =~ ^0x[0-9a-fA-F]{64}$ ]] || die "$a is a key: claim-for needs the account's address, which it pays"
       is_address "$a" "<address>"
       lowered=$(lc "$a")
-      if [[ $SEEN == *" $lowered "* ]]; then echo "left out: $a is listed twice" >&2; continue; fi
+      if [[ $SEEN == *" $lowered "* ]]; then echo "left out: $a is listed twice" >&2; LEFT_OUT=$((LEFT_OUT + 1)); continue; fi
       SEEN+="$lowered "
       key=$(cast keccak "$a")
       until=$(escrow_call 'frozenUntil(bytes32)(uint64)' "$key")

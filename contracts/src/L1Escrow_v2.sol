@@ -38,7 +38,8 @@ import {Groth16Verifier} from "./verifier.sol";
 ///         that nor a correction can take the escrow below what is still owed.
 ///
 ///         Access is role-based: DEFAULT_ADMIN_ROLE, held by one account (the admin), governs (the root, corrections,
-///         sweeps, upgrades, unpausing, and granting and revoking GUARDIAN_ROLE); GUARDIAN_ROLE pauses and freezes. In an emergency a
+///         sweeps, upgrades, unpausing, and granting and revoking GUARDIAN_ROLE); GUARDIAN_ROLE pauses, freezes and claims
+///         for EVM accounts (`claimFor`). In an emergency a
 ///         guardian pauses the claims at once (`pause`); only the admin, through the timelock's delay, unpauses them.
 ///         Governance (the root, corrections, sweeps, upgrades) is not paused. A guardian can also stop the claims
 ///         of a single key (`freeze`) for FREEZE_WINDOW, long enough for a correction of that key to pass the
@@ -106,7 +107,9 @@ contract L1Escrow is
     bytes32 public constant STORAGE_LOCATION =
         0xe229f40135f6004b88a83155c22cca143141c08068ce9dabbfb49dd25e7ce800;
 
-    // Three different ways to claim, recorded with different events
+    // Four ways to claim, recorded with three events: the ZK claim's (sender, from, to); the EIP-712 claim's and
+    // the guardian's claimFor's (sender, from), told apart by the sender, which for claimFor is the guardian; the direct
+    // claim's (sender)
     event ClaimEvent(
         address indexed sender,
         address indexed from,
@@ -126,8 +129,8 @@ contract L1Escrow is
         uint256 amount
     );
     event Frozen(bytes32 indexed accountKey, uint64 until);
-    /// @notice A guardian's `claimFor` passed over an account: it has nothing to claim (claimed, or corrected to 0),
-    ///         or it is frozen (`frozenUntil` not passed).
+    /// @notice A guardian's `claimFor` passed over an account: it is frozen until `frozenUntil`, or, with
+    ///         `frozenUntil` 0, it has nothing to claim (claimed, or corrected to 0).
     event ClaimSkipped(address indexed account, uint64 frozenUntil);
     event EntitlementConfigured(
         address sender,
@@ -175,7 +178,8 @@ contract L1Escrow is
 
     /// @param admin_ The holder of DEFAULT_ADMIN_ROLE (the timelock). Its admin delay starts at 0: every transfer it
     ///        begins already waits for the timelock's delay; `changeDefaultAdminDelay` can raise it.
-    /// @param guardian_ The holder of GUARDIAN_ROLE, who can pause the claims without the timelock's delay (the Safe).
+    /// @param guardian_ The holder of GUARDIAN_ROLE (the Safe), who can pause the claims and freeze a key without the
+    ///        timelock's delay, and claim for EVM accounts (`claimFor`).
     function initialize(address admin_, address guardian_) external initializer {
         require(admin_ != address(0) && guardian_ != address(0), ZeroAddress());
         __AccessControlDefaultAdminRules_init(0, admin_);
@@ -434,7 +438,7 @@ contract L1Escrow is
                 o.set = true;
             }
             if (amount == 0) {
-                emit ClaimSkipped(account, until);
+                emit ClaimSkipped(account, 0); // not frozen: any freeze it had is over
                 continue;
             }
             o.amount = 0;
