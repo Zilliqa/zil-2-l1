@@ -17,8 +17,8 @@
 #      correction down has waited for the delay, and a key whose freeze ran out refuses a lowering; the Safe pauses the
 #      claims at once, and unpausing waits for the timelock's delay
 #   6. the relayer (its default 1000 ZIL minimum) against the same chain: claims wait while the base fee is above
-#      the gas ceiling, then while the escrow is paused, and go out together once it is unpaused (one Multicall3
-#      batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
+#      the gas ceiling, then while the escrow is paused, then while the relayer's balance does not pay for the batch,
+#      and go out together once it is topped up (one Multicall3 batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
 #      request of an account within 24 h; a proof that has been paid is refused without using up the allowance of the
 #      legacy account's new proof, which is paid to its destination
 #   7. an upgrade: upgrade.sh deploys a new implementation after a dry run on a fork; governance.sh refuses to schedule
@@ -458,12 +458,21 @@ sleep 4
 [ "$(balance "$RELAYED")$(balance "$RELAYED2")" = 00 ] || fail "a claim went out while the escrow was paused"
 relayer_log | grep -q "escrow paused" || fail "the relayer did not report the pause"
 echo "both still wait under the ceiling while the escrow is paused"
+RELAYER=$(cast wallet address --private-key $RELAYER_KEY)
+FUNDED=$(cast balance --rpc-url "$RPC" "$RELAYER")
+cast rpc --rpc-url "$RPC" anvil_setBalance "$RELAYER" 0x1 >/dev/null
 gov execute unpause
 [ "$(call "$ESCROW" 'paused()(bool)')" = false ] || fail "still paused"
+sleep 4
+[ "$(balance "$RELAYED")$(balance "$RELAYED2")" = 00 ] || fail "a claim went out while the relayer could not pay for the batch"
+relayer_log | grep -q "does not pay for the batch" || fail "the relayer did not report that the batch waits for funds"
+relayer_log | grep -q "batch failed" && fail "the relayer sent a batch it could not pay for"
+echo "both still wait, unpaused, while the relayer's balance does not pay for the batch"
+cast rpc --rpc-url "$RPC" anvil_setBalance "$RELAYER" "$(cast to-hex "$FUNDED")" >/dev/null
 for _ in $(seq 30); do [ "$(balance "$RELAYED2")" = $A_RELAYED2 ] && break; sleep 1; done
 [ "$(balance "$RELAYED")" = $A_RELAYED ] && [ "$(balance "$RELAYED2")" = $A_RELAYED2 ] || fail "the relayed claims were not paid"
 BATCHES=$(relayer_log | grep -c "claim batch mined")
-echo "both paid once unpaused, in $BATCHES transaction(s)"
+echo "both paid once topped up, in $BATCHES transaction(s)"
 [ "$(cast code --rpc-url "$RPC" $MULTICALL3)" = 0x ] || [ "$BATCHES" = 1 ] || fail "the queued claims were not batched"
 # once paid, a second request of the account within 24 h is still refused before any RPC call
 submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"

@@ -97,7 +97,7 @@ struct Args {
     #[arg(long, env = "MULTICALL", default_value_t = worker::MULTICALL3)]
     multicall: Address,
 
-    /// Seconds between checks of the pause and the base fee while claims wait (at least 1).
+    /// Seconds between checks of the pause, the base fee and the relayer's balance while claims wait (at least 1).
     #[arg(long, env = "GAS_POLL_SECS", default_value_t = 12, value_parser = clap::value_parser!(u64).range(1..))]
     gas_poll_secs: u64,
 
