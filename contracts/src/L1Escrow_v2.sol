@@ -421,30 +421,20 @@ contract L1Escrow is
         for (uint256 i; i < accounts.length; ++i) {
             address account = accounts[i];
             require(account != address(0), ZeroAddress());
-            bytes32 key = _key(account);
-            Override storage o = $.overrides[key];
+            // skip what _payout would refuse for a reason outside the guardian's input, so that one account does not
+            // sink the batch: a freeze, or nothing left to claim (claimed, or corrected to 0)
+            Override storage o = $.overrides[_key(account)];
             uint64 until = o.frozenUntil;
-            uint256 amount;
             if (block.timestamp < until) {
                 emit ClaimSkipped(account, until);
                 continue;
             }
-            if (o.set) {
-                amount = o.amount;
-            } else {
-                require($.root != bytes32(0), RootNotSet());
-                require(_isLeaf(key, leafAmounts[i], proofs[i]), InvalidMerkleProof());
-                amount = leafAmounts[i];
-                o.set = true;
-            }
-            if (amount == 0) {
+            if (o.set && o.amount == 0) {
                 emit ClaimSkipped(account, 0); // not frozen: any freeze it had is over
                 continue;
             }
-            o.amount = 0;
-            $.outstanding -= amount;
+            uint256 amount = _payout(account, account, leafAmounts[i], proofs[i]);
             paid += amount;
-            TOKEN.safeTransfer(account, amount);
             emit ClaimEvent(msg.sender, account, amount);
         }
     }
