@@ -215,35 +215,62 @@ pub async fn verify_cmd(dir: &Path, escrow: Option<(&str, &str)>) -> Result<()> 
 }
 
 /// The `fetch` tool: downloads a list's published files from `url` (where `merkle`'s output was uploaded) into
-/// `dir`: the 4,096 shards and `top.txt`, and `root.json` if it is published. The only step that needs the network;
-/// `verify` and `proof` then read the files offline.
+/// `dir`: `top.txt`, the 4,096 shards, the 4,096 components files if they are published, and `root.json` if it is.
+/// The only step that needs the network; `verify` and `proof` then read the files offline. Run again after a
+/// failed download, it keeps the files `dir` already holds of the same list (the same `top.txt`) and downloads the
+/// rest; files of another list are downloaded again.
 pub async fn fetch_cmd(url: &str, dir: &Path) -> Result<()> {
     let base = url.trim_end_matches('/');
     let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build()?;
+    let (client, pause) = (&client, &std::sync::Mutex::new(tokio::time::Instant::now()));
+    let get = |file: &str| {
+        let url = format!("{base}/{file}");
+        async move { download(client, pause, &url).await }
+    };
+    const AGAIN: &str = "a download failed: run the same command again, it keeps the files already downloaded";
+    let top = get("top.txt").await.context(AGAIN)?.with_context(|| format!("{base}/top.txt: not found"))?;
+    let resume = std::fs::read(dir.join("top.txt")).is_ok_and(|old| old == top);
+    let components = get("components/000.csv").await.context(AGAIN)?.is_some();
     std::fs::create_dir_all(dir.join("shards"))?;
+    if components {
+        std::fs::create_dir_all(dir.join("components"))?;
+    }
+    write_atomically(&dir.join("top.txt"), &top)?;
     let mut files: Vec<String> = (0..SHARDS).map(|i| format!("shards/{i:03x}.csv")).collect();
-    files.push("top.txt".into());
-    let client = &client;
+    if components {
+        files.extend((0..SHARDS).map(|i| format!("components/{i:03x}.csv")));
+    }
+    let (kept, files): (Vec<String>, Vec<String>) = files.into_iter().partition(|f| resume && dir.join(f).is_file());
     futures::stream::iter(files)
         .map(|file| async move {
-            let body = download(client, &format!("{base}/{file}")).await?.with_context(|| format!("{base}/{file}: not found"))?;
+            let body = get(&file).await?.with_context(|| format!("{base}/{file}: not found"))?;
             write_atomically(&dir.join(&file), &body)
         })
-        .buffer_unordered(32)
+        .buffer_unordered(16)
         .try_collect::<Vec<()>>()
-        .await?;
-    match download(client, &format!("{base}/root.json")).await? {
+        .await
+        .context(AGAIN)?;
+    match get("root.json").await.context(AGAIN)? {
         Some(body) => write_atomically(&dir.join("root.json"), &body)?,
         None => eprintln!("{base}/root.json is not published"),
     }
-    eprintln!("{SHARDS} shards and top.txt -> {}; check them offline: zil-snapshot verify {}", dir.display(), dir.display());
+    let components = if components { format!("{SHARDS} components files, ") } else { eprintln!("{base}/components is not published"); String::new() };
+    let kept = if kept.is_empty() { String::new() } else { format!(" ({} of them already there)", kept.len()) };
+    eprintln!("{SHARDS} shards, {components}top.txt -> {}{kept}; check them offline: zil-snapshot verify {}", dir.display(), dir.display());
     Ok(())
 }
 
-/// A file's body, or None if the server has no such file (404); retries timeouts, 429 and server errors.
-async fn download(client: &reqwest::Client, url: &str) -> Result<Option<Vec<u8>>> {
+/// A file's body, or None if the server has no such file (404). Retries timeouts, 429 and server errors for about
+/// four minutes, waiting 1, 2, 4, … up to 60 seconds between attempts, or longer if a 429's or 503's Retry-After
+/// asks (at most a minute).
+/// A refusal pauses every download until `pause`, so that the server sees no requests while it refuses them.
+async fn download(client: &reqwest::Client, pause: &std::sync::Mutex<tokio::time::Instant>, url: &str) -> Result<Option<Vec<u8>>> {
+    const ATTEMPTS: u32 = 10;
     let mut attempt = 0u32;
     loop {
+        let until = *pause.lock().unwrap();
+        tokio::time::sleep_until(until).await;
+        let mut wait = Duration::from_secs((1u64 << attempt).min(60));
         let retry = match client.get(url).send().await {
             Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => return Ok(None),
             Ok(r) if r.status().is_success() => match r.bytes().await {
@@ -251,14 +278,20 @@ async fn download(client: &reqwest::Client, url: &str) -> Result<Option<Vec<u8>>
                 Err(e) => format!("{url}: {e}"),
             },
             Ok(r) if r.status().is_server_error() || r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                let after = r.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
+                // never shorter than the backoff: GitHub Pages refuses with `Retry-After: 0`
+                if let Some(s) = after {
+                    wait = wait.max(Duration::from_secs(s.min(60)));
+                }
                 format!("{url}: HTTP {}", r.status())
             }
             Ok(r) => bail!("{url}: HTTP {}", r.status()),
             Err(e) => format!("{url}: {e}"),
         };
         attempt += 1;
-        ensure!(attempt < 5, "{retry} (after {attempt} attempts)");
-        tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+        ensure!(attempt < ATTEMPTS, "{retry} (after {attempt} attempts)");
+        let mut until = pause.lock().unwrap();
+        *until = (*until).max(tokio::time::Instant::now() + wait);
     }
 }
 
@@ -684,47 +717,99 @@ mod tests {
         assert!(err.to_string().contains("is for 0x4D69"), "{err}");
     }
 
-    /// Serves `root` over HTTP/1.1 (one request per connection; 404 for a missing file) on a local port.
-    async fn serve(root: std::path::PathBuf) -> String {
+    /// Serves `root` over HTTP/1.1 (one request per connection; 404 for a missing file) on a local port, refusing
+    /// the first request for each file in `refuse_once` with 429 and `Retry-After: 0`. Returns its URL and the paths
+    /// it was asked for, in order.
+    async fn serve(root: std::path::PathBuf, refuse_once: &[&str]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/list", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let refuse: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(refuse_once.iter().map(|s| s.to_string()).collect()));
+        let log = asked.clone();
         tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let root = root.clone();
+                let (root, log, refuse) = (root.clone(), log.clone(), refuse.clone());
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
                     let n = socket.read(&mut buf).await.unwrap();
                     let request = String::from_utf8_lossy(&buf[..n]);
                     let path = request.split_whitespace().nth(1).unwrap().trim_start_matches("/list/").to_string();
-                    let response = match std::fs::read(root.join(&path)) {
-                        Ok(body) => [format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len()).into_bytes(), body].concat(),
-                        Err(_) => b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec(),
+                    log.lock().unwrap().push(path.clone());
+                    let refused = {
+                        let mut r = refuse.lock().unwrap();
+                        r.iter().position(|p| *p == path).map(|i| r.remove(i)).is_some()
+                    };
+                    let response = if refused {
+                        b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec()
+                    } else {
+                        match std::fs::read(root.join(&path)) {
+                            Ok(body) => [format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len()).into_bytes(), body].concat(),
+                            Err(_) => b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec(),
+                        }
                     };
                     socket.write_all(&response).await.unwrap();
                 });
             }
         });
-        url
+        (url, asked)
     }
 
     #[tokio::test]
     async fn fetch_downloads_the_published_files_for_an_offline_verify() {
         let (published, tree) = published("served");
-        let url = serve(published.clone()).await;
+        let (url, _) = serve(published.clone(), &["shards/abc.csv"]).await;
         let dir = tmp("fetched");
         fetch_cmd(&url, &dir).await.unwrap();
         for file in ["top.txt", "root.json", "shards/000.csv", "shards/abc.csv", "shards/fff.csv"] {
             assert_eq!(std::fs::read(dir.join(file)).unwrap(), std::fs::read(published.join(file)).unwrap(), "{file}");
         }
+        assert!(!dir.join("components").exists(), "a list published without components");
         assert_eq!(read_shards(&dir).unwrap().root, tree.root);
         verify_cmd(&dir, None).await.unwrap();
         // root.json is optional; a missing shard is not
         std::fs::remove_file(published.join("root.json")).unwrap();
         fetch_cmd(&url, &tmp("no-root-json")).await.unwrap();
         std::fs::remove_file(published.join("shards/abc.csv")).unwrap();
-        assert!(fetch_cmd(&url, &tmp("no-shard")).await.unwrap_err().to_string().contains("abc.csv: not found"));
+        let err = format!("{:#}", fetch_cmd(&url, &tmp("no-shard")).await.unwrap_err());
+        assert!(err.contains("abc.csv: not found") && err.contains("run the same command again"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fetch_downloads_the_components_and_resumes_only_the_same_list() {
+        let dir = tmp("fetch-components");
+        let rows: String = (0..5u64).map(|i| format!("0xabc{i:061x},{}\n", 100 + i)).collect();
+        std::fs::write(dir.join("list.csv"), &rows).unwrap();
+        let mut tsv = "key\taddress\tbalance\tstake\tunbonding\trewards\tcommission\tlst_value\tescrow\ttotal\n".to_string();
+        for i in 0..5u64 {
+            tsv += &format!("0xabc{i:061x}\t\t{}\t{}\t0\t0\t0\t0\t0\t{}\n", 50, 50 + i, 100 + i);
+        }
+        std::fs::write(dir.join("components.tsv"), tsv).unwrap();
+        let published = dir.join("out");
+        merkle_cmd(&dir.join("list.csv"), &published, Some(&dir.join("components.tsv"))).unwrap();
+        let (url, asked) = serve(published.clone(), &["components/abc.csv"]).await;
+        let fetched = dir.join("fetched");
+        fetch_cmd(&url, &fetched).await.unwrap();
+        for file in ["components/000.csv", "components/abc.csv", "components/fff.csv"] {
+            assert_eq!(std::fs::read(fetched.join(file)).unwrap(), std::fs::read(published.join(file)).unwrap(), "{file}");
+        }
+        assert_eq!(asked.lock().unwrap().iter().filter(|p| *p == "components/abc.csv").count(), 2, "refused once, then retried");
+        // a second run of the same list downloads only what is missing
+        std::fs::remove_file(fetched.join("shards/abc.csv")).unwrap();
+        asked.lock().unwrap().clear();
+        fetch_cmd(&url, &fetched).await.unwrap();
+        // besides top.txt, root.json and the components probe (components/000.csv), only the missing shard
+        let probes = ["top.txt", "root.json", "components/000.csv"];
+        let again: Vec<String> = asked.lock().unwrap().iter().filter(|p| !probes.contains(&p.as_str())).cloned().collect();
+        assert_eq!(again, ["shards/abc.csv"]);
+        // files of another list are downloaded again
+        std::fs::write(fetched.join("top.txt"), "another list\n").unwrap();
+        std::fs::write(fetched.join("shards/000.csv"), "stale").unwrap();
+        fetch_cmd(&url, &fetched).await.unwrap();
+        assert_eq!(std::fs::read(fetched.join("shards/000.csv")).unwrap(), std::fs::read(published.join("shards/000.csv")).unwrap());
+        verify_cmd(&fetched, None).await.unwrap();
     }
 
     const ESCROW: &str = "0x00000000000000000000000000000000000e5c20";

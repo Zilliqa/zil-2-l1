@@ -176,9 +176,12 @@ is 98,178 rows, about 10 MB.
 
 Holders check the published list with the same binary, which needs neither a checkpoint nor a Zilliqa node:
 
-- `fetch <url> <dir>` downloads the published files from where `merkle`'s output was uploaded: the 4,096 shards,
-  `top.txt` and, if published, `root.json` (~120 MB for the test compilation; 32 downloads at a time, with
-  retries). Apart from the `--escrow`/`--eth-rpc` options below, it is the only step that needs the network.
+- `fetch <url> <dir>` downloads the published files from where `merkle`'s output was uploaded: `top.txt`, the 4,096
+  shards and, if published, the 4,096 components files and `root.json` (~120 MB for the test compilation; 16
+  downloads at a time). It retries a refused download for about four minutes, waiting longer after each refusal
+  (up to a minute). If a download still fails, run the same command again: it keeps the files `<dir>` already holds
+  of the same list (the same `top.txt`) and downloads the rest. Apart from the `--escrow`/`--eth-rpc` options below,
+  it is the only step that needs the network.
 - `verify <dir>`, offline: reads every shard (each must hold only 32-byte keys of its own prefix, in ascending
   order, with non-zero amounts), recomputes the shard roots and the root, and compares them with `top.txt`, which the
   claim app proves against, and with `root.json`'s root, total and entries. `--escrow <address> --eth-rpc <url>`

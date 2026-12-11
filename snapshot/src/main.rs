@@ -124,8 +124,9 @@ enum Cmd {
         #[arg(long)]
         components: Option<PathBuf>,
     },
-    /// Downloads a migration list's published files (shards/<prefix>.csv, top.txt, root.json) from URL into DIR, for
-    /// `verify` and `proof` to read offline
+    /// Downloads a migration list's published files (top.txt, shards/<prefix>.csv, components/<prefix>.csv,
+    /// root.json) from URL into DIR, for `verify` and `proof` to read offline; run again after a failed download, it
+    /// keeps the files DIR already holds of the same list
     Fetch { url: String, dir: PathBuf },
     /// Recomputes the Merkle root offline from a migration list's published files in DIR (as `fetch` writes them):
     /// checks every shard file, compares the shard roots with top.txt and the root with root.json, and, with
