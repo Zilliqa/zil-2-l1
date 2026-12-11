@@ -141,8 +141,6 @@ print('total  ', sum(amount for rows in shards for _, amount in rows))
 print('entries', sum(len(rows) for rows in shards))
 ```
 
-### Test values
-
 To find where your own code departs from the tree, compare it level by level: the first row of
 `published/shards/000.csv`, its `abi.encode`, its leaf, shard `000`'s root (the first line of `published/top.txt`)
 and the Merkle root.
