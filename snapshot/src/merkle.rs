@@ -227,9 +227,10 @@ pub async fn fetch_cmd(url: &str, dir: &Path) -> Result<()> {
         let url = format!("{base}/{file}");
         async move { download(client, pause, &url).await }
     };
-    let top = get("top.txt").await?.with_context(|| format!("{base}/top.txt: not found"))?;
+    const AGAIN: &str = "a download failed: run the same command again, it keeps the files already downloaded";
+    let top = get("top.txt").await.context(AGAIN)?.with_context(|| format!("{base}/top.txt: not found"))?;
     let resume = std::fs::read(dir.join("top.txt")).is_ok_and(|old| old == top);
-    let components = get("components/000.csv").await?.is_some();
+    let components = get("components/000.csv").await.context(AGAIN)?.is_some();
     std::fs::create_dir_all(dir.join("shards"))?;
     if components {
         std::fs::create_dir_all(dir.join("components"))?;
@@ -248,8 +249,8 @@ pub async fn fetch_cmd(url: &str, dir: &Path) -> Result<()> {
         .buffer_unordered(16)
         .try_collect::<Vec<()>>()
         .await
-        .context("a download failed: run the same command again, it keeps the files already downloaded")?;
-    match get("root.json").await? {
+        .context(AGAIN)?;
+    match get("root.json").await.context(AGAIN)? {
         Some(body) => write_atomically(&dir.join("root.json"), &body)?,
         None => eprintln!("{base}/root.json is not published"),
     }
