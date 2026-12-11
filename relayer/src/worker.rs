@@ -1,9 +1,9 @@
-//! The claim worker: claims wait in the queue while the escrow is paused or the base fee is above the gas ceiling,
-//! then each is simulated, and those that pass wait until the relayer's balance pays for their batch's gas limit at
-//! the ceiling (the node refuses a transaction that the sender's balance does not cover at its `maxFeePerGas`) and go
-//! out in one batch through Multicall3 (`aggregate3` with
-//! `allowFailure`, so a claim that reverts does not sink the others) as a type-2 transaction whose `maxFeePerGas` is
-//! the ceiling. The claims' outcomes are not checked: a claimant whose claim failed retries the next day.
+//! The claim worker: claims wait in the queue while the escrow is paused, the base fee is above the gas ceiling or
+//! the relayer's balance does not pay for the largest batch at the ceiling (the node refuses a transaction that the
+//! sender's balance does not cover at its `maxFeePerGas`); then each is simulated, and those that pass go out in one
+//! batch through Multicall3 (`aggregate3` with `allowFailure`, so a claim that reverts does not sink the others) as a
+//! type-2 transaction whose `maxFeePerGas` is the ceiling. The claims' outcomes are not checked: a claimant whose
+//! claim failed retries the next day.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -33,6 +33,10 @@ const GAS_BUFFER_PERCENT: u64 = 120;
 /// How long to wait for a batch's receipt; a transaction whose fee cap the base fee overtook may wait longer, and the
 /// pending nonce keeps counting it.
 const RECEIPT_TIMEOUT: Duration = Duration::from_mins(30);
+/// A conservative estimate of the dearest claim's gas, a ZK claim's (`eth_estimateGas`, intrinsic gas and calldata
+/// included): the Groth16 verification and the claim take up to ~301k gas in the contract tests, and the 21k
+/// intrinsic gas and a full Merkle proof's calldata and hashing add some 45k more.
+const MAX_CLAIM_GAS: u64 = 400_000;
 
 sol! {
     struct Call3 {
@@ -100,45 +104,32 @@ pub fn spawn_worker(
     } else {
         0
     };
+    // what the largest batch can cost: `batch_size` claims of the dearest kind, with the same buffer as a batch's
+    // gas limit, at the ceiling; the balance must cover it before a batch is collected
+    let reserve = U256::from(MAX_CLAIM_GAS * batch_size.max(1) as u64 * GAS_BUFFER_PERCENT / 100)
+        * U256::from(config.max_fee_per_gas);
     tokio::spawn(async move {
         while let Some(first) = receiver.recv().await {
-            if let Err(err) = wait_until_open(&upstream, escrow, &config).await {
-                error!(error = ?err, "could not read the pause or the base fee; dropping the claim");
+            if let Err(err) =
+                wait_for_funds_and_open(&upstream, escrow, signer.address(), reserve, &config)
+                    .await
+            {
+                error!(error = ?err, "could not read the balance, the base fee or the pause; dropping the claim");
                 continue;
             }
-            let mut batch = collect_batch(first, &mut receiver, batch_size);
-            loop {
-                // simulate after the waits: a claim may have been paid meanwhile, or its signature expired
-                let (ready, gas) = simulate(&upstream, escrow, signer.address(), batch).await;
-                if ready.is_empty() {
-                    break;
-                }
-                let gas_limit = gas * GAS_BUFFER_PERCENT / 100;
-                let cost = U256::from(gas_limit) * U256::from(config.max_fee_per_gas);
-                match wait_for_funds(&upstream, signer.address(), cost, config.poll).await {
-                    Ok(false) => {}
-                    // after a wait for funds, the pause, the base fee and the claims are checked again
-                    Ok(true) => {
-                        if let Err(err) = wait_until_open(&upstream, escrow, &config).await {
-                            error!(error = ?err, claims = ready.len(), "could not read the pause or the base fee; dropping the batch");
-                            break;
-                        }
-                        batch = ready;
-                        continue;
-                    }
-                    Err(err) => {
-                        error!(error = ?err, claims = ready.len(), "could not read the relayer's balance; dropping the batch");
-                        break;
-                    }
-                }
-                if let Err(err) = send_batch(
-                    &upstream, chain_id, escrow, &signer, &config, gas_limit, &ready,
-                )
-                .await
-                {
-                    error!(error = ?err, claims = ready.len(), "batch failed or unconfirmed; releasing its claims");
-                }
-                break;
+            let batch = collect_batch(first, &mut receiver, batch_size);
+            // simulate after the wait: a claim may have been paid meanwhile, or its signature expired
+            let (ready, gas) = simulate(&upstream, escrow, signer.address(), batch).await;
+            if ready.is_empty() {
+                continue;
+            }
+            let gas_limit = gas * GAS_BUFFER_PERCENT / 100;
+            if let Err(err) = send_batch(
+                &upstream, chain_id, escrow, &signer, &config, gas_limit, &ready,
+            )
+            .await
+            {
+                error!(error = ?err, claims = ready.len(), "batch failed or unconfirmed; releasing its claims");
             }
         }
     })
@@ -154,7 +145,9 @@ fn collect_batch(
 ) -> Vec<ValidatedClaim> {
     let mut batch = HashMap::<B256, ValidatedClaim>::from([(first.claimant, first)]);
     while batch.len() < batch_size {
-        let Ok(claim) = receiver.try_recv() else { break };
+        let Ok(claim) = receiver.try_recv() else {
+            break;
+        };
         if let Some(earlier) = batch.insert(claim.claimant, claim) {
             info!(
                 sender = %earlier.sender,
@@ -166,64 +159,42 @@ fn collect_batch(
     batch.into_values().collect()
 }
 
-/// Returns once the escrow is not paused and the latest block's base fee is at or below the ceiling, both read in the
-/// same round, so a pause that starts while gas is high is waited out too.
-/// Waits until the relayer's balance pays for `cost`, a batch's gas limit at the ceiling, reading it every `poll`;
-/// returns whether it had to wait.
-async fn wait_for_funds(
+/// Returns once the relayer's balance covers `reserve` (the largest batch at the ceiling: the node refuses a
+/// transaction its sender's balance does not cover at its `maxFeePerGas`), the latest block's base fee is at or below
+/// the ceiling and the escrow is not paused, reading them every `poll` in that order: the balance changes with every
+/// batch and the base fee with every block, while a pause is rare, so a round stops at the first that fails and saves
+/// the later reads.
+async fn wait_for_funds_and_open(
     upstream: &DynProvider,
+    escrow: Address,
     relayer: Address,
-    cost: U256,
-    poll: Duration,
-) -> anyhow::Result<bool> {
-    let mut waited = false;
+    reserve: U256,
+    config: &BatchConfig,
+) -> anyhow::Result<()> {
+    let (mut was_short, mut was_high, mut was_paused) = (false, false, false);
     loop {
         let balance = upstream
             .get_balance(relayer)
             .await
             .context("failed to read the relayer's balance")?;
-        if balance >= cost {
-            if waited {
-                info!(%balance, %cost, "the balance pays for the batch again");
-            }
-            return Ok(waited);
+        let short = balance < reserve;
+        if short && !was_short {
+            warn!(%relayer, %balance, %reserve, "the balance does not pay for the batch at the gas ceiling; claims wait until it is topped up");
+        } else if !short && was_short {
+            info!(%balance, %reserve, "the balance pays for the batch again");
         }
-        if !waited {
-            warn!(%relayer, %balance, %cost, "the balance does not pay for the batch at the gas ceiling; claims wait until it is topped up");
+        was_short = short;
+        if short {
+            sleep(config.poll).await;
+            continue;
         }
-        waited = true;
-        sleep(poll).await;
-    }
-}
 
-async fn wait_until_open(
-    upstream: &DynProvider,
-    escrow: Address,
-    config: &BatchConfig,
-) -> anyhow::Result<()> {
-    let (mut was_paused, mut was_high) = (false, false);
-    loop {
-        let reply = upstream
-            .call(
-                TransactionRequest::default()
-                    .to(escrow)
-                    .input(pausedCall {}.abi_encode().into()),
-            )
-            .await
-            .context("failed to read the escrow's paused()")?;
-        let paused = pausedCall::abi_decode_returns(&reply).context("bad paused() reply")?;
         let block = upstream
             .get_block_by_number(BlockNumberOrTag::Latest)
             .await?
             .context("no latest block")?;
         let base_fee = block.header.base_fee_per_gas.unwrap_or_default() as u128;
         let high = base_fee > config.max_fee_per_gas;
-
-        if paused && !was_paused {
-            warn!("escrow paused; claims wait in the queue");
-        } else if !paused && was_paused {
-            info!("escrow unpaused");
-        }
         if high && !was_high {
             info!(
                 base_fee,
@@ -237,10 +208,30 @@ async fn wait_until_open(
                 "base fee back under the gas ceiling"
             );
         }
-        if !paused && !high {
+        was_high = high;
+        if high {
+            sleep(config.poll).await;
+            continue;
+        }
+
+        let reply = upstream
+            .call(
+                TransactionRequest::default()
+                    .to(escrow)
+                    .input(pausedCall {}.abi_encode().into()),
+            )
+            .await
+            .context("failed to read the escrow's paused()")?;
+        let paused = pausedCall::abi_decode_returns(&reply).context("bad paused() reply")?;
+        if paused && !was_paused {
+            warn!("escrow paused; claims wait in the queue");
+        } else if !paused && was_paused {
+            info!("escrow unpaused");
+        }
+        was_paused = paused;
+        if !paused {
             return Ok(());
         }
-        (was_paused, was_high) = (paused, high);
         sleep(config.poll).await;
     }
 }
