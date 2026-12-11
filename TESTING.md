@@ -43,27 +43,32 @@ Generated at random (`cast wallet new-mnemonic --words 12`), 12 words, no passph
 
 ## The test list
 
-The test list is every account below with an amount, after the base list if there is one (#51: the compilation chosen
-in #38). Its components lines split each amount evenly between the sources named (the remainder to the first), so the
-claim page shows a breakdown for every row with more than a balance.
+The test list is every account below with an amount, after the base list (#51: the compilation chosen in #38, of block
+41,886,600; `snapshot.csv` and `components.tsv` in https://storage.googleapis.com/zq2-mainnet-checkpoint/zil-2-l1/testing/).
+Its components lines split each amount evenly between the sources named (the remainder to the first), so the claim
+page shows a breakdown for every row with more than a balance.
 
-- **CI/CD:** `pages.yaml` writes it with `app/tool/testing/accounts.py`, bundles its Merkle files and breakdowns with
-  the claim page, prints its root and total in the job summary, and uploads `testing.csv`, `components.tsv` and
-  `root.json` as the `test-list` artifact. The repository variables `BASE_LIST_URL` (a `snapshot.csv`) and
-  `BASE_COMPONENTS_URL` (its `components.tsv`) add the base list. `ci.yaml` derives every account and checks that the
-  table below is up to date.
+- **CI/CD:** `pages.yaml` bundles its Merkle files and breakdowns with the claim page from
+  `snapshot/merkle/testing.zip`, built as below, checks them with `zil-snapshot verify` and prints their root and total
+  in the job summary. It does not rebuild them: an edit to the accounts reaches the page only with a rebuilt zip.
+  `ci.yaml` derives every account and checks that the table below is up to date.
 - **Locally:**
 
   ```bash
   python3 app/tool/testing/accounts.py --out /tmp/test-list    # --base-list <snapshot.csv> --base-components <components.tsv>
   LIST=/tmp/test-list/testing.csv COMPONENTS=/tmp/test-list/components.tsv app/tool/mock_merkle.sh
+  rm -f snapshot/merkle/testing.zip                             # the zip pages.yaml bundles
+  (cd app/merkle && zip -qrX -9 ../../snapshot/merkle/testing.zip shards components top.txt root.json -x '*.gitkeep')
+  zip -qjX snapshot/merkle/testing.zip snapshot/out/CHECKPOINT  # the base list's checkpoint
+  unzip -o snapshot/merkle/testing.zip -d app/merkle            # or only this: the committed files, to build the app
   scripts/governance.sh schedule set-root app/merkle/root.json  # #57, then execute after the delay; restart the relayer
   ```
 
 - **Changing the accounts:** edit `app/tool/testing/accounts.tsv` (its header says what each column holds), then
-  `python3 app/tool/testing/accounts.py --doc TESTING.md`. The escrow's root is set once only: change the accounts
-  before #57 sets it. After that the page must keep the list the root was set with (pin the commit, or the base list),
-  and changes go through `set-entitlement` (#59) or a new deployment.
+  `python3 app/tool/testing/accounts.py --doc TESTING.md` and rebuild `snapshot/merkle/testing.zip` as above. The
+  escrow's root is set once only: change the accounts before #57 sets it. After that the page must keep the list the
+  root was set with (pin the commit, or the base list), and changes go through `set-entitlement` (#59) or a new
+  deployment.
 
 ## Accounts
 
