@@ -61,7 +61,7 @@ pub struct BatchConfig {
     pub max_fee_per_gas: u128,
     /// The tip, capped at the ceiling.
     pub max_priority_fee_per_gas: u128,
-    /// The most claims per transaction; a batch holds those queued when it starts waiting, up to this.
+    /// The most claims per transaction; a batch holds those queued when its wait ends, up to this.
     pub batch_size: usize,
     /// Multicall3, if the chain has it; without it every claim goes out alone.
     pub multicall: Option<Address>,
@@ -102,18 +102,28 @@ pub fn spawn_worker(
     // without Multicall3, every claim goes out alone
     let batch_size = config.multicall.map_or(1, |_| config.batch_size.max(1));
     tokio::spawn(async move {
-        while let Some(first) = receiver.recv().await {
-            // the batch size [1, batch_size].
-            let size = receiver.len().strict_add(1).min(batch_size);
-            // what the batch can cost: each claim as dear as a ZK claim, with the same buffer as a batch's gas
-            // limit, at the ceiling
-            let reserve = U256::from(MAX_CLAIM_GAS * size as u64 * GAS_BUFFER_PERCENT / 100)
-                * U256::from(config.max_fee_per_gas);
-            if let Err(err) =
-                wait_for_funds_and_open(&upstream, escrow, signer.address(), reserve, &config).await
-            {
-                error!(error = ?err, "could not read the balance, the base fee or the pause; dropping the claim");
-                continue;
+        'claims: while let Some(first) = receiver.recv().await {
+            // the batch's size: the first claim and those queued behind it, up to batch_size
+            let mut size = queued_batch_size(&receiver, batch_size);
+            loop {
+                if let Err(err) = wait_for_funds_and_open(
+                    &upstream,
+                    escrow,
+                    signer.address(),
+                    reserve(size, config.max_fee_per_gas),
+                    &config,
+                )
+                .await
+                {
+                    error!(error = ?err, "could not read the balance, the base fee or the pause; dropping the claim");
+                    continue 'claims;
+                }
+                // the claims that queued up during the wait join the batch once the balance pays for them too
+                let grown = queued_batch_size(&receiver, batch_size);
+                if grown <= size {
+                    break;
+                }
+                size = grown;
             }
             let batch = collect_batch(first, &mut receiver, size);
             // simulate after the wait: a claim may have been paid meanwhile, or its signature expired
@@ -131,6 +141,18 @@ pub fn spawn_worker(
             }
         }
     })
+}
+
+/// The size of the batch that `first`, just received, would start now: it and the claims queued behind it, up to
+/// `batch_size`.
+fn queued_batch_size(receiver: &Receiver<ValidatedClaim>, batch_size: usize) -> usize {
+    receiver.len().strict_add(1).min(batch_size)
+}
+
+/// What a batch of `size` claims can cost: each claim as dear as a ZK claim, with the same buffer as a batch's gas
+/// limit, at the ceiling.
+fn reserve(size: usize, max_fee_per_gas: u128) -> U256 {
+    U256::from(MAX_CLAIM_GAS * size as u64 * GAS_BUFFER_PERCENT / 100) * U256::from(max_fee_per_gas)
 }
 
 /// The batch: `first` and the claims queued behind it, up to `batch_size` accounts (the size the balance was checked
@@ -386,5 +408,20 @@ mod tests {
         assert_eq!(receiver.try_recv().unwrap().calldata[0], 40);
         // without Multicall3 (size 1), a batch is the first claim alone
         assert_eq!(collect_batch(claim(5, 50), &mut receiver, 1).len(), 1);
+    }
+
+    #[test]
+    fn a_batch_grows_with_the_queue_up_to_its_size() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        assert_eq!(queued_batch_size(&receiver, 3), 1);
+        // claims that queue up during the wait raise the size, and with it the reserve
+        sender.try_send(claim(1, 10)).unwrap();
+        assert_eq!(queued_batch_size(&receiver, 3), 2);
+        for queued in [claim(2, 20), claim(3, 30), claim(4, 40)] {
+            sender.try_send(queued).unwrap();
+        }
+        assert_eq!(queued_batch_size(&receiver, 3), 3);
+        // 400k gas a claim plus 20%, at the ceiling
+        assert_eq!(reserve(2, 10), U256::from(2 * 480_000 * 10));
     }
 }

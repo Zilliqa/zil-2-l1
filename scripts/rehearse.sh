@@ -203,7 +203,8 @@ expect_refusal "not a recipient" schedule sweep "$ESCROW" 1
 expect_refusal "not a recipient" schedule sweep "$(jq -r .timelock "$DEPLOYMENT")" 1
 jq '.chainId = 5' "$DEPLOYMENT" > "$WORK/other-chain.json"
 DEPLOYMENT=$WORK/other-chain.json expect_refusal "a deployment on chain 5" schedule unpause
-jq --arg e "$SIGNER" '.escrow = $e' "$DEPLOYMENT" > "$WORK/no-escrow.json"
+# a fresh address: anvil's test keys carry EIP-7702 delegations on mainnet, so on a fork they have code
+jq --arg e "$(cast wallet address --private-key "0x$(openssl rand -hex 32)")" '.escrow = $e' "$DEPLOYMENT" > "$WORK/no-escrow.json"
 DEPLOYMENT=$WORK/no-escrow.json expect_refusal "no escrow at" schedule unpause
 # a mistyped (wrong-checksum) address, a sweep to the token, a delay that would lock governance, a malformed SALT
 expect_refusal "wrong checksum" schedule transfer-admin "$(cast to-check-sum-address "$SIGNER" | sed 's/\([a-f]\)/\U\1/')"
