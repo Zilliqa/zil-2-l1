@@ -68,6 +68,10 @@ entries of `snapshot.csv`. Install the library for `keccak256` with `pip install
 
 ## Setup
 
+The reference implementation checks one link: the Merkle root against `snapshot.csv`. To check every link, from
+Zilliqa 2's state at block 42,940,800 to the escrow's root, as the five steps under [What you check](#what-you-check)
+list them, you need this setup and the script.
+
 You need Linux or macOS with Rust (`cargo`), `curl`, `jq` and `bc`, about 35 GB of free disk space and 2 GB of memory.
 Clone the repository at the release tag you verify, build the tool, and set the names the downloads use:
 
