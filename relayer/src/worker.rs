@@ -1,5 +1,5 @@
 //! The claim worker: claims wait in the queue while the escrow is paused, the base fee is above the gas ceiling or
-//! the relayer's balance does not pay for the largest batch at the ceiling (the node refuses a transaction that the
+//! the relayer's balance does not pay for the waiting batch at the ceiling (the node refuses a transaction that the
 //! sender's balance does not cover at its `maxFeePerGas`); then each is simulated, and those that pass go out in one
 //! batch through Multicall3 (`aggregate3` with `allowFailure`, so a claim that reverts does not sink the others) as a
 //! type-2 transaction whose `maxFeePerGas` is the ceiling. The claims' outcomes are not checked: a claimant whose
@@ -61,11 +61,11 @@ pub struct BatchConfig {
     pub max_fee_per_gas: u128,
     /// The tip, capped at the ceiling.
     pub max_priority_fee_per_gas: u128,
-    /// Claims per transaction.
+    /// The most claims per transaction; a batch holds those queued when it starts waiting, up to this.
     pub batch_size: usize,
     /// Multicall3, if the chain has it; without it every claim goes out alone.
     pub multicall: Option<Address>,
-    /// How often the pause, the base fee and the relayer's balance are checked while claims wait.
+    /// How often the relayer's balance, the base fee and the pause are checked while claims wait.
     pub poll: Duration,
 }
 
@@ -99,25 +99,23 @@ pub fn spawn_worker(
     signer: Arc<PrivateKeySigner>,
     config: BatchConfig,
 ) -> JoinHandle<()> {
-    let batch_size = if config.multicall.is_some() {
-        config.batch_size.max(1)
-    } else {
-        0
-    };
-    // what the largest batch can cost: `batch_size` claims of the dearest kind, with the same buffer as a batch's
-    // gas limit, at the ceiling; the balance must cover it before a batch is collected
-    let reserve = U256::from(MAX_CLAIM_GAS * batch_size.max(1) as u64 * GAS_BUFFER_PERCENT / 100)
-        * U256::from(config.max_fee_per_gas);
+    // without Multicall3, every claim goes out alone
+    let batch_size = config.multicall.map_or(1, |_| config.batch_size.max(1));
     tokio::spawn(async move {
         while let Some(first) = receiver.recv().await {
+            // the batch size [1, batch_size].
+            let size = receiver.len().strict_add(1).min(batch_size);
+            // what the batch can cost: each claim as dear as a ZK claim, with the same buffer as a batch's gas
+            // limit, at the ceiling
+            let reserve = U256::from(MAX_CLAIM_GAS * size as u64 * GAS_BUFFER_PERCENT / 100)
+                * U256::from(config.max_fee_per_gas);
             if let Err(err) =
-                wait_for_funds_and_open(&upstream, escrow, signer.address(), reserve, &config)
-                    .await
+                wait_for_funds_and_open(&upstream, escrow, signer.address(), reserve, &config).await
             {
                 error!(error = ?err, "could not read the balance, the base fee or the pause; dropping the claim");
                 continue;
             }
-            let batch = collect_batch(first, &mut receiver, batch_size);
+            let batch = collect_batch(first, &mut receiver, size);
             // simulate after the wait: a claim may have been paid meanwhile, or its signature expired
             let (ready, gas) = simulate(&upstream, escrow, signer.address(), batch).await;
             if ready.is_empty() {
@@ -135,8 +133,8 @@ pub fn spawn_worker(
     })
 }
 
-/// The batch: `first` and the claims that queued up meanwhile, e.g. while the base fee was above the ceiling, up to
-/// `batch_size` accounts. One claim per account: a later claim of an account replaces its earlier one, which would
+/// The batch: `first` and the claims queued behind it, up to `batch_size` accounts (the size the balance was checked
+/// for). One claim per account: a later claim of an account replaces its earlier one, which would
 /// pass its own simulation but revert inside the batch once the other is paid.
 fn collect_batch(
     first: ValidatedClaim,
@@ -159,7 +157,7 @@ fn collect_batch(
     batch.into_values().collect()
 }
 
-/// Returns once the relayer's balance covers `reserve` (the largest batch at the ceiling: the node refuses a
+/// Returns once the relayer's balance covers `reserve` (the waiting batch at the ceiling: the node refuses a
 /// transaction its sender's balance does not cover at its `maxFeePerGas`), the latest block's base fee is at or below
 /// the ceiling and the escrow is not paused, reading them every `poll` in that order: the balance changes with every
 /// batch and the base fee with every block, while a pause is rare, so a round stops at the first that fails and saves
@@ -315,10 +313,7 @@ async fn send_batch(
         .with_context(|| {
             format!("batch {tx_hash} not mined within 30 min; it may still mine (nonce {nonce})")
         })?;
-    let accepted: Vec<String> = claims
-        .iter()
-        .map(|c| c.accepted_hash.to_string())
-        .collect();
+    let accepted: Vec<String> = claims.iter().map(|c| c.accepted_hash.to_string()).collect();
     info!(
         %tx_hash,
         success = receipt.status(),
@@ -389,8 +384,7 @@ mod tests {
         assert_eq!(calldata, [11, 20, 30]);
         // the claim beyond the batch's size waits for the next batch
         assert_eq!(receiver.try_recv().unwrap().calldata[0], 40);
-        // without Multicall3 (size 0), a batch is the first claim alone
-        assert_eq!(collect_batch(claim(5, 50), &mut receiver, 0).len(), 1);
+        // without Multicall3 (size 1), a batch is the first claim alone
+        assert_eq!(collect_batch(claim(5, 50), &mut receiver, 1).len(), 1);
     }
-
 }
