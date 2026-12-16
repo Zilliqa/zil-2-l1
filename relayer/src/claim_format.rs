@@ -36,7 +36,11 @@ impl Leaf {
         encoded[32..].copy_from_slice(&self.amount.to_be_bytes::<32>());
         let mut node = keccak256(keccak256(encoded));
         for sibling in &self.proof {
-            let (a, b) = if node <= *sibling { (node, *sibling) } else { (*sibling, node) };
+            let (a, b) = if node <= *sibling {
+                (node, *sibling)
+            } else {
+                (*sibling, node)
+            };
             node = keccak256([a.as_slice(), b.as_slice()].concat());
         }
         node == root
@@ -62,7 +66,9 @@ impl ClaimFormat {
         match selector {
             eip712::SELECTOR => Ok(Self::Eip712),
             groth16::SELECTOR => Ok(Self::Groth16),
-            _ => bail!("unsupported claim selector; expected an EIP-712 or Groth16 claim call of the escrow"),
+            _ => bail!(
+                "unsupported claim selector; expected an EIP-712 or Groth16 claim call of the escrow"
+            ),
         }
     }
 
@@ -104,8 +110,12 @@ mod tests {
     /// The fixture `zil-snapshot` writes and the Solidity and Dart tests check too.
     #[test]
     fn proves_the_fixture_leaves() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/test/fixtures/merkle.json");
-        let fixture: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../contracts/test/fixtures/merkle.json"
+        );
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let root: B256 = fixture["root"].as_str().unwrap().parse().unwrap();
         let entries = fixture["entries"].as_array().unwrap();
         assert!(!entries.is_empty());
@@ -113,11 +123,22 @@ mod tests {
             let key: B256 = entry["key"].as_str().unwrap().parse().unwrap();
             let leaf = Leaf {
                 amount: entry["amount"].as_str().unwrap().parse().unwrap(),
-                proof: entry["proof"].as_array().unwrap().iter().map(|h| h.as_str().unwrap().parse().unwrap()).collect(),
+                proof: entry["proof"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|h| h.as_str().unwrap().parse().unwrap())
+                    .collect(),
             };
             assert!(leaf.proves(key, root));
             assert!(!leaf.proves(key, B256::repeat_byte(1)));
-            assert!(!Leaf { amount: leaf.amount + U256::from(1), ..leaf.clone() }.proves(key, root));
+            assert!(
+                !Leaf {
+                    amount: leaf.amount + U256::from(1),
+                    ..leaf.clone()
+                }
+                .proves(key, root)
+            );
         }
     }
 }

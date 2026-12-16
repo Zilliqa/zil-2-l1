@@ -1,4 +1,8 @@
-use std::{fmt::Display, sync::Arc, time::Duration};
+use std::{
+    fmt::Display,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 mod claim_format;
 mod eip712;
@@ -121,6 +125,7 @@ sol! {
         function CLAIM_WINDOW() external view returns (uint64);
         function claimable(bytes32 accountKey, uint256 leafAmount, bytes32[] proof) external view returns (uint256);
         function proofPaid(uint256[4] pubSignals) external view returns (bool);
+        function frozenUntil(bytes32 accountKey) external view returns (uint64);
     }
 }
 
@@ -146,7 +151,7 @@ struct Relayer {
 impl Relayer {
     /// What the claimant can claim now, read on-chain (corrections count), and whether a ZK claim's proof has been
     /// paid before; an RPC error is retried (`CHECK_ATTEMPTS`).
-    async fn claimable_now(&self, claim: &ValidatedClaim) -> anyhow::Result<(U256, bool)> {
+    async fn claimable_now(&self, claim: &ValidatedClaim) -> anyhow::Result<(U256, bool, u64)> {
         let mut attempt = 1;
         loop {
             match self.read_claimable(claim).await {
@@ -160,7 +165,7 @@ impl Relayer {
         }
     }
 
-    async fn read_claimable(&self, claim: &ValidatedClaim) -> anyhow::Result<(U256, bool)> {
+    async fn read_claimable(&self, claim: &ValidatedClaim) -> anyhow::Result<(U256, bool, u64)> {
         let escrow = IL1Escrow::new(self.rules.escrow, &self.upstream);
         let amount = escrow
             .claimable(claim.claimant, claim.leaf.amount, claim.leaf.proof.clone())
@@ -176,7 +181,12 @@ impl Relayer {
                 .context("failed to query whether the proof has been paid")?,
             _ => false,
         };
-        Ok((amount, proof_paid))
+        let frozen_until = escrow
+            .frozenUntil(claim.claimant)
+            .call()
+            .await
+            .context("failed to query whether claimant is frozen")?;
+        Ok((amount, proof_paid, frozen_until))
     }
 
     /// Consumes the request's rate-limit allowance (1 request per 24h window).
@@ -206,7 +216,12 @@ impl Relayer {
 }
 
 /// Refuses an entitlement the relayer does not sponsor, and a proof the escrow has paid before: it would revert.
-fn check_entitlement(amount: U256, proof_paid: bool, min_entitlement: U256) -> anyhow::Result<()> {
+fn check_entitlement(
+    amount: U256,
+    proof_paid: bool,
+    frozen_until: u64,
+    min_entitlement: U256,
+) -> anyhow::Result<()> {
     ensure!(!amount.is_zero(), "nothing to claim");
     ensure!(
         !proof_paid,
@@ -216,6 +231,10 @@ fn check_entitlement(amount: U256, proof_paid: bool, min_entitlement: U256) -> a
         amount >= min_entitlement,
         "entitlement {amount} wei is below the relayer's minimum {min_entitlement}; claim it directly"
     );
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_secs();
+    ensure!(frozen_until <= now, "claim is frozen until {frozen_until}");
     Ok(())
 }
 
@@ -292,12 +311,17 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
         .map_err(|e| rpc_error(RPC_RATE_LIMITED, e))?;
 
     // from here the allowance is used, whatever becomes of the claim
-    let (amount, proof_paid) = relayer
+    let (amount, proof_paid, frozen_until) = relayer
         .claimable_now(&claim)
         .await
         .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
-    check_entitlement(amount, proof_paid, relayer.rules.min_entitlement)
-        .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
+    check_entitlement(
+        amount,
+        proof_paid,
+        frozen_until,
+        relayer.rules.min_entitlement,
+    )
+    .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
 
     Ok(Relayer::enqueue_claim(permit, claim))
 }
@@ -500,11 +524,11 @@ mod tests {
     fn sponsors_an_entitlement_at_the_minimum_whose_proof_has_not_been_paid() {
         let minimum = U256::from(1_000u64);
         let refusal = |amount: u64, proof_paid| {
-            check_entitlement(U256::from(amount), proof_paid, minimum)
+            check_entitlement(U256::from(amount), proof_paid, 0, minimum)
                 .unwrap_err()
                 .to_string()
         };
-        assert!(check_entitlement(minimum, false, minimum).is_ok());
+        assert!(check_entitlement(minimum, false, 0, minimum).is_ok());
         assert_eq!(refusal(0, false), "nothing to claim");
         assert!(refusal(999, false).contains("below the relayer's minimum"));
         // a correction of a legacy account that has claimed: its paid proof is refused, whatever the amount
