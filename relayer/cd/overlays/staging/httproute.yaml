@@ -1,4 +1,4 @@
-# ABOUTME: Routes https://relayer.zilliqa.com (every path; the claim app posts to /rpc) to the relayer's Service
+# ABOUTME: Routes https://relayer-sepolia.zilliqa.com (every path; the claim app posts to /rpc) to the relayer's Service
 # ABOUTME: TLS by the prod gateway's *.zilliqa.com certificate; the DNS record is in the devops repo (z_ase1.yaml)
 
 apiVersion: gateway.networking.k8s.io/v1
@@ -13,7 +13,7 @@ spec:
       namespace: gke-gateway-prd
       sectionName: https
   hostnames:
-    - relayer.zilliqa.com
+    - relayer-sepolia.zilliqa.com
   rules:
     - backendRefs:
         - name: zil-2-l1-relayer

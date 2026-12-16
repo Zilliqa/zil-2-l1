@@ -1,4 +1,4 @@
-# ABOUTME: Builds the relayer's image for a release tag vX.Y.Z and deploys the mainnet relayer (relayer-mainnet.zilliqa.com)
+# ABOUTME: Builds the relayer's image for a release tag vX.Y.Z and deploys the mainnet relayer (relayer.zilliqa.com)
 # ABOUTME: z's production track deploys the highest vX.Y.Z tag, as image zil-2-l1-relayer:<tag> (devops z_ase1.yaml)
 
 name: Relayer (mainnet)
@@ -45,7 +45,7 @@ jobs:
           cache-key: ${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}-cache
 
   deploy:
-    name: Deploy to relayer-mainnet.zilliqa.com
+    name: Deploy to relayer.zilliqa.com
     needs: [build-image]
     # One deploy at a time, never cancelled halfway through an apply.
     concurrency:

@@ -1,4 +1,4 @@
-# ABOUTME: Builds the relayer's image (relayer/Dockerfile, release profile) and deploys it to https://relayer.zilliqa.com
+# ABOUTME: Builds the relayer's image (relayer/Dockerfile, release profile) and deploys it to https://relayer-sepolia.zilliqa.com
 # ABOUTME: Every push to main deploys app zil-2-l1-relayer (devops z_ase1.yaml, z track staging); pull requests only build
 
 name: Relayer
@@ -57,7 +57,7 @@ jobs:
           cache-key: ${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}-cache
 
   deploy:
-    name: Deploy to relayer.zilliqa.com
+    name: Deploy to relayer-sepolia.zilliqa.com
     needs: [build-image]
     if: github.event_name == 'push' && github.ref_name == 'main'
     # One deploy at a time, never cancelled halfway through an apply; a newer pending deploy replaces an older one.
