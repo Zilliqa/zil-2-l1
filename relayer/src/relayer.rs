@@ -11,7 +11,6 @@ use alloy::{
     rpc::types::TransactionRequest,
     signers::{Signer, local::PrivateKeySigner},
     sol,
-    sol_types::SolValue,
     transports::http::reqwest::Url,
 };
 use anyhow::{Context, bail, ensure};
@@ -32,9 +31,7 @@ use tokio::{
 use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
 
-use crate::{
-    claim_format::{ClaimFormat, Leaf, Rules},
-};
+use crate::claim_format::{ClaimFormat, Leaf, Rules};
 
 /// Maximum queued claims (one request per account a day, `RATE_LIMIT_WINDOW`). Claims wait in the queue while the escrow is
 /// paused or gas is above the ceiling; the bound keeps a flood of requests from growing the relayer's memory without
@@ -82,11 +79,7 @@ struct Args {
 
     /// The tip in wei, capped at the ceiling. 0.1 gwei: the median block's median tip was 0.02 gwei, and 0.2 gwei in
     /// the 90th percentile of blocks (issue #18).
-    #[arg(
-        long,
-        env = "MAX_PRIORITY_FEE_PER_GAS",
-        default_value_t = 100_000_000
-    )]
+    #[arg(long, env = "MAX_PRIORITY_FEE_PER_GAS", default_value_t = 100_000_000)]
     max_priority_fee_per_gas: u128,
 
     /// Claims per transaction (through Multicall3).
@@ -138,10 +131,6 @@ struct ValidatedClaim {
     accepted_hash: B256,
     /// The leaf the claim carries.
     leaf: Leaf,
-    /// What the request's allowance is counted by: the account's key, and for a ZK claim the hash of the proof's
-    /// public inputs. A paid proof is public: counted by account, anyone could send it again and use up the
-    /// allowance of the holder's new proof.
-    allowance: B256,
     /// A ZK claim's public inputs, by which the escrow records a paid proof.
     proof_inputs: Option<[U256; 4]>,
 }
@@ -275,7 +264,6 @@ fn validate_send_transaction(
 
     let proof_inputs = format.public_inputs(&calldata)?;
     // the escrow's key of a paid proof: keccak256(abi.encode(pubSignals))
-    let allowance = proof_inputs.map_or(claimant, |inputs| keccak256(inputs.abi_encode()));
     let accepted_hash = keccak256(&calldata);
     Ok(ValidatedClaim {
         sender,
@@ -283,7 +271,6 @@ fn validate_send_transaction(
         calldata,
         accepted_hash,
         leaf,
-        allowance,
         proof_inputs,
     })
 }
@@ -301,7 +288,7 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
         .map_err(|e| rpc_error(RPC_QUEUE_CLOSED, e))?;
 
     relayer
-        .acquire_rate_limit(&claim.allowance)
+        .acquire_rate_limit(&claim.claimant)
         .map_err(|e| rpc_error(RPC_RATE_LIMITED, e))?;
 
     // from here the allowance is used, whatever becomes of the claim
@@ -512,7 +499,11 @@ mod tests {
     #[test]
     fn sponsors_an_entitlement_at_the_minimum_whose_proof_has_not_been_paid() {
         let minimum = U256::from(1_000u64);
-        let refusal = |amount: u64, proof_paid| check_entitlement(U256::from(amount), proof_paid, minimum).unwrap_err().to_string();
+        let refusal = |amount: u64, proof_paid| {
+            check_entitlement(U256::from(amount), proof_paid, minimum)
+                .unwrap_err()
+                .to_string()
+        };
         assert!(check_entitlement(minimum, false, minimum).is_ok());
         assert_eq!(refusal(0, false), "nothing to claim");
         assert!(refusal(999, false).contains("below the relayer's minimum"));
