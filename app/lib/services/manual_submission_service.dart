@@ -64,7 +64,7 @@ class ManualSubmissionService {
       throw StateError(
         message == null || message.isEmpty
             ? 'The submission RPC rejected the transaction.'
-            : message,
+            : readableRefusal(message),
       );
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -95,6 +95,17 @@ class ManualSubmissionService {
   }
 
   static Uri healthUrl(String endpoint) => Uri.parse(endpoint).resolve('health');
+
+  /// The relayer's refusal as the holder reads it: its freeze refusal (`claim is frozen until <unix seconds>`, the
+  /// escrow's `frozenUntil` of the account) gets the time as a UTC date; any other message is kept as it is.
+  static String readableRefusal(String message) {
+    final frozen = RegExp(r'^claim is frozen until (\d+)$').firstMatch(message);
+    final seconds = frozen == null ? null : int.tryParse(frozen.group(1)!);
+    if (seconds == null) return message;
+    final until = DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true).toIso8601String();
+    return 'The escrow has frozen this account\'s claims until $until while a correction of its entitlement is pending; '
+        'claim again after then.';
+  }
 
   void dispose() {
     if (_ownsClient) _client?.close();
