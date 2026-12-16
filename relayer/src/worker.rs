@@ -102,28 +102,20 @@ pub fn spawn_worker(
     // without Multicall3, every claim goes out alone
     let batch_size = config.multicall.map_or(1, |_| config.batch_size.max(1));
     tokio::spawn(async move {
-        'claims: while let Some(first) = receiver.recv().await {
+        while let Some(first) = receiver.recv().await {
             // the batch's size: the first claim and those queued behind it, up to batch_size
-            let mut size = queued_batch_size(&receiver, batch_size);
-            loop {
-                if let Err(err) = wait_for_funds_and_open(
-                    &upstream,
-                    escrow,
-                    signer.address(),
-                    reserve(size, config.max_fee_per_gas),
-                    &config,
-                )
-                .await
-                {
-                    error!(error = ?err, "could not read the balance, the base fee or the pause; dropping the claim");
-                    continue 'claims;
-                }
-                // the claims that queued up during the wait join the batch once the balance pays for them too
-                let grown = queued_batch_size(&receiver, batch_size);
-                if grown <= size {
-                    break;
-                }
-                size = grown;
+            let size = queued_batch_size(&receiver, batch_size);
+            if let Err(err) = wait_for_funds_and_open(
+                &upstream,
+                escrow,
+                signer.address(),
+                reserve(size, config.max_fee_per_gas),
+                &config,
+            )
+            .await
+            {
+                error!(error = ?err, "could not read the balance, the base fee or the pause; dropping the claim");
+                continue;
             }
             let batch = collect_batch(first, &mut receiver, size);
             // simulate after the wait: a claim may have been paid meanwhile, or its signature expired
@@ -145,12 +137,14 @@ pub fn spawn_worker(
 
 /// The size of the batch that `first`, just received, would start now: it and the claims queued behind it, up to
 /// `batch_size`.
+#[inline]
 fn queued_batch_size(receiver: &Receiver<ValidatedClaim>, batch_size: usize) -> usize {
     receiver.len().strict_add(1).min(batch_size)
 }
 
 /// What a batch of `size` claims can cost: each claim as dear as a ZK claim, with the same buffer as a batch's gas
 /// limit, at the ceiling.
+#[inline]
 fn reserve(size: usize, max_fee_per_gas: u128) -> U256 {
     U256::from(MAX_CLAIM_GAS * size as u64 * GAS_BUFFER_PERCENT / 100) * U256::from(max_fee_per_gas)
 }
