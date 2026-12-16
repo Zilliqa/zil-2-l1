@@ -25,11 +25,17 @@ use jsonrpsee::{
         BatchRequestConfig, Server, ServerConfig, ServerHandle,
         middleware::http::ProxyGetRequestLayer,
     },
-    types::{ErrorObjectOwned, Params},
+    types::{
+        ErrorObjectOwned, Params,
+        error::{INTERNAL_ERROR_CODE, INVALID_PARAMS_CODE, SERVER_IS_BUSY_CODE},
+    },
 };
 use pacekeeper::{common::Decision, fixed::FixedRateLimiter};
 use tokio::{
-    sync::mpsc::{self, Permit, Sender, error::TrySendError},
+    sync::{
+        Semaphore,
+        mpsc::{self, Permit, Sender, error::TrySendError},
+    },
     time::{sleep, timeout},
 };
 use tower_http::cors::CorsLayer;
@@ -56,13 +62,6 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// 4 KiB leaves room for proofs of up to ~40 hashes.
 const MAX_RPC_BODY_BYTES: u32 = 4_096;
 const MAX_RPC_CONNECTIONS: u32 = 1_024;
-
-// JSON-RPC error codes.
-const RPC_INVALID_PARAMS: i32 = -32602;
-const RPC_INTERNAL_ERROR: i32 = -32603;
-const RPC_QUEUE_CLOSED: i32 = -32000;
-/// Rate limited: one request per account per 24 hours.
-const RPC_RATE_LIMITED: i32 = -32002;
 
 #[derive(Debug, Parser)]
 #[command(about = "Relays authorized claims to L1Escrow")]
@@ -146,6 +145,7 @@ struct Relayer {
     upstream: DynProvider,
     rules: Rules,
     queue: Sender<ValidatedClaim>,
+    verify: Arc<Semaphore>,
 }
 
 impl Relayer {
@@ -298,30 +298,41 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
     // params must be a one-element array: [<TransactionRequest>]
     let (tx,) = params.parse::<(TransactionRequest,)>()?;
 
-    let claim = validate_send_transaction(tx, &relayer.rules)
-        .map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
+    let permit = relayer
+        .verify
+        .clone()
+        .try_acquire_owned()
+        .map_err(|e| rpc_error(SERVER_IS_BUSY_CODE, e))?;
+    let rules = relayer.rules.clone();
+    let claim = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        validate_send_transaction(tx, &rules)
+    })
+    .await
+    .map_err(|e| rpc_error(INTERNAL_ERROR_CODE, e))?
+    .map_err(|e| rpc_error(INVALID_PARAMS_CODE, e))?;
 
     // before the rate limit, so a full queue does not use the account's 24 h allowance
     let permit = relayer
         .reserve_queue_slot()
-        .map_err(|e| rpc_error(RPC_QUEUE_CLOSED, e))?;
+        .map_err(|e| rpc_error(SERVER_IS_BUSY_CODE, e))?;
 
     relayer
         .acquire_rate_limit(&claim.claimant)
-        .map_err(|e| rpc_error(RPC_RATE_LIMITED, e))?;
+        .map_err(|e| rpc_error(SERVER_IS_BUSY_CODE, e))?;
 
     // from here the allowance is used, whatever becomes of the claim
     let (amount, proof_paid, frozen_until) = relayer
         .claimable_now(&claim)
         .await
-        .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
+        .map_err(|e| rpc_error(INTERNAL_ERROR_CODE, e))?;
     check_entitlement(
         amount,
         proof_paid,
         frozen_until,
         relayer.rules.min_entitlement,
     )
-    .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
+    .map_err(|e| rpc_error(INVALID_PARAMS_CODE, e))?;
 
     Ok(Relayer::enqueue_claim(permit, claim))
 }
@@ -459,11 +470,17 @@ async fn run(args: Args) -> anyhow::Result<()> {
         "relayer initialized"
     );
 
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let verify = Arc::new(Semaphore::new(threads * 2));
+
     let relayer = Relayer {
         limiter,
         upstream,
         rules,
         queue,
+        verify,
     };
 
     let handle = start_server(relayer.clone(), &args.listen).await?;
