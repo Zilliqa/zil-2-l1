@@ -1,0 +1,119 @@
+# ABOUTME: Builds the relayer's image for a release tag vX.Y.Z and deploys the mainnet relayer (relayer-mainnet.zilliqa.com)
+# ABOUTME: z's production track deploys the highest vX.Y.Z tag, as image zil-2-l1-relayer:<tag> (devops z_ase1.yaml)
+
+name: Relayer (mainnet)
+
+on:
+  # Every release tag, contracts' included: z's production track deploys the highest tag, so each one needs its image.
+  # Only plain vX.Y.Z: z takes the image tag from the git tag, and a suffix (rc1, +build) would name another image.
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: asia-docker.pkg.dev
+  # The registry z's production track pulls from (devops z_ase1.yaml, registries.production).
+  REPOSITORY: asia-docker.pkg.dev/prj-p-devops-services-tvwmrf63/zilliqa-private
+  IMAGE_NAME: zil-2-l1-relayer
+
+jobs:
+  build-image:
+    name: Build image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Docker build and push
+        uses: Zilliqa/gh-actions-workflows/actions/ci-dockerized-app-build-push@v4
+        with:
+          context: relayer
+          build-args: BUILD_PROFILE=release
+          push: true
+          # Tagged with the git tag, the image z's production track looks for.
+          tag: ${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+          tag-latest: false
+          registry: ${{ env.REGISTRY }}
+          workload-identity-provider: ${{ secrets.GCP_PRD_GITHUB_WIF }}
+          service-account: ${{ secrets.GCP_PRD_GITHUB_SA_DOCKER_REGISTRY }}
+          cache-key: ${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}-cache
+
+  deploy:
+    name: Deploy to relayer-mainnet.zilliqa.com
+    needs: [build-image]
+    # One deploy at a time, never cancelled halfway through an apply.
+    concurrency:
+      group: relayer-mainnet-deploy
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      APP_NAME: zil-2-l1-relayer-prd
+      Z_ENV: infra/live/gcp/production/prj-p-prod-apps/z_ase1.yaml
+      Z_SERVICE_ACCOUNT: ${{ secrets.GCP_PRD_GITHUB_SA_K8S_DEPLOY }}
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN_PRD }}
+      GITHUB_PAT: ${{ secrets.GH_PAT }}
+      Z_IMAGE: asia-docker.pkg.dev/prj-p-devops-services-tvwmrf63/zilliqa-private/z:latest
+    steps:
+      # z deploys the highest vX.Y.Z tag, not this run's: a tag below it (a patch to an older release) stops here
+      # rather than redeploy the highest tag, whose image this run did not build.
+      - name: Check this tag is the highest release tag
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          highest="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/tags" --jq '.[].name' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
+          if [[ "${highest}" == "${GITHUB_REF_NAME}" ]]; then
+            echo "current=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::${highest} is the highest release tag, not ${GITHUB_REF_NAME}: z deploys ${highest}"
+            echo "current=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout the devops repository
+        if: steps.latest.outputs.current == 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: Zilliqa/devops
+          token: ${{ env.GITHUB_PAT }}
+          ref: main
+          sparse-checkout: |
+            ${{ env.Z_ENV }}
+
+      - name: Authenticate to Google Cloud
+        if: steps.latest.outputs.current == 'true'
+        id: google-auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          token_format: access_token
+          workload_identity_provider: ${{ secrets.GCP_PRD_GITHUB_WIF }}
+          service_account: ${{ env.Z_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+
+      # z clones this repository at the highest release tag, renders relayer/cd/overlays/production, fills the Secret
+      # from 1Password (item zil-2-l1-relayer-mainnet) and applies it to gke-p-prod-apps-03-ase1.
+      - name: Deploy with z app sync
+        if: steps.latest.outputs.current == 'true'
+        env:
+          CREDENTIALS_FILE: ${{ steps.google-auth.outputs.credentials_file_path }}
+        run: |
+          gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "https://${REGISTRY}"
+          docker run --rm \
+            -e ZQ_USER="${Z_SERVICE_ACCOUNT}" \
+            -e Z_ENV="/devops/${Z_ENV}" \
+            -e OP_SERVICE_ACCOUNT_TOKEN \
+            -e GITHUB_PAT \
+            -e CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=/google/application_default_credentials.json \
+            -v "$(pwd)":/devops \
+            -v "${CREDENTIALS_FILE}":/google/application_default_credentials.json \
+            --name z_container "${Z_IMAGE}" \
+            bash -c "gcloud config set account ${Z_SERVICE_ACCOUNT} && z /app /devops app sync --cache-dir .cache ${APP_NAME}"
