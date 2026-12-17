@@ -1,4 +1,8 @@
-use std::{fmt::Display, sync::Arc, time::Duration};
+use std::{
+    fmt::Display,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 mod claim_format;
 mod eip712;
@@ -11,7 +15,6 @@ use alloy::{
     rpc::types::TransactionRequest,
     signers::{Signer, local::PrivateKeySigner},
     sol,
-    sol_types::SolValue,
     transports::http::reqwest::Url,
 };
 use anyhow::{Context, bail, ensure};
@@ -22,29 +25,34 @@ use jsonrpsee::{
         BatchRequestConfig, Server, ServerConfig, ServerHandle,
         middleware::http::ProxyGetRequestLayer,
     },
-    types::{ErrorObjectOwned, Params},
+    types::{
+        ErrorObjectOwned, Params,
+        error::{INTERNAL_ERROR_CODE, INVALID_PARAMS_CODE, SERVER_IS_BUSY_CODE},
+    },
 };
 use pacekeeper::{common::Decision, fixed::FixedRateLimiter};
 use tokio::{
-    sync::mpsc::{self, Permit, Sender, error::TrySendError},
+    sync::{
+        Semaphore,
+        mpsc::{self, Permit, Sender, error::TrySendError},
+    },
     time::{sleep, timeout},
 };
 use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
 
-use crate::{
-    claim_format::{ClaimFormat, Leaf, Rules},
-};
+use crate::claim_format::{ClaimFormat, Leaf, Rules};
 
 /// Maximum queued claims (one request per account a day, `RATE_LIMIT_WINDOW`). Claims wait in the queue while the escrow is
 /// paused or gas is above the ceiling; the bound keeps a flood of requests from growing the relayer's memory without
-/// limit. Once the queue is full, requests are refused (-32000) until it drains, before they use the account's 24 h
-/// allowance.
+/// limit. Once the queue is full, requests are refused (-32009, server busy) until it drains, before they use the
+/// account's 24 h allowance.
 const QUEUE_CAPACITY: usize = 86_400;
 /// One request per window, whatever becomes of it: the allowance is never given back, and a claim that fails is
-/// resubmitted the next day. It is counted by account, and for a ZK claim by the proof's public inputs
-/// (`ValidatedClaim::allowance`). With the Merkle check, it bounds the RPC calls the requests can cause to one claim's
-/// worth per listed key, or per proof of one, per day.
+/// resubmitted the next day. It is counted by claimant (`ValidatedClaim::claimant`, the key of the account in the
+/// list; a ZK claim's source account), so a refused request, a paid proof sent again among them, uses up the
+/// account's allowance for the day. With the Merkle check, it bounds the RPC calls the requests can cause to one
+/// claim's worth per listed key per day. Refusals are -32009 (server busy).
 const RATE_LIMIT_WINDOW: Duration = Duration::from_hours(24);
 /// The on-chain check of a request is tried this often, a short pause apart, before an RPC error refuses the request.
 const CHECK_ATTEMPTS: u32 = 3;
@@ -55,13 +63,6 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// 4 KiB leaves room for proofs of up to ~40 hashes.
 const MAX_RPC_BODY_BYTES: u32 = 4_096;
 const MAX_RPC_CONNECTIONS: u32 = 1_024;
-
-// JSON-RPC error codes.
-const RPC_INVALID_PARAMS: i32 = -32602;
-const RPC_INTERNAL_ERROR: i32 = -32603;
-const RPC_QUEUE_CLOSED: i32 = -32000;
-/// Rate limited: one request per account per 24 hours.
-const RPC_RATE_LIMITED: i32 = -32002;
 
 #[derive(Debug, Parser)]
 #[command(about = "Relays authorized claims to L1Escrow")]
@@ -82,11 +83,7 @@ struct Args {
 
     /// The tip in wei, capped at the ceiling. 0.1 gwei: the median block's median tip was 0.02 gwei, and 0.2 gwei in
     /// the 90th percentile of blocks (issue #18).
-    #[arg(
-        long,
-        env = "MAX_PRIORITY_FEE_PER_GAS",
-        default_value_t = 100_000_000
-    )]
+    #[arg(long, env = "MAX_PRIORITY_FEE_PER_GAS", default_value_t = 100_000_000)]
     max_priority_fee_per_gas: u128,
 
     /// Claims per transaction (through Multicall3).
@@ -128,20 +125,18 @@ sol! {
         function CLAIM_WINDOW() external view returns (uint64);
         function claimable(bytes32 accountKey, uint256 leafAmount, bytes32[] proof) external view returns (uint256);
         function proofPaid(uint256[4] pubSignals) external view returns (bool);
+        function frozenUntil(bytes32 accountKey) external view returns (uint64);
     }
 }
 
 struct ValidatedClaim {
     sender: Address,
+    /// `keccak256(from)`: the key of the account in the list, and what its rate limit is counted by.
     claimant: B256,
     calldata: Bytes,
     accepted_hash: B256,
     /// The leaf the claim carries.
     leaf: Leaf,
-    /// What the request's allowance is counted by: the account's key, and for a ZK claim the hash of the proof's
-    /// public inputs. A paid proof is public: counted by account, anyone could send it again and use up the
-    /// allowance of the holder's new proof.
-    allowance: B256,
     /// A ZK claim's public inputs, by which the escrow records a paid proof.
     proof_inputs: Option<[U256; 4]>,
 }
@@ -152,12 +147,13 @@ struct Relayer {
     upstream: DynProvider,
     rules: Rules,
     queue: Sender<ValidatedClaim>,
+    verify: Arc<Semaphore>,
 }
 
 impl Relayer {
     /// What the claimant can claim now, read on-chain (corrections count), and whether a ZK claim's proof has been
     /// paid before; an RPC error is retried (`CHECK_ATTEMPTS`).
-    async fn claimable_now(&self, claim: &ValidatedClaim) -> anyhow::Result<(U256, bool)> {
+    async fn claimable_now(&self, claim: &ValidatedClaim) -> anyhow::Result<(U256, bool, u64)> {
         let mut attempt = 1;
         loop {
             match self.read_claimable(claim).await {
@@ -171,7 +167,7 @@ impl Relayer {
         }
     }
 
-    async fn read_claimable(&self, claim: &ValidatedClaim) -> anyhow::Result<(U256, bool)> {
+    async fn read_claimable(&self, claim: &ValidatedClaim) -> anyhow::Result<(U256, bool, u64)> {
         let escrow = IL1Escrow::new(self.rules.escrow, &self.upstream);
         let amount = escrow
             .claimable(claim.claimant, claim.leaf.amount, claim.leaf.proof.clone())
@@ -187,10 +183,15 @@ impl Relayer {
                 .context("failed to query whether the proof has been paid")?,
             _ => false,
         };
-        Ok((amount, proof_paid))
+        let frozen_until = escrow
+            .frozenUntil(claim.claimant)
+            .call()
+            .await
+            .context("failed to query whether claimant is frozen")?;
+        Ok((amount, proof_paid, frozen_until))
     }
 
-    /// Consumes the request's rate-limit allowance (1 request per 24h window).
+    /// Consumes the claimant's rate-limit allowance (1 request per 24h window).
     fn acquire_rate_limit(&self, allowance: &B256) -> anyhow::Result<()> {
         if let Decision::Denied { retry_after } = self.limiter.try_acquire(allowance)? {
             bail!("Retry after {} seconds", retry_after.as_secs());
@@ -217,7 +218,12 @@ impl Relayer {
 }
 
 /// Refuses an entitlement the relayer does not sponsor, and a proof the escrow has paid before: it would revert.
-fn check_entitlement(amount: U256, proof_paid: bool, min_entitlement: U256) -> anyhow::Result<()> {
+fn check_entitlement(
+    amount: U256,
+    proof_paid: bool,
+    frozen_until: u64,
+    min_entitlement: U256,
+) -> anyhow::Result<()> {
     ensure!(!amount.is_zero(), "nothing to claim");
     ensure!(
         !proof_paid,
@@ -227,6 +233,10 @@ fn check_entitlement(amount: U256, proof_paid: bool, min_entitlement: U256) -> a
         amount >= min_entitlement,
         "entitlement {amount} wei is below the relayer's minimum {min_entitlement}; claim it directly"
     );
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_secs();
+    ensure!(frozen_until < now, "claim is frozen until {frozen_until}");
     Ok(())
 }
 
@@ -273,9 +283,8 @@ fn validate_send_transaction(
 
     format.validate_calldata(&calldata, rules)?;
 
+    // a ZK claim's public inputs: the escrow's key of a paid proof is keccak256(abi.encode(pubSignals))
     let proof_inputs = format.public_inputs(&calldata)?;
-    // the escrow's key of a paid proof: keccak256(abi.encode(pubSignals))
-    let allowance = proof_inputs.map_or(claimant, |inputs| keccak256(inputs.abi_encode()));
     let accepted_hash = keccak256(&calldata);
     Ok(ValidatedClaim {
         sender,
@@ -283,7 +292,6 @@ fn validate_send_transaction(
         calldata,
         accepted_hash,
         leaf,
-        allowance,
         proof_inputs,
     })
 }
@@ -292,25 +300,41 @@ async fn send_transaction(relayer: &Relayer, params: Params<'static>) -> RpcResu
     // params must be a one-element array: [<TransactionRequest>]
     let (tx,) = params.parse::<(TransactionRequest,)>()?;
 
-    let claim = validate_send_transaction(tx, &relayer.rules)
-        .map_err(|e| rpc_error(RPC_INVALID_PARAMS, e))?;
+    let permit = relayer
+        .verify
+        .clone()
+        .try_acquire_owned()
+        .map_err(|e| rpc_error(SERVER_IS_BUSY_CODE, e))?;
+    let rules = relayer.rules.clone();
+    let claim = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        validate_send_transaction(tx, &rules)
+    })
+    .await
+    .map_err(|e| rpc_error(INTERNAL_ERROR_CODE, e))?
+    .map_err(|e| rpc_error(INVALID_PARAMS_CODE, e))?;
 
     // before the rate limit, so a full queue does not use the account's 24 h allowance
     let permit = relayer
         .reserve_queue_slot()
-        .map_err(|e| rpc_error(RPC_QUEUE_CLOSED, e))?;
+        .map_err(|e| rpc_error(SERVER_IS_BUSY_CODE, e))?;
 
     relayer
-        .acquire_rate_limit(&claim.allowance)
-        .map_err(|e| rpc_error(RPC_RATE_LIMITED, e))?;
+        .acquire_rate_limit(&claim.claimant)
+        .map_err(|e| rpc_error(SERVER_IS_BUSY_CODE, e))?;
 
     // from here the allowance is used, whatever becomes of the claim
-    let (amount, proof_paid) = relayer
+    let (amount, proof_paid, frozen_until) = relayer
         .claimable_now(&claim)
         .await
-        .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
-    check_entitlement(amount, proof_paid, relayer.rules.min_entitlement)
-        .map_err(|e| rpc_error(RPC_INTERNAL_ERROR, e))?;
+        .map_err(|e| rpc_error(INTERNAL_ERROR_CODE, e))?;
+    check_entitlement(
+        amount,
+        proof_paid,
+        frozen_until,
+        relayer.rules.min_entitlement,
+    )
+    .map_err(|e| rpc_error(INVALID_PARAMS_CODE, e))?;
 
     Ok(Relayer::enqueue_claim(permit, claim))
 }
@@ -411,12 +435,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
     };
 
     let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
-    let has_multicall = upstream
+    let has_multicall = !upstream
         .get_code_at(args.multicall)
         .await
         .context("failed to read Multicall3's code")?
-        .len()
-        > 0;
+        .is_empty();
     if !has_multicall {
         warn!(multicall = %args.multicall, "no Multicall3 on this chain: every claim goes out alone");
     }
@@ -448,11 +471,18 @@ async fn run(args: Args) -> anyhow::Result<()> {
         "relayer initialized"
     );
 
+    // try to leave at least one core available for other work, besides ZKP verification.
+    let threads = std::thread::available_parallelism()
+        .map_or_default(|n| n.get() - 1)
+        .max(1);
+    let verify = Arc::new(Semaphore::new(threads));
+
     let relayer = Relayer {
         limiter,
         upstream,
         rules,
         queue,
+        verify,
     };
 
     let handle = start_server(relayer.clone(), &args.listen).await?;
@@ -512,8 +542,12 @@ mod tests {
     #[test]
     fn sponsors_an_entitlement_at_the_minimum_whose_proof_has_not_been_paid() {
         let minimum = U256::from(1_000u64);
-        let refusal = |amount: u64, proof_paid| check_entitlement(U256::from(amount), proof_paid, minimum).unwrap_err().to_string();
-        assert!(check_entitlement(minimum, false, minimum).is_ok());
+        let refusal = |amount: u64, proof_paid| {
+            check_entitlement(U256::from(amount), proof_paid, 0, minimum)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(check_entitlement(minimum, false, 0, minimum).is_ok());
         assert_eq!(refusal(0, false), "nothing to claim");
         assert!(refusal(999, false).contains("below the relayer's minimum"));
         // a correction of a legacy account that has claimed: its paid proof is refused, whatever the amount

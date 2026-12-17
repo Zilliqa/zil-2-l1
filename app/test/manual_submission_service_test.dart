@@ -77,6 +77,38 @@ void main() {
     );
   });
 
+  test('the relayer\'s freeze refusal shows its end as a date', () async {
+    final service = ManualSubmissionService(
+      client: MockClient(
+        (_) async => http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'error': {'code': -32602, 'message': 'claim is frozen until 1800000000'},
+          }),
+          200,
+        ),
+      ),
+    );
+
+    await expectLater(
+      service.submit(
+        endpoint: 'https://rpc.example/manual',
+        from: '0x${List.filled(40, '1').join()}',
+        to: '0x${List.filled(40, '2').join()}',
+        data: '0x12345678',
+      ),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          allOf(contains('frozen'), contains('2027-01-15T08:00:00.000Z')),
+        ),
+      ),
+    );
+    expect(ManualSubmissionService.readableRefusal('nothing to claim'), 'nothing to claim');
+  });
+
   test('a relayer that is down is reported as unavailable, not as bad JSON', () async {
     // the gateway's own answer while no relayer pod serves
     final service = ManualSubmissionService(client: MockClient((_) async => http.Response('no healthy upstream', 503)));

@@ -30,6 +30,9 @@ tower-http = { version = "0.7.1", features = ["cors", "set-header"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [[bin]]
 name = "relayer"
 path = "src/relayer.rs"
