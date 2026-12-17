@@ -45,13 +45,14 @@ use crate::claim_format::{ClaimFormat, Leaf, Rules};
 
 /// Maximum queued claims (one request per account a day, `RATE_LIMIT_WINDOW`). Claims wait in the queue while the escrow is
 /// paused or gas is above the ceiling; the bound keeps a flood of requests from growing the relayer's memory without
-/// limit. Once the queue is full, requests are refused (-32000) until it drains, before they use the account's 24 h
-/// allowance.
+/// limit. Once the queue is full, requests are refused (-32009, server busy) until it drains, before they use the
+/// account's 24 h allowance.
 const QUEUE_CAPACITY: usize = 86_400;
 /// One request per window, whatever becomes of it: the allowance is never given back, and a claim that fails is
-/// resubmitted the next day. It is counted by account, and for a ZK claim by the proof's public inputs
-/// (`ValidatedClaim::allowance`). With the Merkle check, it bounds the RPC calls the requests can cause to one claim's
-/// worth per listed key, or per proof of one, per day.
+/// resubmitted the next day. It is counted by claimant (`ValidatedClaim::claimant`, the key of the account in the
+/// list; a ZK claim's source account), so a refused request, a paid proof sent again among them, uses up the
+/// account's allowance for the day. With the Merkle check, it bounds the RPC calls the requests can cause to one
+/// claim's worth per listed key per day. Refusals are -32009 (server busy).
 const RATE_LIMIT_WINDOW: Duration = Duration::from_hours(24);
 /// The on-chain check of a request is tried this often, a short pause apart, before an RPC error refuses the request.
 const CHECK_ATTEMPTS: u32 = 3;
@@ -130,6 +131,7 @@ sol! {
 
 struct ValidatedClaim {
     sender: Address,
+    /// `keccak256(from)`: the key of the account in the list, and what its rate limit is counted by.
     claimant: B256,
     calldata: Bytes,
     accepted_hash: B256,
@@ -189,7 +191,7 @@ impl Relayer {
         Ok((amount, proof_paid, frozen_until))
     }
 
-    /// Consumes the request's rate-limit allowance (1 request per 24h window).
+    /// Consumes the claimant's rate-limit allowance (1 request per 24h window).
     fn acquire_rate_limit(&self, allowance: &B256) -> anyhow::Result<()> {
         if let Decision::Denied { retry_after } = self.limiter.try_acquire(allowance)? {
             bail!("Retry after {} seconds", retry_after.as_secs());
@@ -234,7 +236,7 @@ fn check_entitlement(
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_secs();
-    ensure!(frozen_until <= now, "claim is frozen until {frozen_until}");
+    ensure!(frozen_until < now, "claim is frozen until {frozen_until}");
     Ok(())
 }
 
@@ -281,8 +283,8 @@ fn validate_send_transaction(
 
     format.validate_calldata(&calldata, rules)?;
 
+    // a ZK claim's public inputs: the escrow's key of a paid proof is keccak256(abi.encode(pubSignals))
     let proof_inputs = format.public_inputs(&calldata)?;
-    // the escrow's key of a paid proof: keccak256(abi.encode(pubSignals))
     let accepted_hash = keccak256(&calldata);
     Ok(ValidatedClaim {
         sender,
@@ -433,12 +435,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
     };
 
     let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
-    let has_multicall = upstream
+    let has_multicall = !upstream
         .get_code_at(args.multicall)
         .await
         .context("failed to read Multicall3's code")?
-        .len()
-        > 0;
+        .is_empty();
     if !has_multicall {
         warn!(multicall = %args.multicall, "no Multicall3 on this chain: every claim goes out alone");
     }

@@ -19,8 +19,8 @@
 #   6. the relayer (its default 1000 ZIL minimum) against the same chain: claims wait while the base fee is above
 #      the gas ceiling, then while the escrow is paused, then while the relayer's balance does not pay for the batch,
 #      and go out together once it is topped up (one Multicall3 batch where the chain has it); a second request of the same account is refused, and so is a key that is not in the list, a leaf below the minimum, an account that has claimed and a second
-#      request of an account within 24 h; a proof that has been paid is refused without using up the allowance of the
-#      legacy account's new proof, which is paid to its destination
+#      request of an account within 24 h (-32009); a proof that has been paid is refused (-32602), using up the legacy
+#      account's allowance, so its new proof waits for that (here: a restarted relayer) and is paid to its destination
 #   7. an upgrade to L1Escrow_v2: governance.sh refuses claim-for before it; upgrade.sh deploys the new
 #      implementation after a dry run on a fork; governance.sh refuses to schedule an upgrade to a contract that is not
 #      an implementation for this escrow; the upgrade waits for the timelock's delay, and the escrow's state reads the
@@ -449,17 +449,17 @@ submit() {   # <account> <calldata> [<destination of a ZK claim>] -> the relayer
 SOON=$(( $(cast block --rpc-url "$RPC" latest -f timestamp) + 3600 ))
 RELAYED_CLAIM=$(claim712 $RELAYED_KEY $A_RELAYED $SOON)
 R=$(submit "$RELAYED" "$RELAYED_CLAIM"); echo "$R" | jq -e .result >/dev/null || fail "the relayer refused a valid claim: $R"
-submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"
+submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32009' >/dev/null || fail "a second request within 24 h was accepted"
 R=$(submit "$RELAYED2" "$(claim712 $RELAYED2_KEY $A_RELAYED2 $SOON)"); echo "$R" | jq -e .result >/dev/null || fail "second claim refused: $R"
-submit "$SMALL" "$(claim712 $SMALL_KEY $A_SMALL $SOON)" | jq -e '.error.message | test("below the relayer.s minimum")' >/dev/null \
+submit "$SMALL" "$(claim712 $SMALL_KEY $A_SMALL $SOON)" | jq -e '.error.code == -32602 and (.error.message | test("below the relayer.s minimum"))' >/dev/null \
   || fail "an entitlement below the minimum was accepted"
 # a key that is not in the list, here with another account's proof: refused locally, before any RPC call
 FRESH_KEY=0x$(openssl rand -hex 32)
 FRESH=$(cast wallet address --private-key "$FRESH_KEY")
 submit "$FRESH" "$(claim712 "$FRESH_KEY" $A_RELAYED2 $SOON "$(proof "$RELAYED2" | jq -c .proof | tr -d '"')")" \
-  | jq -e '.error.message | test("not in the migration list")' >/dev/null || fail "a key that is not in the list was accepted"
+  | jq -e '.error.code == -32602 and (.error.message | test("not in the migration list"))' >/dev/null || fail "a key that is not in the list was accepted"
 # a listed account that has claimed (4b): passes the local check, refused by the on-chain one
-submit "$SIGNER" "$(claim712 $SIGNER_KEY $A_SIGNER $SOON)" | jq -e '.error.message | test("nothing to claim")' >/dev/null \
+submit "$SIGNER" "$(claim712 $SIGNER_KEY $A_SIGNER $SOON)" | jq -e '.error.code == -32602 and (.error.message | test("nothing to claim"))' >/dev/null \
   || fail "an account that has claimed was accepted"
 sleep 4
 [ "$(balance "$RELAYED")$(balance "$RELAYED2")" = 00 ] || fail "a claim went out while the base fee was above the ceiling"
@@ -487,23 +487,27 @@ BATCHES=$(relayer_log | grep -c "claim batch mined")
 echo "both paid once topped up, in $BATCHES transaction(s)"
 [ "$(cast code --rpc-url "$RPC" $MULTICALL3)" = 0x ] || [ "$BATCHES" = 1 ] || fail "the queued claims were not batched"
 # once paid, a second request of the account within 24 h is still refused before any RPC call
-submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"
+submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32009' >/dev/null || fail "a second request within 24 h was accepted"
 GAS+=("relayer: last transaction ($([ "$BATCHES" = 1 ] && echo "2 claims batched" || echo "1 claim"))|$(relayer_log | grep -o 'gas_used=[0-9]*' | tail -1 | cut -d= -f2)")
-# the ZK claim below goes alone: a relayer with batches of one sends it without waiting for others
+# the legacy account after its correction (4e): the proof that was paid is refused on-chain (-32602), and the request
+# uses up the account's allowance (a ZK claim's is its source account's), so its new proof is refused within 24 h
+R=$(submit "$SOURCE" "$TOOL_ZK" "$DESTINATION")
+echo "$R" | jq -e '.error.code == -32602 and (.error.message | test("has been paid before"))' >/dev/null \
+  || fail "the relayer accepted a proof that has been paid: $R"
+submit "$SOURCE" "$TOOL_ZK2" "$DESTINATION2" | jq -e '.error.code == -32009' >/dev/null \
+  || fail "a second request of the legacy account within 24 h was accepted"
+# allowances are in memory: a restarted relayer stands for the next day. The ZK claim goes alone: a relayer with
+# batches of one sends it without waiting for others; it pays the new proof to its destination
 kill "$RELAYER_PID"; wait "$RELAYER_PID" 2>/dev/null || true
 start_relayer 1
-# the legacy account after its correction (4e): the proof that was paid is refused, which does not use up the
-# allowance of the new proof; the relayer pays that one to its destination
-submit "$SOURCE" "$TOOL_ZK" "$DESTINATION" | jq -e '.error.message | test("has been paid before")' >/dev/null \
-  || fail "the relayer accepted a proof that has been paid"
 R=$(submit "$SOURCE" "$TOOL_ZK2" "$DESTINATION2"); echo "$R" | jq -e .result >/dev/null || fail "the relayer refused the new proof: $R"
 for _ in $(seq 30); do [ "$(balance "$DESTINATION2")" = $A_SOURCE_RAISE ] && break; sleep 1; done
 [ "$(balance "$DESTINATION2")" = $A_SOURCE_RAISE ] || fail "the new proof's destination was paid $(balance "$DESTINATION2")"
 [ "$(balance "$DESTINATION")" = $A_SOURCE ] || fail "the old destination was paid again"
 [ "$(call "$ESCROW" 'proofPaid(uint256[4])(bool)' "$(cast calldata-decode 'claim(uint256[2],uint256[2][2],uint256[2],uint256[4])' "$ZK_CALLDATA2" \
   | sed -n 4p | sed -E 's/ \[[0-9.e]+\]//g; s/ //g')")" = true ] || fail "the new proof is not recorded as paid"
-submit "$SOURCE" "$TOOL_ZK2" "$DESTINATION2" | jq -e '.error.code == -32002' >/dev/null || fail "a second request of a proof within 24 h was accepted"
-echo "the relayer refuses the paid proof and pays the correction to the new proof's destination"
+submit "$SOURCE" "$TOOL_ZK2" "$DESTINATION2" | jq -e '.error.code == -32009' >/dev/null || fail "a second request of the legacy account within 24 h was accepted"
+echo "the relayer refuses the paid proof, then (the next day) pays the correction to the new proof's destination"
 GAS+=("relayer: ZK claim, a correction on a new proof|$(relayer_log | grep -o 'gas_used=[0-9]*' | tail -1 | cut -d= -f2)")
 
 step "7. upgrade to L1Escrow_v2: a new implementation, dry-run on a fork, through the timelock's delay"

@@ -173,10 +173,10 @@ mod tests {
         assert_eq!(format.extract_leaf(&data).unwrap(), a_leaf());
     }
 
-    /// A paid proof is public: anyone can send it again. Counted by account, that would use up the allowance of the
-    /// holder's new proof, which is how a correction of a legacy account that has claimed is claimed.
+    /// A ZK claim's allowance is its source account's, like any claim's; its public inputs are what the escrow records
+    /// a paid proof by, which the relayer reads (`proofPaid`) before it queues the claim.
     #[test]
-    fn a_zk_claims_allowance_is_counted_by_its_public_inputs() {
+    fn a_zk_claims_allowance_is_its_source_accounts_and_its_public_inputs_are_kept() {
         let (source, destination) = (
             Address::from_str(SOURCE).unwrap(),
             Address::from_str(DESTINATION).unwrap(),
@@ -200,6 +200,7 @@ mod tests {
             .with_to(destination)
             .with_input(data.clone());
         let validated = validate_send_transaction(request, &rules).unwrap();
+        assert_eq!(validated.claimant, keccak256(source));
         let inputs = [
             U256::from_be_slice(source.as_slice()),
             U256::from_be_slice(destination.as_slice()),
