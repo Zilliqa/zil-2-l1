@@ -471,10 +471,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         "relayer initialized"
     );
 
+    // try to leave at least one core available for other work, besides ZKP verification.
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let verify = Arc::new(Semaphore::new(threads * 2));
+        .map_or_default(|n| n.get() - 1)
+        .max(1);
+    let verify = Arc::new(Semaphore::new(threads));
 
     let relayer = Relayer {
         limiter,
