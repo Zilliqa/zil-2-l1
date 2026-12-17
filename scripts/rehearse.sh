@@ -430,7 +430,7 @@ export LD_LIBRARY_PATH=$(dirname "$RAPIDSNARK")${LD_LIBRARY_PATH:+:$LD_LIBRARY_P
 RELAYER_PORT=$((PORT + 1)) CEILING=10000000000   # 10 gwei
 base_fee() { cast rpc --rpc-url "$RPC" anvil_setNextBlockBaseFeePerGas "$1" >/dev/null; cast rpc --rpc-url "$RPC" evm_mine >/dev/null; }
 base_fee 50000000000   # 50 gwei: above the ceiling
-# a batch waits up to 30 minutes after its first claim to fill: <batch size> is the number of claims each test sends
+# a batch waits up to 12 hours after its first claim to fill: <batch size> is the number of claims each test sends
 start_relayer() {   # <batch size>
   JSONRPC=$RPC PRIVATE_KEY=$RELAYER_KEY ESCROW_ADDRESS=$ESCROW MAX_FEE_PER_GAS=$CEILING \
     MAX_PRIORITY_FEE_PER_GAS=1000000000 GAS_POLL_SECS=1 LISTEN=127.0.0.1:$RELAYER_PORT BATCH_SIZE=$1 \

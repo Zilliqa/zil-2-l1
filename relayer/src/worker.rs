@@ -38,8 +38,10 @@ const GAS_BUFFER_PERCENT: u64 = 120;
 /// How long to wait for a batch's receipt; a transaction whose fee cap the base fee overtook may wait longer, and the
 /// pending nonce keeps counting it.
 const RECEIPT_TIMEOUT: Duration = Duration::from_mins(30);
-/// How long a batch waits after its first claim for others to fill it.
-const BATCH_TIMEOUT: Duration = Duration::from_mins(30);
+/// How long a batch waits after its first claim for others to fill it: long enough to batch the claims of quiet
+/// hours, well within a signed claim's lifetime (6 days in the app); a claim lost meanwhile (a restarted relayer's
+/// queue is in memory) is retried the next day.
+const BATCH_TIMEOUT: Duration = Duration::from_hours(12);
 /// A conservative estimate of the dearest claim's gas, a ZK claim's (`eth_estimateGas`, intrinsic gas and calldata
 /// included): the Groth16 verification and the claim take up to ~301k gas in the contract tests, and the 21k
 /// intrinsic gas and a full Merkle proof's calldata and hashing add some 45k more.
