@@ -38,7 +38,7 @@ ERC-20 (`ZilToken`). The design is a **snapshot-and-claim** migration:
 | `.github/workflows/ci.yaml` | forge tests, the Rust crates, the Flutter tests, `bash -n` on scripts, the Sepolia test accounts (derived, and `TESTING.md`'s table up to date) | GitHub Actions |
 | `TESTING.md`, `app/tool/testing/` | the Sepolia test accounts of #39 and #52–#56: one random master mnemonic per issue (public: Sepolia only), the accounts of each test case (`accounts.tsv`), and `accounts.py` (standard library only), which derives them, writes the test list and its `components.tsv`, and the table in `TESTING.md` | Python |
 | `.github/workflows/relayer.yaml` | builds `relayer/Dockerfile` (release) on pull requests that touch `relayer/`; on every push to `main`, pushes the image and deploys the Sepolia relayer at https://relayer.zilliqa.com with the devops repo's `z app sync` (app `zil-2-l1-relayer`, manifests in `relayer/cd/`, key and RPC URL from 1Password item `zil-2-l1-relayer`) | GitHub Actions |
-| `.github/workflows/pages.yaml` | builds the app (with the Sepolia test list's Merkle files and breakdowns, unzipped from `snapshot/merkle/testing.zip`, and the repository variables `ESCROW_ADDRESS`, `RELAYER_URL` and `WALLETCONNECT_PROJECT_ID`), force-pushes the build to the `gh_pages` branch and deploys that branch to GitHub Pages, at https://claim.zilliqa.com | GitHub Actions |
+| `.github/workflows/pages.yaml` | builds the app (with the list's Merkle files and breakdowns, for now the Sepolia test list's, unzipped from `snapshot/merkle/files.zip`, and the repository variables `ESCROW_ADDRESS`, `RELAYER_URL` and `WALLETCONNECT_PROJECT_ID`), force-pushes the build to the `gh_pages` branch and deploys that branch to GitHub Pages, at https://claim.zilliqa.com | GitHub Actions |
 
 ## Branch strategy
 
@@ -93,7 +93,7 @@ DB=<zq2 node>/db.sqlite3 CHECKPOINT_FILE=<N>.ckpt SNAPSHOT_BLOCK=<N - 3600; an e
   the relayer answers CORS requests from any origin). Only release builds use Ethereum mainnet: debug and profile
   builds (the `Dockerfile`'s default `BUILD_PROFILE`) use Sepolia.
 - `pages.yaml` builds with the Sepolia test list for now (#51's base list and `TESTING.md`'s accounts, committed as
-  Merkle files in `snapshot/merkle/testing.zip`): bundle the published list once there is one. After editing
+  Merkle files in `snapshot/merkle/files.zip`); the published list replaces it in the same file. After editing
   `app/tool/testing/accounts.tsv`, run `accounts.py --doc TESTING.md` and rebuild the zip (`TESTING.md`; `pages.yaml`
   bundles the zip as committed and does not rebuild it); the Sepolia escrow's root is set once,
   so the accounts must not change after #57 sets it (the page would refuse every lookup). Its `ESCROW_ADDRESS`, `RELAYER_URL` (required; it fails without them) and `WALLETCONNECT_PROJECT_ID` are

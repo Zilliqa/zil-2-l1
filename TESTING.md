@@ -49,23 +49,25 @@ Its components lines split each amount evenly between the sources named (the rem
 page shows a breakdown for every row with more than a balance.
 
 - **CI/CD:** `pages.yaml` bundles its Merkle files and breakdowns with the claim page from
-  `snapshot/merkle/testing.zip`, built as below, checks them with `zil-snapshot verify` and prints their root and total
+  `snapshot/merkle/files.zip`, built as below, checks them with `zil-snapshot verify` and prints their root and total
   in the job summary. It does not rebuild them: an edit to the accounts reaches the page only with a rebuilt zip.
-  `ci.yaml` derives every account and checks that the table below is up to date.
+  `ci.yaml` derives every account and checks that the table below is up to date. Once the published list replaces
+  the test list in `snapshot/merkle/files.zip`, the test list's zip is `snapshot/merkle/files.zip` at the last commit
+  before that, and the commands below are for a branch off that commit, not for `main`.
 - **Locally:**
 
   ```bash
   python3 app/tool/testing/accounts.py --out /tmp/test-list    # --base-list <snapshot.csv> --base-components <components.tsv>
   LIST=/tmp/test-list/testing.csv COMPONENTS=/tmp/test-list/components.tsv app/tool/mock_merkle.sh
-  rm -f snapshot/merkle/testing.zip                             # the zip pages.yaml bundles
-  (cd app/merkle && zip -qrX -9 ../../snapshot/merkle/testing.zip shards components top.txt root.json -x '*.gitkeep')
-  zip -qjX snapshot/merkle/testing.zip snapshot/out/CHECKPOINT  # the base list's checkpoint
-  unzip -o snapshot/merkle/testing.zip -d app/merkle            # or only this: the committed files, to build the app
+  rm -f snapshot/merkle/files.zip                               # the zip pages.yaml bundles
+  (cd app/merkle && zip -qrX -9 ../../snapshot/merkle/files.zip shards components top.txt root.json -x '*.gitkeep')
+  zip -qjX snapshot/merkle/files.zip snapshot/out/CHECKPOINT    # the base list's checkpoint
+  unzip -o snapshot/merkle/files.zip -d app/merkle              # or only this: the committed files, to build the app
   scripts/governance.sh schedule set-root app/merkle/root.json  # #57, then execute after the delay; restart the relayer
   ```
 
 - **Changing the accounts:** edit `app/tool/testing/accounts.tsv` (its header says what each column holds), then
-  `python3 app/tool/testing/accounts.py --doc TESTING.md` and rebuild `snapshot/merkle/testing.zip` as above. The
+  `python3 app/tool/testing/accounts.py --doc TESTING.md` and rebuild `snapshot/merkle/files.zip` as above. The
   escrow's root is set once only: change the accounts before #57 sets it. After that the page must keep the list the
   root was set with (pin the commit, or the base list), and changes go through `set-entitlement` (#59) or a new
   deployment.
