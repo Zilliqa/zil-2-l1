@@ -1,0 +1,15 @@
+# ABOUTME: The mainnet relayer's chain settings: the escrow it calls; the gas ceiling and tip are the relayer's defaults
+# ABOUTME: Passed as --flag=value args: an env value 0x… loses its quotes in kustomize's output and reads as an integer
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zil-2-l1-relayer
+spec:
+  template:
+    spec:
+      containers:
+        - name: zil-2-l1-relayer
+          args:
+            # The mainnet escrow (proxy), from release v1.0.0 (deployment-mainnet.json).
+            - --escrow-address=0x2E669BAFbfcD5Ac83DD87C00430d4E3E9CAB4DdD

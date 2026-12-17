@@ -1,4 +1,4 @@
-# ABOUTME: Sepolia relayer at https://relayer.zilliqa.com (app zil-2-l1-relayer, z track staging, namespace -stg)
+# ABOUTME: Sepolia relayer at https://relayer-sepolia.zilliqa.com (app zil-2-l1-relayer, z track staging, namespace -stg)
 # ABOUTME: Redeployed from main's HEAD on every merge by .github/workflows/relayer.yaml
 
 apiVersion: kustomize.config.k8s.io/v1beta1
