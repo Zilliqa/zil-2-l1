@@ -52,8 +52,8 @@ page shows a breakdown for every row with more than a balance.
   `snapshot/merkle/files.zip`, built as below, checks them with `zil-snapshot verify` and prints their root and total
   in the job summary. It does not rebuild them: an edit to the accounts reaches the page only with a rebuilt zip.
   `ci.yaml` derives every account and checks that the table below is up to date. Once the published list replaces
-  the test list in `files.zip`, the test list's zip is `files.zip` at the last commit before that, and the commands
-  below are for a branch off that commit, not for `main`.
+  the test list in `snapshot/merkle/files.zip`, the test list's zip is `snapshot/merkle/files.zip` at the last commit
+  before that, and the commands below are for a branch off that commit, not for `main`.
 - **Locally:**
 
   ```bash

@@ -15,7 +15,8 @@ name: Pages
 # published list replaces it in the same file. The job unzips them into app/merkle, checks them with zil-snapshot
 # verify and prints their root and total, the ones to set on the escrow (its root.json, with scripts/governance.sh
 # schedule set-root). It does not rebuild them, so the page keeps the list the escrow's root is set with: a change
-# reaches it only with a rebuilt zip (TESTING.md). An app built with another list's files refuses every lookup.
+# reaches it only with a rebuilt zip (the test list's: TESTING.md). An app built with another list's files refuses
+# every lookup.
 #
 # Settings > Pages > Source must be "GitHub Actions", and its custom domain claim.zilliqa.com (a CNAME record to
 # zilliqa.github.io): the app is built for the root of its origin, so it does not load from <owner>.github.io/<repo>/.
