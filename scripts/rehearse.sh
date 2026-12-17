@@ -430,12 +430,16 @@ export LD_LIBRARY_PATH=$(dirname "$RAPIDSNARK")${LD_LIBRARY_PATH:+:$LD_LIBRARY_P
 RELAYER_PORT=$((PORT + 1)) CEILING=10000000000   # 10 gwei
 base_fee() { cast rpc --rpc-url "$RPC" anvil_setNextBlockBaseFeePerGas "$1" >/dev/null; cast rpc --rpc-url "$RPC" evm_mine >/dev/null; }
 base_fee 50000000000   # 50 gwei: above the ceiling
-JSONRPC=$RPC PRIVATE_KEY=$RELAYER_KEY ESCROW_ADDRESS=$ESCROW MAX_FEE_PER_GAS=$CEILING \
-  MAX_PRIORITY_FEE_PER_GAS=1000000000 GAS_POLL_SECS=1 LISTEN=127.0.0.1:$RELAYER_PORT \
-  RUST_LOG=info "$ROOT/relayer/target/debug/relayer" > "$WORK/relayer.log" 2>&1 & RELAYER_PID=$!
+# a batch waits up to 30 minutes after its first claim to fill: <batch size> is the number of claims each test sends
+start_relayer() {   # <batch size>
+  JSONRPC=$RPC PRIVATE_KEY=$RELAYER_KEY ESCROW_ADDRESS=$ESCROW MAX_FEE_PER_GAS=$CEILING \
+    MAX_PRIORITY_FEE_PER_GAS=1000000000 GAS_POLL_SECS=1 LISTEN=127.0.0.1:$RELAYER_PORT BATCH_SIZE=$1 \
+    RUST_LOG=info "$ROOT/relayer/target/debug/relayer" >> "$WORK/relayer.log" 2>&1 & RELAYER_PID=$!
+  for _ in $(seq 30); do curl -sf "http://127.0.0.1:$RELAYER_PORT/health" >/dev/null 2>&1 && break; sleep 1; done
+  curl -sf "http://127.0.0.1:$RELAYER_PORT/health" >/dev/null 2>&1 || fail "the relayer did not start"
+}
 relayer_log() { sed 's/\x1b\[[0-9;]*m//g' "$WORK/relayer.log"; }   # without the colours
-for _ in $(seq 30); do curl -sf "http://127.0.0.1:$RELAYER_PORT/health" >/dev/null 2>&1 && break; sleep 1; done
-curl -sf "http://127.0.0.1:$RELAYER_PORT/health" >/dev/null 2>&1 || fail "the relayer did not start"
+start_relayer 2   # the two relayed claims below
 submit() {   # <account> <calldata> [<destination of a ZK claim>] -> the relayer's JSON-RPC answer
   curl -s "http://127.0.0.1:$RELAYER_PORT/rpc" -H 'content-type: application/json' -d "$(jq -nc --arg a "$1" --arg d "$2" \
     --arg t "${3:-$1}" '{jsonrpc: "2.0", id: 1, method: "zil_sendTransaction", params: [{from: $a, to: $t, data: $d}]}')"
@@ -485,6 +489,9 @@ echo "both paid once topped up, in $BATCHES transaction(s)"
 # once paid, a second request of the account within 24 h is still refused before any RPC call
 submit "$RELAYED" "$RELAYED_CLAIM" | jq -e '.error.code == -32002' >/dev/null || fail "a second request within 24 h was accepted"
 GAS+=("relayer: last transaction ($([ "$BATCHES" = 1 ] && echo "2 claims batched" || echo "1 claim"))|$(relayer_log | grep -o 'gas_used=[0-9]*' | tail -1 | cut -d= -f2)")
+# the ZK claim below goes alone: a relayer with batches of one sends it without waiting for others
+kill "$RELAYER_PID"; wait "$RELAYER_PID" 2>/dev/null || true
+start_relayer 1
 # the legacy account after its correction (4e): the proof that was paid is refused, which does not use up the
 # allowance of the new proof; the relayer pays that one to its destination
 submit "$SOURCE" "$TOOL_ZK" "$DESTINATION" | jq -e '.error.message | test("has been paid before")' >/dev/null \

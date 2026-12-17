@@ -1,5 +1,6 @@
-//! The claim worker: claims wait in the queue while the escrow is paused, the base fee is above the gas ceiling or
-//! the relayer's balance does not pay for the waiting batch at the ceiling (the node refuses a transaction that the
+//! The claim worker: a batch holds the first claim in the queue and those that arrive within `BATCH_TIMEOUT` of it,
+//! up to the batch size; it waits while the escrow is paused, the base fee is above the gas ceiling or the relayer's
+//! balance does not pay for it at the ceiling (the node refuses a transaction that the
 //! sender's balance does not cover at its `maxFeePerGas`); then each is simulated, and those that pass go out in one
 //! batch through Multicall3 (`aggregate3` with `allowFailure`, so a claim that reverts does not sink the others) as a
 //! type-2 transaction whose `maxFeePerGas` is the ceiling. The claims' outcomes are not checked: a claimant whose
@@ -19,7 +20,11 @@ use alloy::{
     sol_types::SolCall,
 };
 use anyhow::Context as _;
-use tokio::{sync::mpsc::Receiver, task::JoinHandle, time::sleep};
+use tokio::{
+    sync::mpsc::Receiver,
+    task::JoinHandle,
+    time::{Instant, sleep, timeout_at},
+};
 use tracing::{error, info, warn};
 
 use crate::ValidatedClaim;
@@ -33,6 +38,8 @@ const GAS_BUFFER_PERCENT: u64 = 120;
 /// How long to wait for a batch's receipt; a transaction whose fee cap the base fee overtook may wait longer, and the
 /// pending nonce keeps counting it.
 const RECEIPT_TIMEOUT: Duration = Duration::from_mins(30);
+/// How long a batch waits after its first claim for others to fill it.
+const BATCH_TIMEOUT: Duration = Duration::from_mins(30);
 /// A conservative estimate of the dearest claim's gas, a ZK claim's (`eth_estimateGas`, intrinsic gas and calldata
 /// included): the Groth16 verification and the claim take up to ~301k gas in the contract tests, and the 21k
 /// intrinsic gas and a full Merkle proof's calldata and hashing add some 45k more.
@@ -61,7 +68,8 @@ pub struct BatchConfig {
     pub max_fee_per_gas: u128,
     /// The tip, capped at the ceiling.
     pub max_priority_fee_per_gas: u128,
-    /// The most claims per transaction; a batch holds those queued when its wait ends, up to this.
+    /// The most claims per transaction; a batch holds its first claim and those that arrive within `BATCH_TIMEOUT`
+    /// of it, up to this.
     pub batch_size: usize,
     /// Multicall3, if the chain has it; without it every claim goes out alone.
     pub multicall: Option<Address>,
@@ -103,21 +111,20 @@ pub fn spawn_worker(
     let batch_size = config.multicall.map_or(1, |_| config.batch_size.max(1));
     tokio::spawn(async move {
         while let Some(first) = receiver.recv().await {
-            // the batch's size: the first claim and those queued behind it, up to batch_size
-            let size = queued_batch_size(&receiver, batch_size);
+            // the batch: the first claim and those that arrive within BATCH_TIMEOUT of it, up to batch_size
+            let batch = collect_batch(first, &mut receiver, batch_size, BATCH_TIMEOUT).await;
             if let Err(err) = wait_for_funds_and_open(
                 &upstream,
                 escrow,
                 signer.address(),
-                reserve(size, config.max_fee_per_gas),
+                reserve(batch.len(), config.max_fee_per_gas),
                 &config,
             )
             .await
             {
-                error!(error = ?err, "could not read the balance, the base fee or the pause; dropping the claim");
+                error!(error = ?err, claims = batch.len(), "could not read the balance, the base fee or the pause; dropping the batch");
                 continue;
             }
-            let batch = collect_batch(first, &mut receiver, size);
             // simulate after the wait: a claim may have been paid meanwhile, or its signature expired
             let (ready, gas) = simulate(&upstream, escrow, signer.address(), batch).await;
             if ready.is_empty() {
@@ -135,13 +142,6 @@ pub fn spawn_worker(
     })
 }
 
-/// The size of the batch that `first`, just received, would start now: it and the claims queued behind it, up to
-/// `batch_size`.
-#[inline]
-fn queued_batch_size(receiver: &Receiver<ValidatedClaim>, batch_size: usize) -> usize {
-    receiver.len().strict_add(1).min(batch_size)
-}
-
 /// What a batch of `size` claims can cost: each claim as dear as a ZK claim, with the same buffer as a batch's gas
 /// limit, at the ceiling.
 #[inline]
@@ -149,17 +149,21 @@ fn reserve(size: usize, max_fee_per_gas: u128) -> U256 {
     U256::from(MAX_CLAIM_GAS * size as u64 * GAS_BUFFER_PERCENT / 100) * U256::from(max_fee_per_gas)
 }
 
-/// The batch: `first` and the claims queued behind it, up to `batch_size` accounts (the size the balance was checked
-/// for). One claim per account: a later claim of an account replaces its earlier one, which would
-/// pass its own simulation but revert inside the batch once the other is paid.
-fn collect_batch(
+/// The batch: `first` and the claims that arrive within `window` of it, up to `batch_size` accounts; it is complete
+/// once it holds `batch_size` accounts, `window` is over or the queue is closed. One claim per account: a later claim
+/// of an account replaces its earlier one, which would pass its own simulation but revert inside the batch once the
+/// other is paid.
+async fn collect_batch(
     first: ValidatedClaim,
     receiver: &mut Receiver<ValidatedClaim>,
     batch_size: usize,
+    window: Duration,
 ) -> Vec<ValidatedClaim> {
+    let deadline = Instant::now() + window;
     let mut batch = HashMap::<B256, ValidatedClaim>::from([(first.claimant, first)]);
     while batch.len() < batch_size {
-        let Ok(claim) = receiver.try_recv() else {
+        // recv() is cancel-safe: a claim is not lost when the window ends
+        let Ok(Some(claim)) = timeout_at(deadline, receiver.recv()).await else {
             break;
         };
         if let Some(earlier) = batch.insert(claim.claimant, claim) {
@@ -387,33 +391,65 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_later_claim_of_an_account_replaces_the_earlier_in_the_batch() {
+    const WINDOW: Duration = BATCH_TIMEOUT;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_claim_of_an_account_replaces_the_earlier_in_the_batch() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
         for queued in [claim(2, 20), claim(1, 11), claim(3, 30), claim(4, 40)] {
             sender.try_send(queued).unwrap();
         }
-        let mut batch = collect_batch(claim(1, 10), &mut receiver, 3);
+        let start = Instant::now();
+        let mut batch = collect_batch(claim(1, 10), &mut receiver, 3, WINDOW).await;
+        // full: it does not wait for the window to end
+        assert_eq!(start.elapsed(), Duration::ZERO);
         batch.sort_by_key(|c| c.claimant);
         let calldata: Vec<_> = batch.iter().map(|c| c.calldata[0]).collect();
         assert_eq!(calldata, [11, 20, 30]);
         // the claim beyond the batch's size waits for the next batch
         assert_eq!(receiver.try_recv().unwrap().calldata[0], 40);
-        // without Multicall3 (size 1), a batch is the first claim alone
-        assert_eq!(collect_batch(claim(5, 50), &mut receiver, 1).len(), 1);
+        // without Multicall3 (size 1), a batch is the first claim alone, at once
+        assert_eq!(
+            collect_batch(claim(5, 50), &mut receiver, 1, WINDOW)
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_waits_for_claims_up_to_the_window() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        // claims that arrive within the window join the batch
+        let late = tokio::spawn(async move {
+            sleep(WINDOW / 2).await;
+            sender.send(claim(2, 20)).await.unwrap();
+            sleep(WINDOW).await;
+            sender.send(claim(3, 30)).await.unwrap();
+            sender
+        });
+        let start = Instant::now();
+        let batch = collect_batch(claim(1, 10), &mut receiver, 3, WINDOW).await;
+        // not full: it goes out when the window ends, without the claim that comes after
+        assert_eq!(start.elapsed(), WINDOW);
+        assert_eq!(batch.len(), 2);
+        let sender = late.await.unwrap();
+        assert_eq!(receiver.try_recv().unwrap().calldata[0], 30);
+        // a closed queue ends the batch at once
+        drop(sender);
+        let start = Instant::now();
+        assert_eq!(
+            collect_batch(claim(4, 40), &mut receiver, 3, WINDOW)
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     #[test]
-    fn a_batch_grows_with_the_queue_up_to_its_size() {
-        let (sender, receiver) = tokio::sync::mpsc::channel(8);
-        assert_eq!(queued_batch_size(&receiver, 3), 1);
-        // claims that queue up during the wait raise the size, and with it the reserve
-        sender.try_send(claim(1, 10)).unwrap();
-        assert_eq!(queued_batch_size(&receiver, 3), 2);
-        for queued in [claim(2, 20), claim(3, 30), claim(4, 40)] {
-            sender.try_send(queued).unwrap();
-        }
-        assert_eq!(queued_batch_size(&receiver, 3), 3);
+    fn the_reserve_pays_for_the_batch_at_the_ceiling() {
         // 400k gas a claim plus 20%, at the ceiling
         assert_eq!(reserve(2, 10), U256::from(2 * 480_000 * 10));
     }
