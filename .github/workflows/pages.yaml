@@ -10,13 +10,12 @@ name: Pages
 #                             Its allowlist on dashboard.reown.com must hold https://claim.zilliqa.com
 # They are public: they end up in the built app.
 #
-# For now the app bundles the Merkle files of the Sepolia test list, committed in snapshot/merkle/testing.zip: the base
-# list of #51 (the compilation chosen in #38) and the test accounts of TESTING.md (app/tool/testing/accounts.tsv). The
-# job unzips them into app/merkle, checks them with zil-snapshot verify and prints their root and total, the ones to set
-# on the Sepolia escrow (its root.json, with scripts/governance.sh schedule set-root). It does not rebuild them, so the
-# page keeps the list the escrow's root is set with: an edit to accounts.tsv reaches it only with a rebuilt zip
-# (TESTING.md). Replace it with the published list once there is one. An app built with another list's files refuses
-# every lookup.
+# The app bundles the Merkle files committed in snapshot/merkle/files.zip: for now the Sepolia test list, the base list
+# of #51 (the compilation chosen in #38) and the test accounts of TESTING.md (app/tool/testing/accounts.tsv); the
+# published list replaces it in the same file. The job unzips them into app/merkle, checks them with zil-snapshot
+# verify and prints their root and total, the ones to set on the escrow (its root.json, with scripts/governance.sh
+# schedule set-root). It does not rebuild them, so the page keeps the list the escrow's root is set with: a change
+# reaches it only with a rebuilt zip (TESTING.md). An app built with another list's files refuses every lookup.
 #
 # Settings > Pages > Source must be "GitHub Actions", and its custom domain claim.zilliqa.com (a CNAME record to
 # zilliqa.github.io): the app is built for the root of its origin, so it does not load from <owner>.github.io/<repo>/.
@@ -75,7 +74,7 @@ jobs:
           workspaces: snapshot
       - name: Merkle files
         run: |
-          unzip -q -o snapshot/merkle/testing.zip -d app/merkle
+          unzip -q -o snapshot/merkle/files.zip -d app/merkle
           (cd snapshot && cargo build --release --locked -q)
           snapshot/target/release/zil-snapshot verify app/merkle > "$RUNNER_TEMP/verify.json"
           { echo '```json'; cat "$RUNNER_TEMP/verify.json"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
