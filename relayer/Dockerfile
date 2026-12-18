@@ -9,9 +9,12 @@ ARG BUILD_PROFILE=debug
 FROM rust:1.99-trixie AS rust-build
 ARG BUILD_PROFILE
 WORKDIR /src/relayer
-COPY ./Cargo.toml ./Cargo.lock ./
+COPY ./Cargo.toml ./Cargo.lock ./build.rs ./
 COPY ./src ./src
 COPY ./groth16_final.vkey ./
+# the version web3_clientVersion reports (build.rs; the build has no .git): `git describe --tags --always`
+ARG GIT_VERSION=unknown
+ENV GIT_VERSION=${GIT_VERSION}
 # COPY relayer/accounts.bin ./
 # Cargo's dev profile outputs to target/debug, so BUILD_PROFILE doubles as the dir name
 RUN if [ "$BUILD_PROFILE" = "release" ]; then \

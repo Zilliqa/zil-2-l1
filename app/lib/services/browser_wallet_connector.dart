@@ -122,8 +122,9 @@ class BrowserWalletConnector implements WalletConnector {
 
   @override
   Future<String?> connect(String walletId) async {
-    if (walletId == WalletOption.walletConnect.id)
+    if (walletId == WalletOption.walletConnect.id) {
       return _connectWalletConnect();
+    }
 
     final detail = _discoveredProviders[walletId];
     if (detail == null) {

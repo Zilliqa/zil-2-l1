@@ -58,6 +58,8 @@ const RATE_LIMIT_WINDOW: Duration = Duration::from_hours(24);
 const CHECK_ATTEMPTS: u32 = 3;
 const CHECK_RETRY_PAUSE: Duration = Duration::from_millis(500);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// `web3_clientVersion`: the git tag and commit the relayer was built from (`build.rs`).
+const CLIENT_VERSION: &str = concat!("Zilliqa/", env!("RELAYER_GIT_VERSION"));
 
 /// The largest request body: a ZK claim with its leaf and Merkle proof (~22 hashes) is ~2.6 KB with its JSON, and
 /// 4 KiB leaves room for proofs of up to ~40 hashes.
@@ -345,13 +347,27 @@ fn rpc_error(code: i32, err: impl Display) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(code, err.to_string(), None::<()>)
 }
 
-/// Serves JSON-RPC over HTTP (`zil_sendTransaction`, on any path) and `GET /health`, proxied to [`HEALTH_METHOD`].
-async fn start_server(relayer: Relayer, listen: &str) -> anyhow::Result<ServerHandle> {
+/// The JSON-RPC methods: `zil_sendTransaction`, `eth_chainId` (the upstream chain's, as a hex quantity: the app checks
+/// it against its own), `web3_clientVersion` and `system_health`.
+fn rpc_module(relayer: Relayer, chain_id: u64) -> anyhow::Result<RpcModule<Relayer>> {
     let mut module = RpcModule::new(relayer);
     module.register_async_method("zil_sendTransaction", |params, relayer, _| async move {
         send_transaction(&relayer, params).await
     })?;
+    let chain_id = format!("{:#x}", chain_id);
+    module.register_method("eth_chainId", move |_, _, _| chain_id.clone())?;
+    module.register_method("web3_clientVersion", |_, _, _| CLIENT_VERSION)?;
     module.register_method("system_health", |_, _, _| "ok")?;
+    Ok(module)
+}
+
+/// Serves [`rpc_module`] over HTTP (on any path) and `GET /health`, proxied to `system_health`.
+async fn start_server(
+    relayer: Relayer,
+    listen: &str,
+    chain_id: u64,
+) -> anyhow::Result<ServerHandle> {
+    let module = rpc_module(relayer, chain_id)?;
 
     let config = ServerConfig::builder()
         .http_only()
@@ -485,7 +501,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         verify,
     };
 
-    let handle = start_server(relayer.clone(), &args.listen).await?;
+    let handle = start_server(relayer.clone(), &args.listen, chain_id).await?;
     info!(listen = %args.listen, "relayer JSON-RPC server listening");
 
     tokio::select! {
@@ -536,8 +552,49 @@ fn main() -> anyhow::Result<()> {
 mod tests {
     use alloy::primitives::U256;
 
-    use super::check_entitlement;
-    use crate::claim_format::ClaimFormat;
+    use std::sync::Arc;
+
+    use alloy::{
+        primitives::{Address, B256},
+        providers::{Provider, ProviderBuilder},
+    };
+    use pacekeeper::fixed::FixedRateLimiter;
+    use tokio::sync::{Semaphore, mpsc};
+
+    use super::{CLIENT_VERSION, RATE_LIMIT_WINDOW, Relayer, check_entitlement, rpc_module};
+    use crate::claim_format::{ClaimFormat, Rules};
+
+    /// A relayer whose upstream is never called: the methods tested read nothing on-chain.
+    fn offline_relayer(chain_id: u64) -> Relayer {
+        let (queue, _) = mpsc::channel(1);
+        Relayer {
+            limiter: Arc::new(FixedRateLimiter::new(1, RATE_LIMIT_WINDOW).unwrap()),
+            upstream: ProviderBuilder::new()
+                .connect_http("http://127.0.0.1:1".parse().unwrap())
+                .erased(),
+            rules: Rules {
+                root: B256::repeat_byte(1),
+                min_entitlement: U256::ZERO,
+                chain_id,
+                escrow: Address::ZERO,
+                claim_window: 0,
+                zk_domain: U256::from(chain_id),
+            },
+            queue,
+            verify: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_eth_chain_id_and_web3_client_version() {
+        let module = rpc_module(offline_relayer(11_155_111), 11_155_111).unwrap();
+        let chain_id: String = module.call("eth_chainId", [(); 0]).await.unwrap();
+        assert_eq!(chain_id, "0xaa36a7");
+        let version: String = module.call("web3_clientVersion", [(); 0]).await.unwrap();
+        assert_eq!(version, CLIENT_VERSION);
+        let health: String = module.call("system_health", [(); 0]).await.unwrap();
+        assert_eq!(health, "ok");
+    }
 
     #[test]
     fn sponsors_an_entitlement_at_the_minimum_whose_proof_has_not_been_paid() {
@@ -553,6 +610,12 @@ mod tests {
         // a correction of a legacy account that has claimed: its paid proof is refused, whatever the amount
         assert!(refusal(1_000, true).contains("this proof has been paid"));
         assert!(refusal(999, true).contains("this proof has been paid"));
+    }
+
+    #[test]
+    fn client_version_names_zilliqa_and_the_build() {
+        let version = CLIENT_VERSION.strip_prefix("Zilliqa/").unwrap();
+        assert!(!version.is_empty());
     }
 
     #[test]

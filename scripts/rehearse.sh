@@ -444,6 +444,14 @@ submit() {   # <account> <calldata> [<destination of a ZK claim>] -> the relayer
   curl -s "http://127.0.0.1:$RELAYER_PORT/rpc" -H 'content-type: application/json' -d "$(jq -nc --arg a "$1" --arg d "$2" \
     --arg t "${3:-$1}" '{jsonrpc: "2.0", id: 1, method: "zil_sendTransaction", params: [{from: $a, to: $t, data: $d}]}')"
 }
+rpc_call() {   # <method> -> the relayer's JSON-RPC answer to a call without parameters
+  curl -s "http://127.0.0.1:$RELAYER_PORT/rpc" -H 'content-type: application/json' \
+    -d "$(jq -nc --arg m "$1" '{jsonrpc: "2.0", id: 1, method: $m, params: []}')"
+}
+# the app's relayer check: eth_chainId must be the chain's (anvil runs with --chain-id 1)
+rpc_call eth_chainId | jq -e '.result == "0x1"' >/dev/null || fail "the relayer's eth_chainId is not 0x1: $(rpc_call eth_chainId)"
+rpc_call web3_clientVersion | jq -e '.result | startswith("Zilliqa/")' >/dev/null \
+  || fail "the relayer's web3_clientVersion is not Zilliqa/<version>: $(rpc_call web3_clientVersion)"
 # the chain's clock runs ahead of the wall clock by the warps above; the relayer checks deadlines against the wall
 # clock, the escrow against the chain's: an hour after the chain's time satisfies both
 SOON=$(( $(cast block --rpc-url "$RPC" latest -f timestamp) + 3600 ))

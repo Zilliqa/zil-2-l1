@@ -138,7 +138,7 @@ Future<(ClaimFlowService, _Wallet, _Entitlements, _Balances)> _connected(
     manualSubmissionService:
         relayer ??
         ManualSubmissionService(
-          client: MockClient((_) async => http.Response('{"jsonrpc":"2.0","id":0,"result":"ok"}', 200)),
+          client: MockClient((_) async => _chainIdResponse()),
         ),
     entitlementReader: entitlements,
   );
@@ -205,7 +205,7 @@ void main() {
     Map<String, dynamic>? sent;
     final relayer = ManualSubmissionService(
       client: MockClient((request) async {
-        if (request.method == 'GET') return http.Response('ok', 200); // the health check
+        if (_isChainIdCall(request)) return _chainIdResponse(); // the relayer's check
         sent = ((jsonDecode(request.body) as Map<String, dynamic>)['params'] as List)[0] as Map<String, dynamic>;
         return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
       }),
@@ -367,7 +367,7 @@ void main() {
     await tester.runAsync(() async {
       final relayer = ManualSubmissionService(
         client: MockClient((request) async {
-          if (request.method == 'GET') return http.Response('ok', 200); // the health check
+          if (_isChainIdCall(request)) return _chainIdResponse(); // the relayer's check
           relayed++;
           return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
         }),
@@ -408,7 +408,11 @@ void main() {
     late ClaimFlowService flow;
     await tester.runAsync(() async {
       final relayer = ManualSubmissionService(
-        client: MockClient((_) async => http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': accepted}), 200)),
+        client: MockClient(
+          (request) async => _isChainIdCall(request)
+              ? _chainIdResponse()
+              : http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': accepted}), 200),
+        ),
       );
       (flow, _, _, _) = await _connected(_signer, relayer: relayer);
       flow.continueFlow(); // account type: individual
@@ -435,7 +439,7 @@ void main() {
     Map<String, dynamic>? sent;
     final relayer = ManualSubmissionService(
       client: MockClient((request) async {
-        if (request.method == 'GET') return http.Response('ok', 200); // the health check
+        if (_isChainIdCall(request)) return _chainIdResponse(); // the relayer's check
         sent = ((jsonDecode(request.body) as Map<String, dynamic>)['params'] as List)[0] as Map<String, dynamic>;
         return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
       }),
@@ -460,13 +464,13 @@ void main() {
     });
   });
 
-  testWidgets('while the relayer\'s health check fails, Gasless Submission is disabled', (tester) async {
+  testWidgets('while the relayer\'s eth_chainId check fails, Gasless Submission is disabled', (tester) async {
     late ClaimFlowService flow;
     var relayed = 0;
     await tester.runAsync(() async {
       final relayer = ManualSubmissionService(
         client: MockClient((request) async {
-          if (request.method == 'GET') return http.Response('unavailable', 503);
+          if (_isChainIdCall(request)) return http.Response('unavailable', 503);
           relayed++;
           return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${'cd' * 32}'}), 200);
         }),
@@ -491,3 +495,13 @@ void main() {
     expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Submit on Ethereum')).onPressed, isNotNull);
   });
 }
+
+/// Whether [request] is the relayer's check, `eth_chainId`.
+bool _isChainIdCall(http.Request request) =>
+    (jsonDecode(request.body) as Map<String, dynamic>)['method'] == 'eth_chainId';
+
+/// The relayer's answer to `eth_chainId`: the escrow's chain.
+http.Response _chainIdResponse() => http.Response(
+  jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${EscrowConfig.chainId.toRadixString(16)}'}),
+  200,
+);
