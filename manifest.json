@@ -1,0 +1,19 @@
+{
+    "name": "Zilliqa Ethereum Escrow Claims",
+    "short_name": "Zilliqa Claims",
+    "start_url": ".",
+    "display": "standalone",
+    "background_color": "#F3F2EF",
+    "theme_color": "#F3F2EF",
+    "description": "Guided Zilliqa Ethereum Escrow claim portal",
+    "orientation": "portrait-primary",
+    "prefer_related_applications": false,
+    "icons": [
+        {
+            "src": "zil.png",
+            "sizes": "400x400",
+            "type": "image/png",
+            "purpose": "any"
+        }
+    ]
+}
