@@ -58,6 +58,8 @@ const RATE_LIMIT_WINDOW: Duration = Duration::from_hours(24);
 const CHECK_ATTEMPTS: u32 = 3;
 const CHECK_RETRY_PAUSE: Duration = Duration::from_millis(500);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// `web3_clientVersion`: the git tag and commit the relayer was built from (`build.rs`).
+const CLIENT_VERSION: &str = concat!("Zilliqa/", env!("RELAYER_GIT_VERSION"));
 
 /// The largest request body: a ZK claim with its leaf and Merkle proof (~22 hashes) is ~2.6 KB with its JSON, and
 /// 4 KiB leaves room for proofs of up to ~40 hashes.
@@ -345,12 +347,20 @@ fn rpc_error(code: i32, err: impl Display) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(code, err.to_string(), None::<()>)
 }
 
-/// Serves JSON-RPC over HTTP (`zil_sendTransaction`, on any path) and `GET /health`, proxied to [`HEALTH_METHOD`].
-async fn start_server(relayer: Relayer, listen: &str) -> anyhow::Result<ServerHandle> {
+/// Serves JSON-RPC over HTTP (`zil_sendTransaction`, `eth_chainId` and `web3_clientVersion`, on any path) and
+/// `GET /health`, proxied to `system_health`.
+async fn start_server(
+    relayer: Relayer,
+    listen: &str,
+    chain_id: u64,
+) -> anyhow::Result<ServerHandle> {
     let mut module = RpcModule::new(relayer);
     module.register_async_method("zil_sendTransaction", |params, relayer, _| async move {
         send_transaction(&relayer, params).await
     })?;
+    let chain_id = format!("{:#x}", chain_id);
+    module.register_method("eth_chainId", move |_, _, _| chain_id.clone())?;
+    module.register_method("web3_clientVersion", |_, _, _| CLIENT_VERSION)?;
     module.register_method("system_health", |_, _, _| "ok")?;
 
     let config = ServerConfig::builder()
@@ -485,7 +495,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         verify,
     };
 
-    let handle = start_server(relayer.clone(), &args.listen).await?;
+    let handle = start_server(relayer.clone(), &args.listen, chain_id).await?;
     info!(listen = %args.listen, "relayer JSON-RPC server listening");
 
     tokio::select! {
@@ -536,7 +546,7 @@ fn main() -> anyhow::Result<()> {
 mod tests {
     use alloy::primitives::U256;
 
-    use super::check_entitlement;
+    use super::{CLIENT_VERSION, check_entitlement};
     use crate::claim_format::ClaimFormat;
 
     #[test]
@@ -553,6 +563,12 @@ mod tests {
         // a correction of a legacy account that has claimed: its paid proof is refused, whatever the amount
         assert!(refusal(1_000, true).contains("this proof has been paid"));
         assert!(refusal(999, true).contains("this proof has been paid"));
+    }
+
+    #[test]
+    fn client_version_names_zilliqa_and_the_build() {
+        let version = CLIENT_VERSION.strip_prefix("Zilliqa/").unwrap();
+        assert!(!version.is_empty());
     }
 
     #[test]

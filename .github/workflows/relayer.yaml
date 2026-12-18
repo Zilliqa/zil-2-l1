@@ -37,12 +37,22 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      # web3_clientVersion: the describe of the last commit that touched relayer/, so the image's build stays a cache
+      # hit while relayer/ does not change
+      - name: Relayer version
+        id: version
+        run: echo "git=$(git describe --tags --always "$(git log -1 --format=%H -- relayer)")" >> "$GITHUB_OUTPUT"
 
       - name: Docker build and push
         uses: Zilliqa/gh-actions-workflows/actions/ci-dockerized-app-build-push@v4
         with:
           context: relayer
-          build-args: BUILD_PROFILE=release
+          build-args: |
+            BUILD_PROFILE=release
+            GIT_VERSION=${{ steps.version.outputs.git }}
           push: ${{ github.event_name == 'push' }}
           # The action appends the commit's 8-char SHA, the tag z deploys.
           tag: ${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}
