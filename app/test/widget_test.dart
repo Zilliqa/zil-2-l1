@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -535,9 +537,15 @@ String _legacyCalldata({required int chainId, required String destination}) {
       words.join();
 }
 
-/// A relayer whose `GET /health` answers.
-ManualSubmissionService _healthyRelayer() =>
-    ManualSubmissionService(client: MockClient((_) async => http.Response('{"jsonrpc":"2.0","id":0,"result":"ok"}', 200)));
+/// A relayer that answers `eth_chainId` with the escrow's chain.
+ManualSubmissionService _healthyRelayer() => ManualSubmissionService(
+  client: MockClient(
+    (_) async => http.Response(
+      jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x${EscrowConfig.chainId.toRadixString(16)}'}),
+      200,
+    ),
+  ),
+);
 
 class _FakeWalletConnector implements WalletConnector {
   static const _wallet = WalletOption(

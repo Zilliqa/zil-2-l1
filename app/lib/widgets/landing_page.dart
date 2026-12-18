@@ -2,14 +2,31 @@ import 'package:material_ui/material_ui.dart';
 
 import '../config.dart';
 import '../models/claim_step.dart';
+import '../services/manual_submission_service.dart';
 import 'claim_shared_widgets.dart';
 import 'claim_theme.dart';
 import 'entitlement_checker.dart';
+
+/// Reads the backend's version, e.g. the relayer's `web3_clientVersion`.
+typedef VersionLookup = Future<String> Function();
+
+/// The relayer's `web3_clientVersion`, or `unreachable` when it cannot be read.
+Future<String> lookUpRelayerVersion() async {
+  final service = ManualSubmissionService();
+  try {
+    return await service.clientVersion(endpoint: EscrowConfig.relayerUrl);
+  } on Object {
+    return 'unreachable';
+  } finally {
+    service.dispose();
+  }
+}
 
 class LandingPage extends StatelessWidget {
   const LandingPage({
     required this.onGetStarted,
     this.entitlementLookup = lookUpEntitlement,
+    this.backendVersionLookup = lookUpRelayerVersion,
     super.key,
   });
 
@@ -17,6 +34,9 @@ class LandingPage extends StatelessWidget {
 
   /// The read-only check's lookup (replaced in tests).
   final EntitlementLookup entitlementLookup;
+
+  /// The backend version's lookup (replaced in tests).
+  final VersionLookup backendVersionLookup;
 
   @override
   Widget build(BuildContext context) {
@@ -53,9 +73,9 @@ class LandingPage extends StatelessWidget {
               const SizedBox(height: 64),
               const Divider(color: ClaimColors.rule),
               const SizedBox(height: 24),
-              const Row(
+              Row(
                 children: [
-                  Expanded(
+                  const Expanded(
                     child: Text(
                       'A guided process, from start to finish.',
                       style: TextStyle(
@@ -65,12 +85,8 @@ class LandingPage extends StatelessWidget {
                       ),
                     ),
                   ),
-                  SizedBox(width: 16),
-                  Text(
-                    'ver: ${EscrowConfig.appVersion}',
-                    key: Key('app-version'),
-                    style: TextStyle(color: ClaimColors.mutedInk, fontSize: 12),
-                  ),
+                  const SizedBox(width: 16),
+                  _Versions(backendVersionLookup: backendVersionLookup),
                 ],
               ),
               const SizedBox(height: 40),
@@ -81,6 +97,40 @@ class LandingPage extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// The frontend's build version and the backend's (the relayer's `web3_clientVersion`, read once).
+class _Versions extends StatefulWidget {
+  const _Versions({required this.backendVersionLookup});
+
+  final VersionLookup backendVersionLookup;
+
+  @override
+  State<_Versions> createState() => _VersionsState();
+}
+
+class _VersionsState extends State<_Versions> {
+  late final Future<String> _backendVersion = _readBackendVersion();
+
+  Future<String> _readBackendVersion() async {
+    try {
+      return await widget.backendVersionLookup();
+    } on Object {
+      return 'unreachable';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<String>(
+      future: _backendVersion,
+      builder: (context, snapshot) => Text(
+        'FE: ${EscrowConfig.appVersion}; BE: ${snapshot.data ?? '…'}',
+        key: const Key('app-version'),
+        style: const TextStyle(color: ClaimColors.mutedInk, fontSize: 12),
       ),
     );
   }

@@ -80,21 +80,49 @@ class ManualSubmissionService {
     return hash;
   }
 
-  /// Whether the relayer answers `GET /health` with a success: its health URL is `health` resolved against
-  /// [endpoint] (`/rpc` → `/health`, `https://relayer.example/rpc` → `https://relayer.example/health`).
-  Future<bool> isAvailable({required String endpoint}) async {
+  /// Whether the relayer at [endpoint] is up and relays to [chainId]: it answers `eth_chainId` with that chain's ID. A
+  /// relayer for another chain (e.g. a Sepolia relayer behind a mainnet build) is reported as unavailable.
+  Future<bool> isAvailable({required String endpoint, required int chainId}) async {
     try {
       final client = _client ??= http.Client();
       final response = await client
-          .get(healthUrl(endpoint))
+          .post(
+            Uri.parse(endpoint),
+            headers: const {'content-type': 'application/json'},
+            body: jsonEncode({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_chainId', 'params': []}),
+          )
           .timeout(const Duration(seconds: 10));
-      return response.statusCode >= 200 && response.statusCode < 300;
+      if (response.statusCode < 200 || response.statusCode >= 300) return false;
+      final payload = jsonDecode(response.body);
+      if (payload is! Map<String, dynamic>) return false;
+      final result = payload['result'];
+      if (result is! String || !RegExp(r'^0x[0-9a-fA-F]+$').hasMatch(result)) return false;
+      return BigInt.parse(result.substring(2), radix: 16) == BigInt.from(chainId);
     } on Object {
       return false;
     }
   }
 
-  static Uri healthUrl(String endpoint) => Uri.parse(endpoint).resolve('health');
+  /// The relayer's `web3_clientVersion` (e.g. `Zilliqa/v1.2.0-3-gabcdef0`); throws when it cannot be read.
+  Future<String> clientVersion({required String endpoint}) async {
+    final client = _client ??= http.Client();
+    final response = await client
+        .post(
+          Uri.parse(endpoint),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode({'jsonrpc': '2.0', 'id': 1, 'method': 'web3_clientVersion', 'params': []}),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw StateError('The relayer answered HTTP ${response.statusCode}.');
+    }
+    final payload = jsonDecode(response.body);
+    final result = payload is Map<String, dynamic> ? payload['result'] : null;
+    if (result is! String || result.isEmpty) {
+      throw const FormatException('The relayer returned no client version.');
+    }
+    return result;
+  }
 
   /// The relayer's refusal as the holder reads it: its freeze refusal (`claim is frozen until <unix seconds>`, the
   /// escrow's `frozenUntil` of the account) gets the time as a UTC date; any other message is kept as it is.
