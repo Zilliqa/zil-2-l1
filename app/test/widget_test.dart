@@ -201,6 +201,13 @@ void main() {
     await tester.tap(find.text('Get Started'));
     await tester.pumpAndSettle();
     expect(find.text('Connect your wallet'), findsOneWidget);
+    // the version line sits under the wizard's footer, as on the landing page
+    final versions = find.textContaining('FE: ${EscrowConfig.appVersion}; BE: ');
+    expect(versions, findsOneWidget);
+    expect(
+      tester.getTopLeft(versions).dy,
+      greaterThan(tester.getTopLeft(find.text('Verify the destination before signing a transaction.')).dy),
+    );
 
     await tester.tap(find.text('Connect MetaMask'));
     await tester.pumpAndSettle();

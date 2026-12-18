@@ -1,5 +1,6 @@
 import 'package:claim_app/config.dart';
 import 'package:claim_app/widgets/landing_page.dart';
+import 'package:claim_app/widgets/version_line.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
