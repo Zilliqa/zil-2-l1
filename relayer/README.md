@@ -24,7 +24,7 @@ The worker (`worker::spawn_worker`):
 
 ## JSON-RPC API
 
-The server answers JSON-RPC over HTTP `POST` (on any path; the app uses `/rpc`) and `GET /health`, which is proxied to the `system_health` method and answers `"ok"`. It does not serve the claim app. Single claim method: `zil_sendTransaction`; besides it, `eth_chainId` (the upstream chain's ID, hex) and `web3_clientVersion` (`Zilliqa/<git describe>`, fixed at build time by `build.rs`; a Docker build takes it from the `GIT_VERSION` build argument). Batch requests are refused. It accepts an `eth_sendTransaction`-shaped object (`from`, `to`, `data`/`input`). Request bodies are capped at 4 KiB: a claim carries its leaf and Merkle proof (~22 hashes; the limit fits up to ~40).
+The server answers JSON-RPC over HTTP `POST` (on any path; the app uses `/rpc`) and `GET /health`, which is proxied to the `system_health` method and answers `"ok"`. It does not serve the claim app. Single claim method: `zil_sendTransaction`; besides it, `eth_chainId` (the upstream chain's ID, hex, read at startup: the claim app offers Gasless Submission only while it is the app's chain) and `web3_clientVersion` (`Zilliqa/<git describe>`, fixed at build time by `build.rs`; a Docker build takes it from the `GIT_VERSION` build argument; the app's landing page shows it). Batch requests are refused. It accepts an `eth_sendTransaction`-shaped object (`from`, `to`, `data`/`input`). Request bodies are capped at 4 KiB: a claim carries its leaf and Merkle proof (~22 hashes; the limit fits up to ~40).
 
 Error codes:
 
