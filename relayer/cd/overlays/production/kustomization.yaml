@@ -8,7 +8,7 @@ namespace: zil-2-l1-relayer-prd
 
 resources:
   - ../../base
-  - secret.yaml
+  - external-secrets.yaml
   - httproute.yaml
 
 patches:

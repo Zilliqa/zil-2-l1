@@ -38,7 +38,7 @@ spec:
             # The relayer listens on 127.0.0.1:8546 by default; the Service and the gateway need it on the pod's IP.
             - name: LISTEN
               value: 0.0.0.0:8080
-          # PRIVATE_KEY and JSONRPC, from 1Password through the overlay's Secret.
+          # PRIVATE_KEY and JSONRPC, from Secret Manager through the overlay's ExternalSecret.
           envFrom:
             - secretRef:
                 name: zil-2-l1-relayer

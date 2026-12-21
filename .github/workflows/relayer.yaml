@@ -121,8 +121,8 @@ jobs:
           service_account: ${{ env.Z_SERVICE_ACCOUNT }}
           create_credentials_file: true
 
-      # z clones this repository at main's HEAD, renders relayer/cd/overlays/staging, fills the Secret from 1Password
-      # and applies it to gke-p-prod-apps-03-ase1.
+      # z clones this repository at main's HEAD, renders relayer/cd/overlays/staging (the Secret comes from
+      # Secret Manager through its ExternalSecret) and applies it to gke-p-prod-apps-03-ase1.
       - name: Deploy with z app sync
         if: steps.head.outputs.current == 'true'
         env:
