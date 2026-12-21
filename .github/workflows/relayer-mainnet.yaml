@@ -34,7 +34,10 @@ jobs:
         uses: Zilliqa/gh-actions-workflows/actions/ci-dockerized-app-build-push@v4
         with:
           context: relayer
-          build-args: BUILD_PROFILE=release
+          # web3_clientVersion (Zilliqa/<tag>), which the app's landing page shows
+          build-args: |
+            BUILD_PROFILE=release
+            GIT_VERSION=${{ github.ref_name }}
           push: true
           # Tagged with the git tag, the image z's production track looks for.
           tag: ${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
