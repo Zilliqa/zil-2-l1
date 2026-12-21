@@ -1,0 +1,23 @@
+{
+  "chainId": 1,
+  "escrow": "0x2E669BAFbfcD5Ac83DD87C00430d4E3E9CAB4DdD",
+  "implementation": "0xa3d02E4535a195f687F4be3406f34E1d3f2aa030",
+  "token": "0xE733c80e930BB5E6430ed19d7f1D22CaEaFB9A0c",
+  "timelock": "0x4b75fA2aD23A60cC9063BC886A36799711eEF058",
+  "safe": "0x5aA69817198B5d80645e3D41FCceB11632C01988",
+  "minDelay": 172800,
+  "zkDomain": 1,
+  "claimWindow": 604800,
+  "freezeWindow": 604800,
+  "upgrades": [
+    {
+      "implementation": "0x110b75b55373d33354d830a913721b6587f131e2",
+      "contract": "src/L1Escrow_v2.sol:L1Escrow",
+      "constructorArgs": "0x000000000000000000000000e733c80e930bb5e6430ed19d7f1d22caeafb9a0c0000000000000000000000000000000000000000000000000000000000093a800000000000000000000000000000000000000000000000000000000000093a80",
+      "claimWindow": 604800,
+      "freezeWindow": 604800,
+      "commit": "2d6ad40d0c88be87c30d17049464fd05fb290d71",
+      "executed": true
+    }
+  ]
+}
