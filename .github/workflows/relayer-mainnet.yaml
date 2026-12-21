@@ -84,7 +84,6 @@ jobs:
       APP_NAME: zil-2-l1-relayer-prd
       Z_ENV: infra/live/gcp/production/prj-p-prod-apps/z_ase1.yaml
       Z_SERVICE_ACCOUNT: ${{ secrets.GCP_PRD_GITHUB_SA_K8S_DEPLOY }}
-      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN_PRD }}
       GITHUB_PAT: ${{ secrets.GH_PAT }}
       Z_IMAGE: asia-docker.pkg.dev/prj-p-devops-services-tvwmrf63/zilliqa-private/z:latest
     steps:
@@ -136,7 +135,6 @@ jobs:
           docker run --rm \
             -e ZQ_USER="${Z_SERVICE_ACCOUNT}" \
             -e Z_ENV="/devops/${Z_ENV}" \
-            -e OP_SERVICE_ACCOUNT_TOKEN \
             -e GITHUB_PAT \
             -e CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=/google/application_default_credentials.json \
             -v "$(pwd)":/devops \
