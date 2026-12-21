@@ -145,6 +145,22 @@ To find where your own code departs from the tree, compare it level by level: th
 `published/shards/000.csv`, its `abi.encode`, its leaf, shard `000`'s root (the first line of `published/top.txt`)
 and the Merkle root.
 
+| Level | Value |
+| --- | --- |
+| first row of `published/shards/000.csv` | `0x000001bca0e67f6c9acc928958d2cddcbedc2e1fae2bd9e90840a0e6e7a24429,1000000000000000` |
+| its `abi.encode(bytes32 key, uint256 amount)` | `0x000001bca0e67f6c9acc928958d2cddcbedc2e1fae2bd9e90840a0e6e7a2442900000000000000000000000000000000000000000000000000038d7ea4c68000` |
+| its leaf | `0xb850dd7c061c0a8024351180226d2d4f22b352c584532a426c06f36da76d961a` |
+| shard `000`'s root | `0xe65b5060baf05f66fddfac1a1be7da50552419da925406f77aacab80b4c8d515` |
+| the Merkle root | `0xca090d101fbddcfd2e7fc39904314353f5b61682b2b2e01e84d46ce2c7873e78` |
+
+`python3 scripts/merkle_root.py snapshot.csv` prints:
+
+```
+root    0xca090d101fbddcfd2e7fc39904314353f5b61682b2b2e01e84d46ce2c7873e78
+total   20463874221283906477523325943
+entries 1357874
+```
+
 ## Setup
 
 The reference implementation checks one link: the Merkle root against `snapshot.csv`. To check every link, from
@@ -152,16 +168,16 @@ Zilliqa 2's state at block 42,940,800 to the escrow's root, as the five steps un
 list them, you need this setup and the script.
 
 You need Linux or macOS with Rust (`cargo`), `curl`, `jq` and `bc`, about 35 GB of free disk space and 2 GB of memory.
-Clone the repository at the release tag you verify, build the tool, and set the names the downloads use:
+Clone the repository at release v1.1.1, which holds the published Merkle files, build the tool, and set the names the downloads use:
 
 ```bash
-git clone https://github.com/Zilliqa/zil-2-l1 && cd zil-2-l1 && git checkout <release tag>
+git clone https://github.com/Zilliqa/zil-2-l1 && cd zil-2-l1 && git checkout v1.1.1
 (cd snapshot && cargo build --release --locked)
 N=42940800                                          # the snapshot block
-STATE_URL=<bucket folder of the state file>
-DB_URL=<bucket folder of db.sqlite3>
-LIST_URL=<bucket folder of snapshot.csv and components.tsv>
-ZIP=<the zip of the Merkle files in the repository>
+STATE_URL=https://storage.googleapis.com/zq2-mainnet-checkpoint/zil-2-l1
+DB_URL=https://storage.googleapis.com/zq2-mainnet-checkpoint/zil-2-l1/sqlite
+LIST_URL=https://storage.googleapis.com/zq2-mainnet-checkpoint/zil-2-l1
+ZIP=snapshot/merkle/files.zip
 ```
 
 Download the files into the repository's directory, and unpack the zip into `published/`:
@@ -297,3 +313,68 @@ migration list cannot be trusted until it is explained. A tool that stops with a
 script again after a few minutes, it keeps the files already downloaded.
 
 ## Full output
+
+The run of 21 December 2026, with the command above, before the timelock set the escrow's root: step 5 prints
+`NOT SET YET` and the script exits with code 2. Every other value must be the same in your run.
+
+```
+Step 1: the state file against Zilliqa 2
+  state file's SHA-256       c6eb9c03369441f06098ca3d2aca4488a4e42420f398ef7992f5ae6b82880eaa  (sha256sum 42940800.ckpt)
+                             c6eb9c03369441f06098ca3d2aca4488a4e42420f398ef7992f5ae6b82880eaa  (published/CHECKPOINT)
+                             same
+  recomputing the state root from every account and its storage (a few minutes) ...
+  accounts in the state file 6444830  (zil-snapshot state-root)
+  state root                 0xf3078f52befc74751495d55c56352ebc987fa1b6deb5ebe72e42cab6bc6654d4  (recomputed: zil-snapshot state-root 42940800.ckpt)
+                             0xf3078f52befc74751495d55c56352ebc987fa1b6deb5ebe72e42cab6bc6654d4  (published/CHECKPOINT)
+                             same
+                             0xf3078f52befc74751495d55c56352ebc987fa1b6deb5ebe72e42cab6bc6654d4  (recomputed)
+                             0xf3078f52befc74751495d55c56352ebc987fa1b6deb5ebe72e42cab6bc6654d4  (block 42940800 on https://api.zilliqa.com)
+                             same
+  block hash                 0x91fc22abc3ab0ee8bccc96e18fe084e734f28d7a7056ef834c8af9471e7200fc  (recorded in 42940800.ckpt)
+                             0x91fc22abc3ab0ee8bccc96e18fe084e734f28d7a7056ef834c8af9471e7200fc  (block 42940800 on https://api.zilliqa.com)
+                             same
+  check it yourself: https://otterscan.zilliqa.com/block/42940800 shows the block's hash and state root
+  PASS: the state file is Zilliqa 2's state at block 42940800, and the list was compiled from it.
+
+Step 2: the migration list and its components against the state file
+  compiling the migration list from the state file and db.sqlite3 (a few minutes) ...
+  migration list's SHA-256   d06a17a89ced7588c5b5af5a2da1c043614a65ff9b00bee5a595ecc43c14cdee  (yours: snapshot/out/snapshot.csv)
+                             d06a17a89ced7588c5b5af5a2da1c043614a65ff9b00bee5a595ecc43c14cdee  (published: snapshot.csv)
+                             same
+  components' SHA-256        ebfe22b33fe8335d6b57a338b1dc7de9189edfb4f1bc44aa728ba364d6821e07  (yours: snapshot/out/components.tsv)
+                             ebfe22b33fe8335d6b57a338b1dc7de9189edfb4f1bc44aa728ba364d6821e07  (published: components.tsv)
+                             same
+  state file's SHA-256       c6eb9c03369441f06098ca3d2aca4488a4e42420f398ef7992f5ae6b82880eaa  (yours: snapshot/out/CHECKPOINT)
+                             c6eb9c03369441f06098ca3d2aca4488a4e42420f398ef7992f5ae6b82880eaa  (published: published/CHECKPOINT)
+                             same
+  accounts in the list       1357874  (wc -l snapshot/out/snapshot.csv)
+  PASS: the published migration list and components are exactly what the state file yields.
+
+Step 3: the shard files and sharded components against the migration list
+  published/                 identical to mine/: 4096 shard files, 4096 components files, top.txt, root.json  (diff -r mine published)
+  page/                      identical to mine/: 4096 shard files, 4096 components files, top.txt, root.json  (diff -r mine page)
+  PASS: the published Merkle files and the claim page's copy are exactly what your list yields.
+
+Step 4: the shard files against top.txt and root.json
+  Merkle root                0xca090d101fbddcfd2e7fc39904314353f5b61682b2b2e01e84d46ce2c7873e78  (recomputed from published/shards)
+                             0xca090d101fbddcfd2e7fc39904314353f5b61682b2b2e01e84d46ce2c7873e78  (published/root.json)
+                             same
+  total                      20463874221283906477523325943  (recomputed)
+                             20463874221283906477523325943  (published/root.json)
+                             same
+                             20463874221.283906477523325943 ZIL  (the total in ZIL)
+  entries                    1357874  (recomputed)
+                             1357874  (published/root.json)
+                             same
+  shard roots                all 4,096 equal top.txt  (zil-snapshot verify)
+  list's SHA-256             d06a17a89ced7588c5b5af5a2da1c043614a65ff9b00bee5a595ecc43c14cdee  (sha256sum snapshot.csv)
+                             d06a17a89ced7588c5b5af5a2da1c043614a65ff9b00bee5a595ecc43c14cdee  (published/root.json)
+                             same
+  PASS: the published shard files give the published Merkle root, total and entries, for your list.
+
+Step 5: the Merkle root against the escrow
+  Merkle root                0x0000000000000000000000000000000000000000000000000000000000000000  (the escrow's root() on https://gateway.tenderly.co/public/mainnet)
+  NOT SET YET: the timelock has not set the escrow's root; run step 5 again after it has
+
+All checks passed (steps 1 2 3 4 5), except that the escrow's root is not set yet.
+```
