@@ -5,11 +5,15 @@ import '../services/claim_flow_service.dart';
 import 'claim_shared_widgets.dart';
 import 'claim_step_content.dart';
 import 'claim_theme.dart';
+import 'version_line.dart';
 
 class ClaimWizard extends StatelessWidget {
-  const ClaimWizard({required this.flow, super.key});
+  const ClaimWizard({required this.flow, this.backendVersionLookup = lookUpRelayerVersion, super.key});
 
   final ClaimFlowService flow;
+
+  /// The backend version's lookup (replaced in tests).
+  final VersionLookup backendVersionLookup;
 
   @override
   Widget build(BuildContext context) {
@@ -119,6 +123,8 @@ class ClaimWizard extends StatelessWidget {
                   style: TextStyle(color: ClaimColors.mutedInk, fontSize: 12),
                 ),
               ),
+              const SizedBox(height: 6),
+              Center(child: VersionLine(backendVersionLookup: backendVersionLookup)),
             ],
           ),
         ),

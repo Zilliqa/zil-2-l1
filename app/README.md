@@ -55,14 +55,17 @@ withdrawn, unclaimed rewards, validator commission, liquid staking tokens, the Z
 `merkle/components/<prefix>.csv` when the app was built with them. It shows the parts only when they add up to the
 list entry's amount, and not after a correction or a claim.
 
-The relayer serves the app and its JSON-RPC endpoint from the same origin, so Gasless Submission posts to `/rpc`
-(`zil_sendTransaction` with `from`, `to` and `data`). The relayer validates those fields and submits the claim with its
+Gasless Submission posts to `RELAYER_URL` (by default `/rpc`, on the app's origin; the relayer does not serve the app,
+so a separately hosted app sets the relayer's full URL) (`zil_sendTransaction` with `from`, `to` and `data`). The
+submission step first calls the relayer's `eth_chainId`: Gasless Submission is offered only when it answers with the
+app's chain, so a relayer that is down, or relays to another chain, leaves only Submit on Ethereum. The relayer validates those fields and submits the claim with its
 own funded key, so the linked wallet neither pays gas nor signs a transaction. The app then says the relayer accepted
 the claim, and that a holder whose ZIL does not arrive can check the account on the overview page and submit again
 while it is still claimable; the relayer's reply is a hash of the calldata, not a transaction hash, so the app does
 not show it.
 
-The landing page's check shows an address's entitlement without a wallet or the relayer; it takes an EVM `0x…` address or a legacy `zil1…` address, which it converts. While the escrow's guardian
+The landing page shows the app's version and the relayer's, `FE: <APP_VERSION>; BE: <web3_clientVersion>` (`unreachable`
+when the relayer does not answer). Its check shows an address's entitlement without a wallet or the relayer; it takes an EVM `0x…` address or a legacy `zil1…` address, which it converts. While the escrow's guardian
 has paused the claims, the check and the flow say so, and submitting with the wallet is disabled; a Gasless
 Submission waits in the relayer's queue.
 

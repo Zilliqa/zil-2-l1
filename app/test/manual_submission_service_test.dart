@@ -77,6 +77,38 @@ void main() {
     );
   });
 
+  test('the relayer\'s freeze refusal shows its end as a date', () async {
+    final service = ManualSubmissionService(
+      client: MockClient(
+        (_) async => http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'error': {'code': -32602, 'message': 'claim is frozen until 1800000000'},
+          }),
+          200,
+        ),
+      ),
+    );
+
+    await expectLater(
+      service.submit(
+        endpoint: 'https://rpc.example/manual',
+        from: '0x${List.filled(40, '1').join()}',
+        to: '0x${List.filled(40, '2').join()}',
+        data: '0x12345678',
+      ),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          allOf(contains('frozen'), contains('2027-01-15T08:00:00.000Z')),
+        ),
+      ),
+    );
+    expect(ManualSubmissionService.readableRefusal('nothing to claim'), 'nothing to claim');
+  });
+
   test('a relayer that is down is reported as unavailable, not as bad JSON', () async {
     // the gateway's own answer while no relayer pod serves
     final service = ManualSubmissionService(client: MockClient((_) async => http.Response('no healthy upstream', 503)));
@@ -91,28 +123,58 @@ void main() {
     );
   });
 
-  test('the health URL sits beside the relayer\'s endpoint', () {
-    expect(ManualSubmissionService.healthUrl('/rpc').toString(), '/health');
-    expect(ManualSubmissionService.healthUrl('https://relayer.example/rpc').toString(), 'https://relayer.example/health');
-    expect(ManualSubmissionService.healthUrl('https://relayer.example').toString(), 'https://relayer.example/health');
-  });
-
-  test('the relayer is available only when GET /health succeeds', () async {
-    Uri? checked;
+  test('the relayer is available only when eth_chainId answers the expected chain', () async {
+    http.Request? checked;
     final up = ManualSubmissionService(
       client: MockClient((request) async {
-        checked = request.url;
-        expect(request.method, 'GET');
-        return http.Response('{"jsonrpc":"2.0","id":0,"result":"ok"}', 200);
+        checked = request;
+        return http.Response('{"jsonrpc":"2.0","id":1,"result":"0xaa36a7"}', 200);
       }),
     );
-    expect(await up.isAvailable(endpoint: 'https://relayer.example/rpc'), isTrue);
-    expect(checked.toString(), 'https://relayer.example/health');
+    expect(await up.isAvailable(endpoint: 'https://relayer.example/rpc', chainId: 11155111), isTrue);
+    expect(checked!.method, 'POST');
+    expect(checked!.url.toString(), 'https://relayer.example/rpc');
+    expect((jsonDecode(checked!.body) as Map<String, dynamic>)['method'], 'eth_chainId');
+
+    // a relayer for another chain
+    expect(await up.isAvailable(endpoint: 'https://relayer.example/rpc', chainId: 1), isFalse);
+
+    final refused = ManualSubmissionService(
+      client: MockClient(
+        (_) async => http.Response('{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}', 200),
+      ),
+    );
+    expect(await refused.isAvailable(endpoint: 'https://relayer.example/rpc', chainId: 1), isFalse);
+
+    final notJson = ManualSubmissionService(client: MockClient((_) async => http.Response('ok', 200)));
+    expect(await notJson.isAvailable(endpoint: 'https://relayer.example/rpc', chainId: 1), isFalse);
 
     final down = ManualSubmissionService(client: MockClient((_) async => http.Response('', 502)));
-    expect(await down.isAvailable(endpoint: 'https://relayer.example/rpc'), isFalse);
+    expect(await down.isAvailable(endpoint: 'https://relayer.example/rpc', chainId: 1), isFalse);
 
     final unreachable = ManualSubmissionService(client: MockClient((_) async => throw http.ClientException('refused')));
-    expect(await unreachable.isAvailable(endpoint: 'https://relayer.example/rpc'), isFalse);
+    expect(await unreachable.isAvailable(endpoint: 'https://relayer.example/rpc', chainId: 1), isFalse);
+  });
+
+  test('the relayer\'s client version is web3_clientVersion; anything else throws', () async {
+    http.Request? checked;
+    final up = ManualSubmissionService(
+      client: MockClient((request) async {
+        checked = request;
+        return http.Response('{"jsonrpc":"2.0","id":1,"result":"Zilliqa/v1.2.0"}', 200);
+      }),
+    );
+    expect(await up.clientVersion(endpoint: 'https://relayer.example/rpc'), 'Zilliqa/v1.2.0');
+    expect((jsonDecode(checked!.body) as Map<String, dynamic>)['method'], 'web3_clientVersion');
+
+    final refused = ManualSubmissionService(
+      client: MockClient(
+        (_) async => http.Response('{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}', 200),
+      ),
+    );
+    await expectLater(refused.clientVersion(endpoint: 'https://relayer.example/rpc'), throwsA(anything));
+
+    final down = ManualSubmissionService(client: MockClient((_) async => http.Response('', 502)));
+    await expectLater(down.clientVersion(endpoint: 'https://relayer.example/rpc'), throwsA(anything));
   });
 }

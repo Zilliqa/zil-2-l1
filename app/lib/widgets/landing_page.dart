@@ -1,15 +1,16 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../config.dart';
 import '../models/claim_step.dart';
 import 'claim_shared_widgets.dart';
 import 'claim_theme.dart';
 import 'entitlement_checker.dart';
+import 'version_line.dart';
 
 class LandingPage extends StatelessWidget {
   const LandingPage({
     required this.onGetStarted,
     this.entitlementLookup = lookUpEntitlement,
+    this.backendVersionLookup = lookUpRelayerVersion,
     super.key,
   });
 
@@ -17,6 +18,9 @@ class LandingPage extends StatelessWidget {
 
   /// The read-only check's lookup (replaced in tests).
   final EntitlementLookup entitlementLookup;
+
+  /// The backend version's lookup (replaced in tests).
+  final VersionLookup backendVersionLookup;
 
   @override
   Widget build(BuildContext context) {
@@ -53,9 +57,9 @@ class LandingPage extends StatelessWidget {
               const SizedBox(height: 64),
               const Divider(color: ClaimColors.rule),
               const SizedBox(height: 24),
-              const Row(
+              Row(
                 children: [
-                  Expanded(
+                  const Expanded(
                     child: Text(
                       'A guided process, from start to finish.',
                       style: TextStyle(
@@ -65,12 +69,8 @@ class LandingPage extends StatelessWidget {
                       ),
                     ),
                   ),
-                  SizedBox(width: 16),
-                  Text(
-                    'ver: ${EscrowConfig.appVersion}',
-                    key: Key('app-version'),
-                    style: TextStyle(color: ClaimColors.mutedInk, fontSize: 12),
-                  ),
+                  const SizedBox(width: 16),
+                  VersionLine(backendVersionLookup: backendVersionLookup),
                 ],
               ),
               const SizedBox(height: 40),

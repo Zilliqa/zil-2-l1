@@ -294,7 +294,7 @@ check_freeze() {   # <key> <expected> <amount> <delay>: a lowering is frozen dur
   margin=${FREEZE_MARGIN:-86400}
   is_seconds "$margin" FREEZE_MARGIN
   until=$(escrow_call 'frozenUntil(bytes32)(uint64)' "$key")
-  now=$(cast block --rpc-url "$RPC" -f timestamp latest)
+  now=$(cast block --rpc-url "$RPC" latest -f timestamp)
   if [ "$until" = 0 ]; then
     window=$(escrow_call 'FREEZE_WINDOW()(uint64)')
     [ $((MIN + margin)) -le "$window" ] \
@@ -376,7 +376,7 @@ case $1 in
     done
     [ ${#ADDRS[@]} -gt 0 ] || die "claim-for: no addresses in $*"
     echo "WARNING: claim-for pays each address its entitlement at the same address on Ethereum. Only for EVM accounts whose holder asked for it and uses the same key on Ethereum: the 0x… form of a legacy (zil1…) account has no Ethereum key, and the ZIL paid to it would be lost" >&2
-    NOW=$(cast block --rpc-url "$RPC" -f timestamp latest)
+    NOW=$(cast block --rpc-url "$RPC" latest -f timestamp)
     SEEN=" " PAY_ACCOUNTS=() PAY_LEAVES=() PAY_PROOFS=() PAY_AMOUNTS=() LEFT_OUT=0
     for a in "${ADDRS[@]}"; do
       [[ ! $a =~ ^zil1 ]] || die "$a is a legacy (zil1…) account: it has no Ethereum key to be paid at; its holder claims with the ZKP app"
@@ -554,7 +554,7 @@ case $ACTION in
     TARGET=$ESCROW DATA=$(cast calldata 'upgradeToAndCall(address,bytes)' "$1" 0x) ;;
   accept-admin)
     echo "accept-admin: the timelock $TIMELOCK takes over the escrow's admin role from $ADMIN" >&2
-    if [ "$PHASE" = execute ] && [ "$ACCEPT_FROM" -gt "$(cast block --rpc-url "$RPC" -f timestamp latest)" ]; then
+    if [ "$PHASE" = execute ] && [ "$ACCEPT_FROM" -gt "$(cast block --rpc-url "$RPC" latest -f timestamp)" ]; then
       die "the escrow's admin delay has not passed: the transfer can be accepted from $(when "$ACCEPT_FROM")"
     fi
     TARGET=$ESCROW DATA=$(cast calldata 'acceptDefaultAdminTransfer()') ;;
