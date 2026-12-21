@@ -1,14 +1,15 @@
-# ABOUTME: Builds the relayer's image for a release tag vX.Y.Z and deploys the mainnet relayer (relayer.zilliqa.com)
+# ABOUTME: Builds the relayer's image for a published release vX.Y.Z and deploys the mainnet relayer (relayer.zilliqa.com)
 # ABOUTME: z's production track deploys the highest vX.Y.Z tag, as image zil-2-l1-relayer:<tag> (devops z_ase1.yaml)
 
 name: Relayer (mainnet)
 
 on:
-  # Every release tag, contracts' included: z's production track deploys the highest tag, so each one needs its image.
-  # Only plain vX.Y.Z: z takes the image tag from the git tag, and a suffix (rc1, +build) would name another image.
-  push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
+  # A published release, not a tag push: the WIF provider (github-com-oidc) accepts only refs/heads/main or a release
+  # event, so a tag push could not authenticate to GCP. A release published with the workflow's GITHUB_TOKEN starts no
+  # workflow: publish it as a person or with a PAT.
+  # Every release, contracts' included: z's production track deploys the highest tag, so each one needs its image.
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -20,8 +21,29 @@ env:
   IMAGE_NAME: zil-2-l1-relayer
 
 jobs:
+  # Only plain vX.Y.Z: z takes the image tag from the git tag, and a suffix (rc1, +build) would name another image.
+  release-tag:
+    name: Check the release tag
+    runs-on: ubuntu-latest
+    outputs:
+      plain: ${{ steps.check.outputs.plain }}
+    steps:
+      - name: Is it vX.Y.Z
+        id: check
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "plain=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::${TAG} is not a plain vX.Y.Z tag: no image, no deploy"
+            echo "plain=false" >> "${GITHUB_OUTPUT}"
+          fi
+
   build-image:
     name: Build image
+    needs: [release-tag]
+    if: needs.release-tag.outputs.plain == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
