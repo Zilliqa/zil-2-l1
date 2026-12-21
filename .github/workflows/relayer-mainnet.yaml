@@ -124,8 +124,9 @@ jobs:
           service_account: ${{ env.Z_SERVICE_ACCOUNT }}
           create_credentials_file: true
 
-      # z clones this repository at the highest release tag, renders relayer/cd/overlays/production, fills the Secret
-      # from 1Password (item zil-2-l1-relayer-mainnet) and applies it to gke-p-prod-apps-03-ase1.
+      # z clones this repository at the highest release tag, renders relayer/cd/overlays/production (the Secret
+      # comes from Secret Manager secret zil-2-l1-relayer-mainnet through its ExternalSecret) and applies it to
+      # gke-p-prod-apps-03-ase1.
       - name: Deploy with z app sync
         if: steps.latest.outputs.current == 'true'
         env:

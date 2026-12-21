@@ -8,7 +8,7 @@ namespace: zil-2-l1-relayer-stg
 
 resources:
   - ../../base
-  - secret.yaml
+  - external-secrets.yaml
   - httproute.yaml
 
 patches:
